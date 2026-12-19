@@ -20,3 +20,6 @@ smoke-trace.*
 # OS / Editor noise
 .DS_Store
 Thumbs.db
+
+.runtime/
+bible/
