@@ -1,0 +1,634 @@
+﻿import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
+import {
+  LlamaClient,
+  SlotScheduler,
+  type ChatMessage,
+  type LlamaTimings,
+  type OpenAIToolDefinition,
+  formatRuntimeMeter,
+  runtimeContextLimit,
+} from '@story-harness/llm';
+import {
+  countTokens,
+  listMarkdownFiles,
+  parseUnitMarkdown,
+  readTextNormalized,
+  runGit,
+  writeTextNormalized,
+} from '@story-harness/repo';
+import { loadPrompt } from './prompts.ts';
+import type { Slot2Service } from './slot2Service.ts';
+
+export const BeatSchema = z.object({
+  beat_id: z.string().min(1),
+  unit_hint: z.string().optional(),
+  strand: z.string().optional(),
+  summary: z.string().min(1),
+  canon_locks: z.array(z.string()).optional(),
+});
+export type Beat = z.infer<typeof BeatSchema>;
+
+export const BeatQueueSchema = z.object({
+  ordering: z
+    .enum(['linear', 'end_first', 'strand_by_strand', 'tentpole_first'])
+    .default('linear'),
+  beats: z.array(BeatSchema).min(1).max(3),
+  canon_locks: z.array(z.string()).default([]),
+});
+export type BeatQueue = z.infer<typeof BeatQueueSchema>;
+
+export const AuditPatchSchema = z.object({
+  old_text: z.string().min(1),
+  new_text: z.string(),
+  reason: z.string().min(1),
+});
+export type AuditPatch = z.infer<typeof AuditPatchSchema>;
+
+export const AuditVerdictSchema = z.object({
+  verdict: z.enum(['CLEAN', 'PATCH_REQUIRED']),
+  patches: z.array(AuditPatchSchema).default([]),
+  completed_beats: z.array(z.string()).default([]),
+  hooks_kept: z.array(z.string()).default([]),
+});
+export type AuditVerdict = z.infer<typeof AuditVerdictSchema>;
+const TurnGateSchema = z.object({ valid: z.boolean(), reason: z.string() });
+
+export const CONSULT_ASSISTANT_TOOL: OpenAIToolDefinition = {
+  type: 'function',
+  function: {
+    name: 'consult_assistant',
+    description:
+      'Consult Slot 2 (Archive Assistant) for canonical lore, entity details, or verbatim quotes from the archive.',
+    parameters: {
+      type: 'object',
+      properties: {
+        request: { type: 'string', description: 'What canonical detail or lore to check' },
+        need: { type: 'string', description: 'Why this fact is needed for plotting or auditing' },
+        verbatim: {
+          type: 'boolean',
+          description: 'True if exact lines/quotes are needed rather than a summary',
+        },
+      },
+      required: ['request', 'need'],
+      additionalProperties: false,
+    },
+  },
+};
+
+const AUDIT_RESPONSE_FORMAT = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'unit_audit_verdict',
+    strict: true,
+    schema: {
+      type: 'object',
+      properties: {
+        verdict: { type: 'string', enum: ['CLEAN', 'PATCH_REQUIRED'] },
+        patches: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              old_text: { type: 'string' },
+              new_text: { type: 'string' },
+              reason: { type: 'string' },
+            },
+            required: ['old_text', 'new_text', 'reason'],
+          },
+        },
+        completed_beats: { type: 'array', items: { type: 'string' } },
+        hooks_kept: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['verdict', 'patches', 'completed_beats', 'hooks_kept'],
+    },
+  },
+};
+
+function sortUnitFilesByNumber(files: string[]): string[] {
+  return [...files].sort((a, b) => {
+    const aNum = Number.parseInt(a.match(/\d+/)?.[0] ?? '-1', 10);
+    const bNum = Number.parseInt(b.match(/\d+/)?.[0] ?? '-1', 10);
+    return aNum - bNum || a.localeCompare(b);
+  });
+}
+
+function extractJsonPayload(raw: string): unknown {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/i);
+  const candidate = fenced ? fenced[1]!.trim() : trimmed;
+  return JSON.parse(candidate);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseBeatQueue(raw: string): BeatQueue {
+  const parsed = extractJsonPayload(raw);
+  const payload = isRecord(parsed) ? (parsed.beat_queue ?? parsed) : parsed;
+  if (!isRecord(payload)) return BeatQueueSchema.parse(payload);
+
+  const normalized = {
+    ...payload,
+    beats: Array.isArray(payload.beats)
+      ? payload.beats.map((beat) =>
+          isRecord(beat) ? { ...beat, beat_id: beat.beat_id ?? beat.id } : beat
+        )
+      : payload.beats,
+  };
+  return BeatQueueSchema.parse(normalized);
+}
+
+export interface Slot1SessionOptions {
+  client: LlamaClient;
+  scheduler: SlotScheduler;
+  slot2Service: Slot2Service;
+  repoDir: string;
+  promptsDir?: string;
+  actConsolidateThreshold?: number;
+  temperature?: number;
+  stateDir?: string;
+}
+
+interface Slot1Checkpoint {
+  messageCount: number;
+  authorIntentSnapshot: string;
+  messages: ChatMessage[];
+  messageLength: number;
+  authorIntent: string;
+}
+
+/**
+ * Persistent Author / Showrunner session on id_slot: 1.
+ * Maintains an append-only KV-friendly messages[] history within each Act,
+ * routes consult_assistant tool calls to Slot 2, and runs ephemeral 1-pass audits
+ * without polluting messages[] with raw QA prompts or diffs.
+ */
+export class Slot1Session {
+  private readonly options: Slot1SessionOptions;
+  private readonly authorPrompt: string;
+  private readonly auditPrompt: string;
+  private readonly actConsolidateThreshold: number;
+  private messages: ChatMessage[];
+  private lastReportedTokens = 0;
+  private lastCacheHitPct = 0;
+  private readonly sessionStartedAt = performance.now();
+  private pendingActBreak = false;
+  private readonly checkpoints = new Map<string, Slot1Checkpoint>();
+  private readonly backgroundEvolutions = new Set<Promise<string>>();
+
+  constructor(options: Slot1SessionOptions) {
+    this.options = options;
+    this.authorPrompt = loadPrompt('slot1_author', options.promptsDir);
+    this.auditPrompt = loadPrompt('slot1_audit', options.promptsDir);
+    this.actConsolidateThreshold = options.actConsolidateThreshold ?? 20_000;
+    this.messages = this.buildInitialMessages();
+    if (runGit(options.repoDir, ['rev-parse', '--verify', 'refs/tags/unit_00']).exitCode === 0 && !this.loadCheckpoint('unit_00')) {
+      this.checkpoint('unit_00');
+    }
+  }
+
+  private buildInitialMessages(extraRecap?: string): ChatMessage[] {
+    const intentPath = path.join(this.options.repoDir, 'author_intent.md');
+    const authorIntent = fs.existsSync(intentPath)
+      ? readTextNormalized(intentPath).trim()
+      : '# Author Intent\n(not yet set)';
+
+    const initContextParts = ['## Author Intent', authorIntent];
+    if (extraRecap && extraRecap.trim().length > 0) {
+      initContextParts.push('', '## Recent Published Units', extraRecap.trim());
+    }
+    initContextParts.push(formatRuntimeMeter({ ctxTokens: countTokens(initContextParts.join('\n')), ctxLimit: runtimeContextLimit(), cacheHitPct: 0, elapsedMs: 0 }));
+
+    return [
+      { role: 'system', content: this.authorPrompt },
+      { role: 'user', content: initContextParts.join('\n') },
+      { role: 'assistant', content: 'Understood. Author session anchored and ready.' },
+    ];
+  }
+
+  getMessages(): readonly ChatMessage[] {
+    return this.messages;
+  }
+
+  checkpoint(unitTag: string): void {
+    const intentPath = path.join(this.options.repoDir, 'author_intent.md');
+    const authorIntentSnapshot = fs.existsSync(intentPath) ? readTextNormalized(intentPath) : '# Author Intent\n';
+    this.checkpoints.set(unitTag, {
+      messageCount: this.messages.length,
+      authorIntentSnapshot,
+      messages: structuredClone(this.messages),
+      messageLength: this.messages.length,
+      authorIntent: authorIntentSnapshot,
+    });
+    this.persistCheckpoints();
+  }
+
+  truncateToCheckpoint(unitTag: string): void {
+    const checkpoint = this.checkpoints.get(unitTag) ?? this.loadCheckpoint(unitTag);
+    if (!checkpoint) throw new Error(`No Slot 1 checkpoint exists for ${unitTag}.`);
+    this.messages = structuredClone(checkpoint.messages);
+    const targetNumber = Number(unitTag.match(/\d+/)?.[0] ?? Number.MAX_SAFE_INTEGER);
+    for (const key of this.checkpoints.keys()) {
+      const keyNumber = Number(key.match(/\d+/)?.[0] ?? Number.MAX_SAFE_INTEGER);
+      if (keyNumber > targetNumber) this.checkpoints.delete(key);
+    }
+    const intentPath = path.join(this.options.repoDir, 'author_intent.md');
+    writeTextNormalized(intentPath, checkpoint.authorIntentSnapshot ?? checkpoint.authorIntent);
+    this.persistCheckpoints();
+  }
+
+  private checkpointFile(): string | undefined {
+    return this.options.stateDir ? path.join(this.options.stateDir, `${path.basename(this.options.repoDir)}.json`) : undefined;
+  }
+
+  private persistCheckpoints(): void {
+    const file = this.checkpointFile();
+    if (!file) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let state: Record<string, unknown> = {};
+    if (fs.existsSync(file)) {
+      try { state = JSON.parse(readTextNormalized(file)) as Record<string, unknown>; } catch { /* replace corrupt state */ }
+    }
+    fs.writeFileSync(file, JSON.stringify({ ...state, checkpoints: Object.fromEntries(this.checkpoints) }, null, 2));
+  }
+
+  private loadCheckpoint(unitTag: string): Slot1Checkpoint | undefined {
+    const file = this.checkpointFile();
+    if (!file || !fs.existsSync(file)) return undefined;
+    try {
+      const data = JSON.parse(fs.readFileSync(file, 'utf8')) as { checkpoints?: Record<string, Slot1Checkpoint> };
+      const checkpoint = data.checkpoints?.[unitTag];
+      if (checkpoint) this.checkpoints.set(unitTag, checkpoint);
+      return checkpoint;
+    } catch { return undefined; }
+  }
+
+  async evolveMacroplot(recentTurnsSummary: string, deskDelta?: string, signal?: AbortSignal): Promise<string> {
+    const task = this.runMacroplotEvolution(recentTurnsSummary, deskDelta, signal);
+    this.backgroundEvolutions.add(task);
+    void task.then(
+      () => this.backgroundEvolutions.delete(task),
+      () => this.backgroundEvolutions.delete(task)
+    );
+    return task;
+  }
+
+  async preemptBackgroundAndWait(): Promise<void> {
+    this.preemptBackground();
+    while (this.backgroundEvolutions.size > 0) {
+      await Promise.allSettled([...this.backgroundEvolutions]);
+    }
+  }
+
+  private async runMacroplotEvolution(recentTurnsSummary: string, deskDelta?: string, signal?: AbortSignal): Promise<string> {
+    const compassPath = path.join(this.options.repoDir, 'macro_compass.md');
+    const previous = fs.existsSync(compassPath) ? readTextNormalized(compassPath) : '## Macro Compass\n(no active macro guidance)\n';
+    const request: ChatMessage = { role: 'user', content: [
+      loadPrompt('slot1_macro_evolve'),
+      '### Current Macro Compass', previous, '### Recent Turns', recentTurnsSummary,
+      deskDelta ? `### Slot 2 Desk Delta\n${deskDelta}` : '',
+    ].filter(Boolean).join('\n\n') };
+    const appendedRequest = this.appendMeteredUser(request.content ?? '');
+    let res;
+    try {
+      for (let round = 0; round < 4; round++) {
+        res = await this.options.scheduler.run({ slotId: 1, priority: 'LOW', signal }, (slotSignal) =>
+          this.options.client.chatCompletions({
+            id_slot: 1,
+            cache_prompt: true,
+            temperature: this.options.temperature ?? 0.5,
+            reasoning_budget_tokens: 384,
+            reasoning_budget_message: '\n\nI have enough to act now.\n',
+            tools: [CONSULT_ASSISTANT_TOOL],
+            messages: this.messages,
+            signal: slotSignal,
+          }));
+        if (!res.tool_calls.length) break;
+        this.messages.push({ role: 'assistant', content: res.content || null, tool_calls: res.tool_calls });
+        for (const call of res.tool_calls) {
+          let content: string;
+          if (call.function.name !== 'consult_assistant') {
+            content = `Unknown tool \"${call.function.name}\". Only consult_assistant is permitted.`;
+          } else {
+            try {
+              const args = JSON.parse(call.function.arguments || '{}') as { request?: string; need?: string; verbatim?: boolean };
+              content = (await this.options.slot2Service.consultAssistant(this.options.repoDir, {
+                request: args.request ?? '', need: args.need ?? '', verbatim: args.verbatim, priority: 'HIGH', signal,
+              })).brief;
+            } catch (error) { content = `consult_assistant error: ${(error as Error).message}`; }
+          }
+          this.messages.push({ role: 'tool', tool_call_id: call.id, name: call.function.name, content: this.meterToolReply(content) });
+        }
+        if (round === 3) throw new Error('Slot1Session.evolveMacroplot exceeded maximum consult_assistant rounds.');
+      }
+      if (!res) throw new Error('Slot1Session.evolveMacroplot did not receive a response.');
+    } catch (error) {
+      if (this.messages.at(-1) === appendedRequest) this.messages.pop();
+      throw error;
+    }
+    this.recordTimings(res.timings);
+    this.messages.push({ role: 'assistant', content: res.content });
+    const match = res.content.match(/## Macro Compass[\s\S]*?(?=\n## |$)/);
+    const compass = match?.[0]?.trim() ?? `## Macro Compass\n${res.content.trim()}`;
+    writeTextNormalized(compassPath, compass + '\n');
+    return compass;
+  }
+
+  appendSteering(message: string): void { this.appendMeteredUser(message); }
+  preemptBackground(): number { return this.options.scheduler.preemptLow(1); }
+
+  async verifyLiveTurn(text: string, worldFacts: string, signal?: AbortSignal): Promise<{ valid: boolean; reason: string }> {
+    const res = await this.options.scheduler.run({ slotId: 2, priority: 'HIGH', signal }, (slotSignal) => this.options.client.chatCompletions({
+      id_slot: 2, cache_prompt: true, temperature: 0,
+      chat_template_kwargs: { enable_thinking: false },
+      response_format: { type: 'json_schema', json_schema: { name: 'turn_gate', strict: true, schema: { type: 'object', properties: { valid: { type: 'boolean' }, reason: { type: 'string' } }, required: ['valid', 'reason'] } } },
+      messages: [
+        { role: 'system', content: loadPrompt('slot2_turn_gate') },
+        { role: 'user', content: `World facts:\n${worldFacts}\n\nLive passage:\n${text}` },
+      ], signal: slotSignal,
+    }));
+    return TurnGateSchema.parse(extractJsonPayload(res.content));
+  }
+
+  estimateMessageTokens(): number {
+    const localCount = countTokens(
+      this.messages.map((m) => `${m.role}: ${m.content ?? ''}`).join('\n')
+    );
+    return Math.max(this.lastReportedTokens, localCount);
+  }
+
+  private recordTimings(timings?: LlamaTimings): void {
+    if (!timings) return;
+    const promptN = typeof timings.prompt_n === 'number' ? timings.prompt_n : 0;
+    const cacheN = typeof timings.cache_n === 'number' ? timings.cache_n : 0;
+    const predN = typeof timings.predicted_n === 'number' ? timings.predicted_n : 0;
+    const total = promptN + cacheN + predN;
+    this.lastCacheHitPct = total > 0 ? (cacheN / total) * 100 : this.lastCacheHitPct;
+    if (total > 0) {
+      this.lastReportedTokens = total;
+    }
+  }
+
+  private contextPercent(): number { return (this.estimateMessageTokens() / runtimeContextLimit()) * 100; }
+
+  private appendMeteredUser(content: string): ChatMessage {
+    const ctxTokens = this.estimateMessageTokens();
+    const message: ChatMessage = { role: 'user', content: `${content}\n${formatRuntimeMeter({ ctxTokens, ctxLimit: runtimeContextLimit(), cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}` };
+    this.messages.push(message);
+    return message;
+  }
+
+  private meterToolReply(content: string): string {
+    return `${content}\n${formatRuntimeMeter({ ctxTokens: this.estimateMessageTokens(), ctxLimit: runtimeContextLimit(), cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`;
+  }
+
+  /**
+   * Appends a beat-planning request to Slot 1's persistent session, handles any
+   * consult_assistant tool calls via Slot 2, and returns a 1-3 unit BeatQueue.
+   */
+  async draftArcBeats(
+    deskDelta?: string,
+    direction?: string,
+    signal?: AbortSignal
+  ): Promise<{ queue: BeatQueue; timings?: LlamaTimings; consultCount: number }> {
+    const promptParts: string[] = [
+      'Draft the next 1 to 3 unit Beat Queue (`ordering`, `beats`, `canon_locks`) as JSON.',
+    ];
+    if (deskDelta && deskDelta.trim().length > 0) {
+      promptParts.push('', '### Latest Archive Desk Delta', deskDelta.trim());
+    }
+    if (direction && direction.trim().length > 0) {
+      promptParts.push('', '### Author/Reader Direction', direction.trim());
+    }
+
+    this.appendMeteredUser(promptParts.join('\n'));
+
+    let consultCount = 0;
+    let lastTimings: LlamaTimings | undefined;
+
+    for (let round = 0; round < 6; round++) {
+      const res = await this.options.scheduler.run(
+        { slotId: 1, priority: 'HIGH', signal },
+        (slotSignal) =>
+          this.options.client.chatCompletions({
+            id_slot: 1,
+            cache_prompt: true,
+            temperature: this.options.temperature ?? 0.5,
+            reasoning_budget_tokens: 384,
+            reasoning_budget_message: '\n\nI have enough to act now.\n',
+            tools: [CONSULT_ASSISTANT_TOOL],
+            // llama.cpp rejects combining json_schema response_format with tools.
+            // The prompt requests JSON and BeatQueueSchema validates it locally.
+            messages: this.messages,
+            signal: slotSignal,
+          })
+      );
+
+      lastTimings = res.timings;
+      this.recordTimings(res.timings);
+      const hasActBreakMarker = res.content.includes('[[ACT_BREAK_READY]]');
+      const responseContent = res.content.replace(/\s*\[\[ACT_BREAK_READY\]\]\s*/g, '\n').trim();
+      if (hasActBreakMarker && this.contextPercent() >= 65) this.pendingActBreak = true;
+
+      if (res.tool_calls.length > 0) {
+        this.messages.push({
+          role: 'assistant',
+          content: responseContent.length > 0 ? responseContent : null,
+          tool_calls: res.tool_calls,
+        });
+
+        for (const tc of res.tool_calls) {
+          consultCount++;
+          let toolResult: string;
+          if (tc.function.name === 'consult_assistant') {
+            try {
+              const args = JSON.parse(tc.function.arguments || '{}') as {
+                request?: string;
+                need?: string;
+                verbatim?: boolean;
+              };
+              const consultRes = await this.options.slot2Service.consultAssistant(
+                this.options.repoDir,
+                {
+                  request: args.request ?? '',
+                  need: args.need ?? '',
+                  verbatim: args.verbatim,
+                  priority: 'HIGH',
+                  signal,
+                }
+              );
+              toolResult = consultRes.brief;
+            } catch (err) {
+              toolResult = `consult_assistant error: ${(err as Error).message}`;
+            }
+          } else {
+            toolResult = `Unknown tool "${tc.function.name}". Only consult_assistant is permitted.`;
+          }
+
+          this.messages.push({
+            role: 'tool',
+            tool_call_id: tc.id,
+            name: tc.function.name,
+            content: this.meterToolReply(toolResult),
+          });
+        }
+        continue;
+      }
+
+      try {
+        const parsed = parseBeatQueue(responseContent);
+        this.messages.push({ role: 'assistant', content: responseContent });
+        return { queue: parsed, timings: lastTimings, consultCount };
+      } catch {
+        // Some model responses need a tool-free constrained formatting pass.
+      }
+
+      this.messages.push({ role: 'assistant', content: responseContent });
+      this.appendMeteredUser('Now return the final Beat Queue as JSON matching the requested schema. Do not call tools.');
+      const finalRes = await this.options.scheduler.run(
+        { slotId: 1, priority: 'HIGH', signal },
+        (slotSignal) =>
+          this.options.client.chatCompletions({
+            id_slot: 1,
+            cache_prompt: true,
+            temperature: this.options.temperature ?? 0.5,
+            reasoning_budget_tokens: 384,
+            reasoning_budget_message: '\n\nI have enough to act now.\n',
+            // Keep the same tool definition as the first planning call so llama.cpp
+            // can reuse Slot 1's exact prompt prefix. JSON is validated locally.
+            tools: [CONSULT_ASSISTANT_TOOL],
+            messages: this.messages,
+            signal: slotSignal,
+          })
+      );
+      lastTimings = finalRes.timings;
+      this.recordTimings(finalRes.timings);
+      const hasActBreak = finalRes.content.includes('[[ACT_BREAK_READY]]');
+      const cleanContent = finalRes.content.replace(/\s*\[\[ACT_BREAK_READY\]\]\s*/g, '\n').trim();
+      if (hasActBreak && this.contextPercent() >= 65) this.pendingActBreak = true;
+      const parsed = parseBeatQueue(cleanContent);
+      this.messages.push({ role: 'assistant', content: cleanContent });
+      return { queue: parsed, timings: lastTimings, consultCount };
+    }
+
+    throw new Error('Slot1Session.draftArcBeats exceeded maximum consult_assistant rounds.');
+  }
+
+  /**
+   * Executes a single-pass ephemeral unit audit + Story Hook harvest without leaving
+   * the raw audit prompt or patch diffs inside Slot 1's persistent messages[].
+   */
+  async auditAndHarvest(
+    unitId: string,
+    stagedOrLiveText: string,
+    activeBeats: Beat[],
+    signal?: AbortSignal
+  ): Promise<{ verdict: AuditVerdict; timings?: LlamaTimings }> {
+    const ephemeralTurn: ChatMessage = {
+      role: 'user',
+      content: [
+        this.auditPrompt,
+        '',
+        '### Active Beats',
+        JSON.stringify(activeBeats, null, 2),
+        '',
+        `### Unit "${unitId}" Prose`,
+        stagedOrLiveText,
+      ].join('\n') + `\n${formatRuntimeMeter({ ctxTokens: this.estimateMessageTokens(), ctxLimit: runtimeContextLimit(), cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
+    };
+
+    const res = await this.options.scheduler.run(
+      { slotId: 2, priority: 'HIGH', signal },
+      (slotSignal) =>
+        this.options.client.chatCompletions({
+          id_slot: 2,
+          cache_prompt: true,
+          temperature: 0.1,
+          chat_template_kwargs: { enable_thinking: false },
+          reasoning_budget_tokens: Number(process.env.SLOT1_AUDIT_REASONING_BUDGET_TOKENS ?? process.env.SLOT1_AUDIT_REASONING_BUDGET ?? 0),
+          response_format: AUDIT_RESPONSE_FORMAT,
+          messages: [...this.messages, ephemeralTurn],
+          signal: slotSignal,
+        })
+    );
+
+    const verdict = AuditVerdictSchema.parse(extractJsonPayload(res.content));
+
+    // Append only the concise approval summary; the raw audit prompt and diffs stay ephemeral.
+    const delivered =
+      verdict.completed_beats.length > 0 ? verdict.completed_beats.join(', ') : 'none';
+    const hooks = verdict.hooks_kept.length > 0 ? verdict.hooks_kept.join('; ') : 'none';
+    this.messages.push({
+      role: 'assistant',
+      content: `[Unit ${unitId} Approved | Delivered beats: ${delivered} | Hooks kept: ${hooks}]`,
+    });
+
+    return { verdict, timings: res.timings };
+  }
+
+  /**
+   * Consolidates long-running Slot 1 session into author_intent.md when token usage
+   * crosses actConsolidateThreshold, then resets messages[] keeping author_intent.md + last 2 units.
+   */
+  async consolidateAct(
+    repoDir: string,
+    signal?: AbortSignal
+  ): Promise<{ consolidated: boolean; tokensBefore: number }> {
+    const tokensBefore = this.estimateMessageTokens();
+    const naturalBreak = this.pendingActBreak && this.contextPercent() >= 65;
+    if (tokensBefore < this.actConsolidateThreshold && !naturalBreak) {
+      return { consolidated: false, tokensBefore };
+    }
+
+    const consolidateReq: ChatMessage = {
+      role: 'user',
+      content: `${[
+        'Act boundary reached. Consolidate all subjective arc plans, active tensions, and long-term authorial intentions into a clean updated `author_intent.md` Markdown document.',
+        'Output ONLY the Markdown content for `author_intent.md`.',
+      ].join('\n')}\n${formatRuntimeMeter({ ctxTokens: tokensBefore, ctxLimit: runtimeContextLimit(), cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
+    };
+
+    const res = await this.options.scheduler.run(
+      { slotId: 1, priority: 'NORMAL', signal },
+      (slotSignal) =>
+        this.options.client.chatCompletions({
+          id_slot: 1,
+          cache_prompt: true,
+          temperature: 0.3,
+          messages: [...this.messages, consolidateReq],
+          signal: slotSignal,
+        })
+    );
+
+    const updatedIntent = res.content.trim() || '# Author Intent\n';
+    writeTextNormalized(path.join(repoDir, 'author_intent.md'), updatedIntent + '\n');
+
+    // Keep last 2 committed units as clean recap in reset context
+    const unitFiles = sortUnitFilesByNumber(
+      listMarkdownFiles(path.join(repoDir, 'units'), new Set(['TIMELINE.md']))
+    );
+    const lastTwo = unitFiles.slice(-2);
+    const recapBlocks: string[] = [];
+    for (const file of lastTwo) {
+      try {
+        const parsed = parseUnitMarkdown(
+          file,
+          readTextNormalized(path.join(repoDir, 'units', file))
+        );
+        recapBlocks.push(`### ${parsed.unitId}\n${parsed.body.trim()}`);
+      } catch {
+        // skip unparseable unit
+      }
+    }
+
+    this.messages = this.buildInitialMessages(recapBlocks.join('\n\n'));
+    this.lastReportedTokens = 0;
+    this.pendingActBreak = false;
+    await this.options.client.eraseSlot(1, signal);
+
+    return { consolidated: true, tokensBefore };
+  }
+}

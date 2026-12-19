@@ -1,0 +1,663 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  LlamaClient,
+  Slot2AgentRunner,
+  SlotScheduler,
+  type LlamaTimings,
+  type Slot2ProgressEvent,
+  type TaskPriority,
+} from '@story-harness/llm';
+import {
+  commitUnit,
+  expandDesk,
+  listMarkdownFiles,
+  loadDebts,
+  normalizeNewlines,
+  readTextNormalized,
+  toPosixPath,
+  writeTextNormalized,
+} from '@story-harness/repo';
+import { loadPrompt } from './prompts.ts';
+
+export interface Slot2ServiceOptions {
+  client: LlamaClient;
+  scheduler: SlotScheduler;
+  promptsDir?: string;
+  maxSteps?: number;
+  maxDurationMs?: number;
+  toolTimeoutMs?: number;
+  reasoningBudget?: number;
+}
+
+export interface ConsultAssistantInput {
+  request: string;
+  need: string;
+  verbatim?: boolean;
+  priority?: TaskPriority;
+  signal?: AbortSignal;
+}
+
+export interface ConsultAssistantResult {
+  brief: string;
+  stepsUsed: number;
+  cacheHits: number;
+  timings?: LlamaTimings;
+}
+
+export interface ReconcileAndCurateInput {
+  unitId: string;
+  unitPath: string;
+  unitText: string;
+  hookNotes?: string[];
+  isMaterialHint?: boolean;
+  externalSignals?: Record<string, unknown>;
+  strictEngineAuthority?: boolean;
+  authorizedEvents?: unknown[];
+  signal?: AbortSignal;
+}
+
+export interface ReconcileAndCurateResult {
+  unitId: string;
+  commitHash: string;
+  tag: string;
+  deskDelta: string;
+  stepsUsed: number;
+  cacheHits: number;
+  timings?: LlamaTimings;
+}
+
+export interface IngestArchiveInput {
+  sourcePathOrUrl?: string;
+  sourceName: string;
+  type: 'md' | 'local' | 'url' | 'fanfic' | 'crawl';
+  /** UTF-8 Markdown uploaded by a browser file picker; never treated as a server-side path. */
+  bibleText?: string;
+  signal?: AbortSignal;
+  onProgress?: (ev: Slot2ProgressEvent) => void;
+  onPhase?: (phase: 'splitting_bible' | 'ingesting_canon') => void;
+}
+
+export interface IngestArchiveResult {
+  archiveDir: string;
+  indexPath: string;
+  stepsUsed: number;
+  erasedSlot: number | null;
+}
+
+function isUnsupportedSlotErase(error: unknown): boolean {
+  const message = (error as Error)?.message ?? String(error);
+  return /slots\/\d+\?action=erase failed \(501\)/i.test(message)
+    && /does not support slots action|not_supported_error/i.test(message);
+}
+
+export interface MarkdownArchiveSection {
+  source: string;
+  heading: string;
+  relativePath: string;
+  lineCount: number;
+}
+
+function markdownLineCount(text: string): number {
+  const lines = normalizeNewlines(text).split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  return lines.length;
+}
+
+function headingSlug(heading: string): string {
+  return heading.replace(/^#{1,6}\s*/, '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64) || 'section';
+}
+
+function splitMarkdownLines(heading: string, lines: string[], limit = 150): Array<{ heading: string; lines: string[] }> {
+  if (lines.length <= limit) return [{ heading, lines }];
+  const h3Starts = lines.flatMap((line, index) => /^###\s+/.test(line) ? [index] : []);
+  if (h3Starts.length === 0) {
+    const parent = lines[0] ?? heading;
+    const content = lines.slice(1);
+    const parts: Array<{ heading: string; lines: string[] }> = [];
+    for (let offset = 0, part = 1; offset < content.length; offset += limit - 1, part++) {
+      parts.push({ heading: `${heading} (part ${part})`, lines: [parent, ...content.slice(offset, offset + limit - 1)] });
+    }
+    return parts;
+  }
+
+  const parent = lines[0] ?? heading;
+  const firstH3 = h3Starts[0]!;
+  const parts: Array<{ heading: string; lines: string[] }> = [];
+  const preamble = lines.slice(1, firstH3);
+  if (preamble.some((line) => line.trim())) parts.push({ heading: `${heading} (introduction)`, lines: [parent, ...preamble] });
+  for (let i = 0; i < h3Starts.length; i++) {
+    const start = h3Starts[i]!;
+    const end = h3Starts[i + 1] ?? lines.length;
+    const subsection = lines.slice(start, end);
+    const subheading = subsection[0]!.trim();
+    const body = subsection.slice(1);
+    if (subsection.length <= limit) {
+      parts.push({ heading: `${heading} / ${subheading.replace(/^###\s+/, '')}`, lines: [parent, ...subsection] });
+    } else {
+      for (let offset = 0, part = 1; offset < body.length; offset += limit - 2, part++) {
+        parts.push({ heading: `${heading} / ${subheading.replace(/^###\s+/, '')} (part ${part})`, lines: [parent, subheading, ...body.slice(offset, offset + limit - 2)] });
+      }
+    }
+  }
+  return parts;
+}
+
+/** Split long archive Markdown into deterministic, heading-preserving files and write an index. */
+export function splitLongMarkdownArchive(archiveDir: string, lineThreshold = 100): MarkdownArchiveSection[] {
+  const sources = fs.readdirSync(archiveDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.md') && entry.name.toLowerCase() !== 'index.md')
+    .map((entry) => entry.name)
+    .sort((a, b) => a.localeCompare(b));
+  const sections: MarkdownArchiveSection[] = [];
+  const sectionDir = path.join(archiveDir, 'sections');
+  for (const source of sources) {
+    const sourceText = readTextNormalized(path.join(archiveDir, source));
+    const lines = sourceText.split('\n');
+    if (lines.at(-1) === '') lines.pop();
+    if (lines.length <= lineThreshold) continue;
+
+    const groups: Array<{ heading: string; lines: string[] }> = [];
+    const preamble: string[] = [];
+    let current: { heading: string; lines: string[] } | undefined;
+    for (const line of lines) {
+      if (/^##\s+/.test(line)) {
+        current = { heading: line.trim(), lines: [line] };
+        groups.push(current);
+      } else if (current) current.lines.push(line);
+      else preamble.push(line);
+    }
+    if (preamble.some((line) => line.trim())) groups.unshift({ heading: `# ${path.basename(source, '.md')} — Introduction`, lines: preamble });
+    if (groups.length === 0) groups.push({ heading: `# ${path.basename(source, '.md')}`, lines });
+
+    for (const group of groups) {
+      for (const part of splitMarkdownLines(group.heading, group.lines)) {
+        const index = String(sections.length + 1).padStart(3, '0');
+        const relativePath = `sections/${index}_${headingSlug(part.heading)}.md`;
+        const text = `${part.lines.join('\n').trimEnd()}\n`;
+        fs.mkdirSync(sectionDir, { recursive: true });
+        writeTextNormalized(path.join(archiveDir, relativePath), text);
+        sections.push({ source, heading: part.heading, relativePath, lineCount: markdownLineCount(text) });
+      }
+    }
+  }
+  if (sections.length > 0) {
+    const toc = [
+      '# Archive INDEX',
+      '',
+      'Deterministic section map for long Markdown sources. Source files remain archived unchanged.',
+      '',
+      '## Sections',
+      ...sections.map((section) => `- [${section.heading}](./${toPosixPath(section.relativePath)}) — ${section.lineCount} lines (source: ${section.source})`),
+      '',
+    ].join('\n');
+    writeTextNormalized(path.join(archiveDir, 'INDEX.md'), toc);
+  }
+  return sections;
+}
+
+function getLatestNumericUnit(repoDir: string): number {
+  const unitFiles = listMarkdownFiles(path.join(repoDir, 'units'), new Set(['TIMELINE.md']));
+  let maxNum = 0;
+  for (const f of unitFiles) {
+    const m = f.match(/(\d+)/);
+    if (m) {
+      const n = Number.parseInt(m[1]!, 10);
+      if (n > maxNum) maxNum = n;
+    }
+  }
+  return maxNum;
+}
+
+function capBriefWords(text: string, maxWords = 150): string {
+  const trimmed = text.trim();
+  if (!trimmed) return 'Unestablished in canon';
+  const words = trimmed.split(/\s+/);
+  return words.length <= maxWords ? trimmed : words.slice(0, maxWords).join(' ');
+}
+
+function computeDeskDelta(
+  before: ReturnType<typeof expandDesk>,
+  after: ReturnType<typeof expandDesk>
+): string {
+  const beforeMap = new Map(before.items.map((it) => [it.pointer, it]));
+  const afterMap = new Map(after.items.map((it) => [it.pointer, it]));
+
+  const added: string[] = [];
+  const removed: string[] = [];
+  const updated: string[] = [];
+
+  for (const [ptr, afterItem] of afterMap) {
+    const prev = beforeMap.get(ptr);
+    if (!prev) {
+      added.push(`+ ${ptr} (${afterItem.tokens}t)`);
+    } else if (prev.content !== afterItem.content || prev.sticky !== afterItem.sticky) {
+      updated.push(`~ ${ptr} (${prev.tokens}t -> ${afterItem.tokens}t)`);
+    }
+  }
+  for (const [ptr, prev] of beforeMap) {
+    if (!afterMap.has(ptr)) {
+      removed.push(`- ${ptr} (${prev.tokens}t)`);
+    }
+  }
+
+  const changes = [...added, ...removed, ...updated];
+  if (changes.length === 0) {
+    return `DeskDelta (desk_showrunner.md ${after.totalTokens}/${after.maxTokens}t): no pointer changes.`;
+  }
+  return `DeskDelta (desk_showrunner.md ${before.totalTokens}t -> ${after.totalTokens}/${after.maxTokens}t):\n${changes.join('\n')}`;
+}
+
+export class Slot2Service {
+  private readonly options: Slot2ServiceOptions;
+  private readonly systemPrompt: string;
+
+  constructor(options: Slot2ServiceOptions) {
+    this.options = options;
+    this.systemPrompt = loadPrompt('slot2_assistant', options.promptsDir);
+  }
+
+  /**
+   * Builds the fresh per-request archive snapshot for Slot 2:
+   * entities/INDEX.md + expanded desk sizes + active debts (with [STALE >8u] flags).
+   */
+  buildFreshSnapshot(repoDir: string): string {
+    const indexPath = path.join(repoDir, 'entities', 'INDEX.md');
+    const indexContent = fs.existsSync(indexPath)
+      ? readTextNormalized(indexPath).trim()
+      : '# Entity Index\n(empty)';
+
+    const showrunner = expandDesk(repoDir, 'desk_showrunner.md');
+    const stage = expandDesk(repoDir, 'desk_stage.md');
+
+    const formatDeskBlock = (label: string, rawContent: string, d: ReturnType<typeof expandDesk>) => {
+      const header = `- ${label}: ${d.totalTokens}/${d.maxTokens} tok${d.overBudget ? ' [OVER BUDGET]' : ''}`;
+      const rawBlock = `### RAW FILE CONTENT — ${label} (actual pointer lines stored in this file)\n${rawContent.trim() || '(empty)'}`;
+      if (d.items.length === 0) return `${rawBlock}\n\n### EXPANDED PREVIEW — ${label} (READ-ONLY token reference; not stored in the desk file)\n${header} (empty)`;
+      const items = d.items
+        .map((it) => {
+          const content = it.content
+            .split('\n')
+            .map((line) => `      ${line}`)
+            .join('\n');
+          const sticky = it.sticky ? ` | sticky: ${it.sticky}` : '';
+          return `  - ${it.pointer}${sticky}: ${it.tokens} tok${content ? `\n${content}` : ''}`;
+        })
+        .join('\n');
+      return `${rawBlock}\n\n### EXPANDED PREVIEW — ${label} (READ-ONLY token reference; not stored in the desk file)\n${header}\n${items}`;
+    };
+    const showrunnerRaw = fs.existsSync(path.join(repoDir, 'desk_showrunner.md'))
+      ? readTextNormalized(path.join(repoDir, 'desk_showrunner.md')).trim()
+      : '';
+    const stageRaw = fs.existsSync(path.join(repoDir, 'desk_stage.md'))
+      ? readTextNormalized(path.join(repoDir, 'desk_stage.md')).trim()
+      : '';
+
+    const maxUnit = getLatestNumericUnit(repoDir);
+    const { debts } = loadDebts(repoDir);
+    const activeDebts = debts.filter((d) => d.status !== 'RESOLVED');
+    const debtLines =
+      activeDebts.length === 0
+        ? ['- (none)']
+        : activeDebts.map((d) => {
+            const createdNum =
+              typeof d.created_unit === 'number'
+                ? d.created_unit
+                : Number.parseInt(d.created_unit.match(/(\d+)/)?.[1] ?? '0', 10);
+            const staleTag = d.status !== 'RESOLVED' && maxUnit - createdNum > 8 ? ' [STALE >8u]' : '';
+            return `- ${d.debt_id} (${d.type} | ${d.status}${staleTag}) — ${d.summary}`;
+          });
+
+    return [
+      '## Archive Snapshot',
+      '### Entity Index',
+      indexContent,
+      '',
+      '### Desk Budgets',
+      formatDeskBlock('desk_showrunner.md', showrunnerRaw, showrunner),
+      formatDeskBlock('desk_stage.md', stageRaw, stage),
+      '',
+      '### Active Debts',
+      ...debtLines,
+    ].join('\n');
+  }
+
+  /**
+   * Answers Slot 1 lore/canon queries using ephemeral Slot 2 investigation.
+   */
+  async consultAssistant(
+    repoDir: string,
+    input: ConsultAssistantInput
+  ): Promise<ConsultAssistantResult> {
+    const runner = new Slot2AgentRunner({
+      client: this.options.client,
+      scheduler: this.options.scheduler,
+      repoDir,
+      systemPrompt: this.systemPrompt,
+      maxSteps: this.options.maxSteps,
+      maxDurationMs: this.options.maxDurationMs,
+      priority: input.priority ?? 'HIGH',
+      toolTimeoutMs: this.options.toolTimeoutMs,
+      reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
+      reasoningBudgetMessage: '\n\nI have enough to act now.\n',
+      revertOnFailure: true,
+    });
+
+    const snapshot = this.buildFreshSnapshot(repoDir);
+    const task = [
+      'Answer the following canon consultation concisely (<= 150 words).',
+      'Do NOT edit repo files or invent missing lore; if absent from the archive, answer "Unestablished in canon".',
+      `- Request: ${input.request}`,
+      `- Need: ${input.need}`,
+      `- Verbatim quotes required: ${input.verbatim ? 'yes' : 'no'}`,
+    ].join('\n');
+
+    const res = await runner.run({
+      freshSnapshot: snapshot,
+      task,
+      signal: input.signal,
+    });
+
+    return {
+      brief: capBriefWords(res.content),
+      stepsUsed: res.stepsUsed,
+      cacheHits: res.cacheHits,
+      timings: res.timings,
+    };
+  }
+
+  /**
+   * Reconciles unit frontmatter, material-delta entity/debt updates, and desk pointers via Slot 2,
+   * then deterministically runs commitUnit(repoDir, unitId) with a 1-step lint repair retry.
+   */
+  async reconcileAndCurate(
+    repoDir: string,
+    input: ReconcileAndCurateInput
+  ): Promise<ReconcileAndCurateResult> {
+    const beforeDesk = expandDesk(repoDir, 'desk_showrunner.md');
+
+    const runner = new Slot2AgentRunner({
+      client: this.options.client,
+      scheduler: this.options.scheduler,
+      repoDir,
+      systemPrompt: this.systemPrompt,
+      maxSteps: this.options.maxSteps,
+      maxDurationMs: this.options.maxDurationMs,
+      priority: 'NORMAL',
+      toolTimeoutMs: this.options.toolTimeoutMs,
+      reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
+      reasoningBudgetMessage: '\n\nI have enough to act now.\n',
+      revertOnFailure: true,
+    });
+
+    const hookSection =
+      input.hookNotes && input.hookNotes.length > 0
+        ? `Story Hooks harvested by Slot 1:\n${input.hookNotes.map((h) => `- ${h}`).join('\n')}`
+        : 'Story Hooks: none.';
+
+    const materialGuidance =
+      input.isMaterialHint === false
+        ? 'Material-Delta Hint: quiet scene (use fast path—finalize unit frontmatter and skip entity edits unless a hidden material state changed).'
+        : 'Material-Delta Hint: update entities/*.md / debts.yaml only for persistent material deltas, and curate desk_showrunner.md & desk_stage.md pointers.';
+    const externalSignals = input.externalSignals
+      ? `Qualitative external signals for turn_events.json:\n${JSON.stringify(input.externalSignals, null, 2)}`
+      : 'No external engine signals were supplied; do not create or update turn_events.json for this unit.';
+
+    const task = [
+      `Reconcile committed-ready unit "${input.unitId}" at "${toPosixPath(input.unitPath)}".`,
+      'The harness has already written the complete Slot 0 prose body to this unit file. Preserve the body exactly; replace only the YAML frontmatter meaning: PENDING with a concise causal meaning.',
+      materialGuidance,
+      externalSignals,
+      hookSection,
+      'Ensure the unit file has valid YAML frontmatter (strand, optional relation/time_label, causal meaning) and NO manual tags/entities arrays.',
+      'Do NOT run git commit or git tag; leave clean edited files in the working tree.',
+      '',
+      'Unit Prose Reference:',
+      input.unitText,
+    ].join('\n');
+
+    const res = await runner.run({
+      freshSnapshot: this.buildFreshSnapshot(repoDir),
+      task,
+      signal: input.signal,
+    });
+
+    let totalSteps = res.stepsUsed;
+    let totalCacheHits = res.cacheHits;
+    let lastTimings = res.timings;
+
+    if (input.strictEngineAuthority) {
+      const eventsPath = path.join(repoDir, 'turn_events.json');
+      if (fs.existsSync(eventsPath)) {
+        try {
+          const value = JSON.parse(readTextNormalized(eventsPath)) as Record<string, unknown> | unknown[];
+          const eventKey = !Array.isArray(value) && Array.isArray(value.story_events) ? 'story_events' : 'events';
+          const events = Array.isArray(value) ? value : ((value.story_events ?? value.events ?? []) as unknown[]);
+          const allowed = new Set((input.authorizedEvents ?? []).map((item) => JSON.stringify(item)));
+          const authorized = events.filter((item) => {
+            if (!item || typeof item !== 'object') return false;
+            const rec = item as Record<string, unknown>;
+            const details = rec.details && typeof rec.details === 'object' ? rec.details as Record<string, unknown> : {};
+            return details.engine_authorized === true || allowed.has(JSON.stringify(item));
+          });
+          writeTextNormalized(eventsPath, JSON.stringify(Array.isArray(value) ? authorized : { ...value, [eventKey]: authorized }, null, 2) + '\n');
+        } catch { writeTextNormalized(eventsPath, JSON.stringify({ plot_significance: 'minor', events: [] }, null, 2) + '\n'); }
+      }
+    }
+
+    let commitRes = commitUnit(repoDir, input.unitId);
+    if (!commitRes.ok) {
+      const lintErrText = commitRes.errors
+        .map((e) => `- [${e.code}] ${e.file ?? ''} ${e.message}`.trim())
+        .join('\n');
+
+      const repairRes = await runner.run({
+        freshSnapshot: this.buildFreshSnapshot(repoDir),
+        task: [
+          `commitUnit("${input.unitId}") failed lintRepo() with these errors:`,
+          lintErrText,
+          'Fix ONLY these lint issues in the working tree without running git commit.',
+        ].join('\n'),
+        signal: input.signal,
+      });
+
+      totalSteps += repairRes.stepsUsed;
+      totalCacheHits += repairRes.cacheHits;
+      lastTimings = repairRes.timings ?? lastTimings;
+
+      commitRes = commitUnit(repoDir, input.unitId);
+      if (!commitRes.ok) {
+        const remaining = commitRes.errors
+          .map((e) => `[${e.code}] ${e.message}`)
+          .join('; ');
+        throw new Error(`commitUnit("${input.unitId}") failed after repair pass: ${remaining}`);
+      }
+    }
+
+    const afterDesk = expandDesk(repoDir, 'desk_showrunner.md');
+    const deskDelta = computeDeskDelta(beforeDesk, afterDesk);
+
+    return {
+      unitId: input.unitId,
+      commitHash: commitRes.commitHash,
+      tag: commitRes.tag,
+      deskDelta,
+      stepsUsed: totalSteps,
+      cacheHits: totalCacheHits,
+      timings: lastTimings,
+    };
+  }
+
+  /**
+   * Ingests a local file/directory or external source into archives/<sourceName>/,
+   * runs Slot 2 to build archives/<sourceName>/INDEX.md + starter entities, and erases Slot 2 afterward.
+   */
+  async ingestArchive(
+    repoDir: string,
+    input: IngestArchiveInput
+  ): Promise<IngestArchiveResult> {
+    const safeName = input.sourceName
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    if (!safeName) {
+      throw new Error(`Invalid archive sourceName: "${input.sourceName}"`);
+    }
+
+    const archiveRelDir = `archives/${safeName}`;
+    const archiveDir = path.join(repoDir, 'archives', safeName);
+    fs.mkdirSync(archiveDir, { recursive: true });
+
+    if (input.type === 'md') {
+      const uploaded = input.bibleText;
+      if (uploaded !== undefined) {
+        const requestedName = path.basename(input.sourceName).replace(/[^a-zA-Z0-9._-]/g, '_');
+        const filename = /\.md$/i.test(requestedName) ? requestedName : `${requestedName || 'bible'}.md`;
+        writeTextNormalized(path.join(archiveDir, filename), uploaded);
+      } else {
+        if (!input.sourcePathOrUrl?.trim()) throw new Error('A Story Bible Markdown path or uploaded bibleText is required.');
+        const src = path.resolve(input.sourcePathOrUrl);
+        if (!fs.existsSync(src)) throw new Error(`Story Bible source not found: ${src}`);
+        const stat = fs.statSync(src);
+        if (stat.isDirectory()) {
+          const files = fs.readdirSync(src, { withFileTypes: true }).filter((entry) => entry.isFile() && /\.md$/i.test(entry.name));
+          for (const entry of files) writeTextNormalized(path.join(archiveDir, path.basename(entry.name)), readTextNormalized(path.join(src, entry.name)));
+          if (files.length === 0) throw new Error(`Story Bible directory contains no Markdown files: ${src}`);
+        } else if (/\.md$/i.test(src)) {
+          writeTextNormalized(path.join(archiveDir, path.basename(src)), readTextNormalized(src));
+        } else {
+          throw new Error(`Story Bible source must be a .md file or directory of Markdown files: ${src}`);
+        }
+      }
+    } else if (input.type === 'local') {
+      if (!input.sourcePathOrUrl?.trim()) throw new Error('A local archive source path is required.');
+      const src = path.resolve(input.sourcePathOrUrl);
+      if (!fs.existsSync(src)) {
+        throw new Error(`Local archive source not found: ${src}`);
+      }
+      const stat = fs.statSync(src);
+      if (stat.isDirectory()) {
+        for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+          if (entry.isFile() && /\.(md|txt)$/i.test(entry.name)) {
+            const content = readTextNormalized(path.join(src, entry.name));
+            writeTextNormalized(path.join(archiveDir, entry.name), content);
+          }
+        }
+      } else if (/\.(md|txt)$/i.test(src)) {
+        const content = readTextNormalized(src);
+        writeTextNormalized(path.join(archiveDir, path.basename(src)), content);
+      } else {
+        const markitdown = Bun.which('markitdown');
+        if (!markitdown) {
+          throw new Error(
+            `Cannot convert non-markdown file "${src}" without "markitdown" CLI on PATH.`
+          );
+        }
+        const proc = Bun.spawnSync({
+          cmd: [markitdown, src],
+          stdin: 'ignore',
+          stdout: 'pipe',
+          stderr: 'pipe',
+        });
+        if (proc.exitCode !== 0) {
+          throw new Error(`markitdown failed: ${new TextDecoder().decode(proc.stderr)}`);
+        }
+        const md = normalizeNewlines(new TextDecoder().decode(proc.stdout));
+        const outName = `${path.basename(src, path.extname(src))}.md`;
+        writeTextNormalized(path.join(archiveDir, outName), md);
+      }
+    } else {
+      const cliName =
+        input.type === 'fanfic' ? 'fanficfare' : input.type === 'crawl' ? 'crawl4ai' : 'markitdown';
+      const cliPath = Bun.which(cliName);
+      if (!cliPath) {
+        throw new Error(
+          `External archive ingestion type "${input.type}" requires "${cliName}" on PATH.`
+        );
+      }
+      if (!input.sourcePathOrUrl?.trim()) throw new Error(`Archive type "${input.type}" requires a source path or URL.`);
+      const proc = Bun.spawnSync({
+        cmd: [cliPath, input.sourcePathOrUrl],
+        cwd: archiveDir,
+        stdin: 'ignore',
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      if (proc.exitCode !== 0) {
+        throw new Error(`${cliName} failed: ${new TextDecoder().decode(proc.stderr)}`);
+      }
+      const outText = normalizeNewlines(new TextDecoder().decode(proc.stdout));
+      if (outText.trim().length > 0 && fs.readdirSync(archiveDir).length === 0) {
+        writeTextNormalized(path.join(archiveDir, 'source.md'), outText);
+      }
+    }
+
+    input.signal?.throwIfAborted();
+    input.onPhase?.('splitting_bible');
+    const markdownSections = splitLongMarkdownArchive(archiveDir);
+    const deterministicIndex = markdownSections.length > 0
+      ? readTextNormalized(path.join(archiveDir, 'INDEX.md')).trim()
+      : '';
+    const runner = new Slot2AgentRunner({
+      client: this.options.client,
+      scheduler: this.options.scheduler,
+      repoDir,
+      systemPrompt: this.systemPrompt,
+      maxSteps: this.options.maxSteps,
+      maxDurationMs: this.options.maxDurationMs,
+      priority: 'NORMAL',
+      toolTimeoutMs: this.options.toolTimeoutMs,
+      maxOutputLines: markdownSections.length > 0 ? 250 : undefined,
+      maxOutputChars: markdownSections.length > 0 ? 10_000 : undefined,
+      reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
+      reasoningBudgetMessage: '\n\nI have enough to act now.\n',
+      revertOnFailure: true,
+    });
+
+    let res: Awaited<ReturnType<typeof runner.run>>;
+    let erasedSlot: number | null = 2;
+    try {
+      input.onPhase?.('ingesting_canon');
+      res = await runner.run({
+        freshSnapshot: this.buildFreshSnapshot(repoDir),
+        task: [
+          `An external archive was placed in "${archiveRelDir}/".`,
+          ...(markdownSections.length > 0 ? [
+            'A deterministic INDEX.md section map has already been generated. Preserve its section links and line counts; add any concise canon summary without replacing the TOC.',
+            `Section TOC:\n${deterministicIndex}`,
+            'Read listed section files in small batches of up to two files per cat/bash call, keeping each output within the 250-line / 10000-character cap.',
+            'Extract the archive in one pass. Batch all related entities/*.md creation in 1–2 compound bash commands with multiple heredocs; batch the debts.yaml, desk, and INDEX edits rather than making many small tool calls.',
+          ] : [
+            `Create "${archiveRelDir}/INDEX.md" summarizing its contents, and bootstrap key starter entities in "entities/" if appropriate.`,
+          ]),
+          ...(input.type === 'md' ? [
+            'STORY BIBLE CANON POLICY: These Markdown files are the authoritative canon for this story. Preserve explicit facts faithfully; do not contradict them, silently reinterpret them, or invent unsupported details.',
+            'Read every archived Markdown source. Extract persistent characters, locations, factions, objects, and world rules into flat entities/*.md with accurate ## Invariants and ## Epoch: main sections. Keep explicit facts distinct from uncertain implications.',
+            'Capture planned promises/payoffs as debts.yaml entries with type FORWARD_PREREQUISITE, status OPEN, created_unit: 0, and a concise summary. Do not turn unplanned speculation into a debt.',
+            'Populate both desk_showrunner.md and desk_stage.md with selective pointers to the extracted canon, using POSIX-style wikilinks. Keep each desk within its existing token budget.',
+            'Extract any explicit POV, grammatical tense, tone, or prose-style rules stated in the Story Bible into reader_taste.md. Add concise narrative_profile.yaml style_notes only when an appropriate style_notes field already exists or can be updated safely; do not invent stylistic preferences.',
+            'Write a concise, usable starter INDEX.md that summarizes the authoritative canon and points Slot 1 toward the important facts and planned setups.',
+          ] : []),
+          'Do NOT run git commit.',
+        ].join('\n'),
+        ...(markdownSections.length > 0 ? { maxOutputLines: 250, maxOutputChars: 10_000 } : {}),
+        signal: input.signal,
+        onProgress: input.onProgress,
+      });
+    } finally {
+      try {
+        await this.options.client.eraseSlot(2);
+      } catch (error) {
+        if (!isUnsupportedSlotErase(error)) throw error;
+        erasedSlot = null;
+      }
+    }
+
+    return {
+      archiveDir: archiveRelDir,
+      indexPath: `${archiveRelDir}/INDEX.md`,
+      stepsUsed: res.stepsUsed,
+      erasedSlot,
+    };
+  }
+}

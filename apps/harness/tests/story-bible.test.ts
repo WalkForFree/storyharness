@@ -1,0 +1,270 @@
+import { afterAll, afterEach, expect, it } from 'bun:test';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { LlamaClient, SlotScheduler } from '@story-harness/llm';
+import { initStoryRepo, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
+import { createHarnessServer } from '../src/server.ts';
+import { SessionZeroService, Slot2Service, splitLongMarkdownArchive } from '../src/index.ts';
+import { startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
+
+const mock: MockCycleServer = startMockCycleServer();
+const tempDirs: string[] = [];
+function tempDir(): string { const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'story-bible-test-')); tempDirs.push(dir); return dir; }
+afterEach(() => { mock.reset(); while (tempDirs.length) fs.rmSync(tempDirs.pop()!, { recursive: true, force: true }); });
+afterAll(() => mock.stop());
+
+it('ingests an uploaded Story Bible before author intent and extracts its canon', async () => {
+  const repoDir = tempDir();
+  const bibleText = '# The Harbor Bible\n\nElena is a courier. Pier 09 is under permanent quarantine. The seal-maker is revealed at the third harbor visit.\n';
+  const client = new LlamaClient({ baseUrl: mock.baseUrl });
+  const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+  const slot2Service = new Slot2Service({ client, scheduler });
+  const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
+  const canonBootstrap = `mkdir -p entities
+cat > archives/story_bible_md/INDEX.md << 'EOF'
+# Story Bible INDEX
+## Summary
+Elena is a courier in a quarantined harbor. The seal-maker reveal is planned for the third harbor visit.
+## Canon
+- Elena — courier; never abandons a promise.
+- Pier 09 — permanently quarantined.
+- Planned setup — reveal the seal-maker at the third harbor visit.
+EOF
+cat > entities/elena.md << 'EOF'
+---
+kind: person
+status: active
+aliases: [the courier]
+---
+## Invariants
+- Elena is a courier and never abandons a promise.
+## Epoch: main
+### Showrunner
+- The seal-maker is revealed at the third harbor visit.
+### Stage
+- Elena moves carefully through the quarantined harbor.
+EOF
+cat > entities/pier_09.md << 'EOF'
+---
+kind: location
+status: active
+---
+## Invariants
+- Pier 09 is under permanent quarantine.
+## Epoch: main
+### Showrunner
+- The quarantine is an established world rule.
+### Stage
+- The harbor remains sealed off.
+EOF
+cat > debts.yaml << 'EOF'
+debts:
+  - debt_id: reveal_seal_maker
+    type: FORWARD_PREREQUISITE
+    summary: Reveal the seal-maker at the third harbor visit.
+    entities: [elena]
+    status: OPEN
+    created_unit: 0
+    earliest_unit: 3
+    rule: Do not reveal the seal-maker before the third harbor visit.
+EOF
+cat > desk_showrunner.md << 'EOF'
+# Desk: Showrunner
+- [[entities/elena.md#main/Showrunner]]
+- [[entities/pier_09.md#main/Showrunner]]
+- [[debts.yaml#reveal_seal_maker]]
+EOF
+cat > desk_stage.md << 'EOF'
+# Desk: Stage
+- [[entities/elena.md#main/Stage]]
+- [[entities/pier_09.md#main/Stage]]
+EOF`;
+
+  let ingestionPrompt = '';
+  let authorIntentPrompt = '';
+  let canonExistedBeforeIntent = false;
+  mock.enqueueChat(2, {
+    tool_calls: [{ id: 'extract_bible_canon', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: canonBootstrap }) } }],
+    finish_reason: 'tool_calls',
+    onReceive: (body) => { ingestionPrompt = String(((body.messages as Array<{ content?: string }>).at(-1)?.content) ?? ''); },
+  });
+  mock.enqueueChat(2, { content: 'Story Bible archived and canon extracted.' });
+  mock.enqueueChat(2, {
+    content: '# Author Intent\n\nPreserve Elena, the quarantine, and the third-visit reveal.\n',
+    onReceive: (body) => {
+      const messages = body.messages as Array<{ role: string; content?: string }>;
+      authorIntentPrompt = String(messages.at(-1)?.content ?? '');
+      canonExistedBeforeIntent = fs.existsSync(path.join(repoDir, 'archives', 'story_bible_md', 'INDEX.md'))
+        && fs.existsSync(path.join(repoDir, 'entities', 'elena.md'));
+    },
+  });
+  mock.enqueueChat(2, { content: 'Genesis complete; retain the extracted Bible canon.' });
+
+  const result = await sessionZero.igniteStory(repoDir, {
+    premise: '',
+    narrativeProfile: { preferred_cycle: 'A' },
+    seedArchive: { sourceName: 'story_bible.md', type: 'md', bibleText },
+    gitAuthor: { name: 'Bible Test', email: 'bible@example.test' },
+  });
+
+  expect(canonExistedBeforeIntent).toBe(true);
+  expect(ingestionPrompt).toContain('STORY BIBLE CANON POLICY');
+  expect(ingestionPrompt).toContain('FORWARD_PREREQUISITE');
+  expect(authorIntentPrompt).toContain('Concise Seed Archive Summary');
+  expect(authorIntentPrompt).toContain('Starter Story Bible INDEX.md');
+  expect(authorIntentPrompt).toContain('third harbor visit');
+  expect(result.authorIntent).toContain('third-visit reveal');
+  expect(readTextNormalized(path.join(repoDir, 'archives', 'story_bible_md', 'story_bible.md'))).toContain('permanent quarantine');
+  expect(readTextNormalized(path.join(repoDir, 'entities', 'pier_09.md'))).toContain('permanent quarantine');
+  expect(readTextNormalized(path.join(repoDir, 'debts.yaml'))).toContain('FORWARD_PREREQUISITE');
+  expect(readTextNormalized(path.join(repoDir, 'desk_showrunner.md'))).toContain('reveal_seal_maker');
+  expect(readTextNormalized(path.join(repoDir, 'desk_stage.md'))).toContain('pier_09');
+}, 20000);
+
+it('copies Story Bible Markdown from either a single file or a directory into the archive', async () => {
+  const repoDir = tempDir(); initStoryRepo(repoDir);
+  const sourceDir = path.join(repoDir, 'sources'); fs.mkdirSync(sourceDir, { recursive: true });
+  writeTextNormalized(path.join(sourceDir, 'bible.md'), '# File Bible\n\nA lighthouse watches the inlet.\n');
+  writeTextNormalized(path.join(sourceDir, 'characters.md'), '# Characters\n\nMara is the keeper.\n');
+  const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
+  mock.enqueueChat(2, { content: 'Single-file Bible indexed.' });
+  await service.ingestArchive(repoDir, { sourcePathOrUrl: path.join(sourceDir, 'bible.md'), sourceName: 'single_file', type: 'md' });
+  mock.enqueueChat(2, { content: 'Directory Bible indexed.' });
+  await service.ingestArchive(repoDir, { sourcePathOrUrl: sourceDir, sourceName: 'directory', type: 'md' });
+  expect(readTextNormalized(path.join(repoDir, 'archives', 'single_file', 'bible.md'))).toContain('lighthouse');
+  expect(readTextNormalized(path.join(repoDir, 'archives', 'directory', 'characters.md'))).toContain('Mara');
+}, 20000);
+
+it('does not abort archive ingestion when the server explicitly lacks slot erase support', async () => {
+  const repoDir = tempDir(); initStoryRepo(repoDir);
+  const client = new LlamaClient({ baseUrl: mock.baseUrl });
+  client.eraseSlot = async () => { throw new Error('llama-server /slots/2?action=erase failed (501): {"type":"not_supported_error","message":"This server does not support slots action"}'); };
+  mock.enqueueChat(2, { content: 'Archive indexed.' });
+  const service = new Slot2Service({ client, scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
+  const result = await service.ingestArchive(repoDir, { sourceName: 'archive', type: 'md', bibleText: '# Bible\n' });
+  expect(result.erasedSlot).toBeNull();
+}, 15000);
+
+it('accepts uploaded bibleText through POST /api/stories when the premise is empty', async () => {
+  const root = tempDir();
+  const client = new LlamaClient({ baseUrl: mock.baseUrl });
+  const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+  const server = createHarnessServer({ port: 0, hostname: '127.0.0.1', storiesRoot: path.join(root, 'stories'), stateDir: path.join(root, 'state'), client, scheduler });
+  mock.enqueueChat(2, { content: 'Story Bible archived and indexed.' });
+  mock.enqueueChat(2, { content: '# Author Intent\n\nA coastal mystery centered on Mara.\n' });
+  mock.enqueueChat(2, { content: 'Genesis bootstrap complete.' });
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.port}/api/stories`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'uploaded_bible', premise: '',
+        narrative_profile: { delivery_scope: 'chapter', preferred_cycle: 'A', agency_lock: true, strict_engine_authority: false },
+        seedArchive: { type: 'md', sourceName: 'browser-bible.md', bibleText: '# Harbor Bible\n\nMara keeps the lighthouse.\n' },
+      }),
+    });
+    expect(response.status).toBe(201);
+    const created = await response.json() as { id: string; repoDir: string };
+    expect(created.id).toBe('uploaded_bible');
+    expect(readTextNormalized(path.join(created.repoDir, 'archives', 'browser_bible_md', 'browser-bible.md'))).toContain('Mara keeps the lighthouse');
+  } finally { server.stop(true); }
+}, 20000);
+
+it('streams ignition phases, Slot 2 progress, intent tokens, ready state, and handles client aborts', async () => {
+  const root = tempDir();
+  const client = new LlamaClient({ baseUrl: mock.baseUrl });
+  const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+  const server = createHarnessServer({ port: 0, hostname: '127.0.0.1', storiesRoot: path.join(root, 'stories'), stateDir: path.join(root, 'state'), client, scheduler });
+  mock.enqueueChat(2, { content: 'Bible indexed.' });
+  mock.enqueueChat(2, { content: '# Author Intent\n\nKeep the harbor mystery.' });
+  mock.enqueueChat(2, { content: 'Bootstrap complete.' });
+  try {
+    const response = await fetch(`http://127.0.0.1:${server.port}/api/stories?stream=1`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ id: 'streamed_bible', premise: '', seedArchive: { type: 'md', sourceName: 'story_bible', bibleText: '# Harbor Bible\n\nMara guards the harbor.' } }),
+    });
+    const streamText = await response.text();
+    expect(response.headers.get('content-type')).toContain('text/event-stream');
+    expect(streamText).toContain('event: phase');
+    expect(streamText).toContain('splitting_bible');
+    expect(streamText).toContain('ingesting_canon');
+    expect(streamText).toContain('event: progress');
+    expect(streamText).toContain('step_start');
+    expect(streamText).toContain('event: token');
+    expect(streamText).toContain('Author Intent');
+    expect(streamText).toContain('event: ready');
+    expect(streamText).toContain('streamed_bible');
+
+    mock.enqueueChat(2, { content: 'Slow response.', delayMs: 1000 });
+    const abort = new AbortController();
+    const pending = fetch(`http://127.0.0.1:${server.port}/api/stories?stream=1`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify({ id: 'cancelled_ignition', premise: 'A short test.' }), signal: abort.signal,
+    });
+    const abortResponse = await pending;
+    const reader = abortResponse.body!.getReader();
+    await reader.read();
+    const nextRead = reader.read();
+    abort.abort();
+    await expect(nextRead).rejects.toMatchObject({ name: 'AbortError' });
+    await reader.cancel().catch(() => undefined);
+    expect(abort.signal.aborted).toBe(true);
+  } finally { server.stop(true); }
+}, 20000);
+
+it('splits a 500-line Bible deterministically and exposes the larger ingest bash cap', async () => {
+  const repoDir = tempDir(); initStoryRepo(repoDir);
+  fs.appendFileSync(path.join(repoDir, '.git', 'config'), '\n[user]\n\tname = Section Test\n\temail = sections@example.test\n', 'utf8');
+  runGit(repoDir, ['add', '-A']); runGit(repoDir, ['commit', '-m', 'section test baseline']);
+  const sourceDir = path.join(repoDir, 'sources'); fs.mkdirSync(sourceDir, { recursive: true });
+  const groups = [
+    { heading: 'Characters', subsections: ['Character Facts', 'Relationships'] },
+    { heading: 'Locations', subsections: ['Location Facts', 'World Rules'] },
+    { heading: 'Planned Setups', subsections: ['Promises', 'Payoffs'] },
+  ];
+  const bible = ['# Long Story Bible', ...groups.flatMap((group, groupIndex) => [
+    `## ${group.heading}`,
+    ...group.subsections.flatMap((subheading, subIndex) => [
+      `### ${subheading}`,
+      ...Array.from({ length: 100 }, (_, line) => `${group.heading} canon fact ${line + 1}: detail ${groupIndex + 1}.${subIndex + 1}.`),
+    ]),
+  ])].join('\n') + '\n';
+  const sourcePath = path.join(sourceDir, 'bible.md'); writeTextNormalized(sourcePath, bible);
+
+  const splitDir = path.join(repoDir, 'preflight_archive'); fs.mkdirSync(splitDir, { recursive: true });
+  writeTextNormalized(path.join(splitDir, 'bible.md'), bible);
+  const split = splitLongMarkdownArchive(splitDir);
+  expect(bible.split('\n').filter(Boolean)).toHaveLength(610);
+  expect(readTextNormalized(path.join(splitDir, 'bible.md'))).toBe(bible);
+  expect(split.length).toBe(7);
+  expect(split.every((section) => section.lineCount <= 150)).toBe(true);
+  const toc = readTextNormalized(path.join(splitDir, 'INDEX.md'));
+  expect(toc).toContain('sections/002_characters_character_facts.md');
+  expect(toc).toContain('lines (source: bible.md)');
+
+  let capturedTask = '';
+  let capturedSectionOutput = '';
+  mock.enqueueChat(2, {
+    tool_calls: [{ id: 'read_long_section', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'cat archives/long_bible/sections/002_characters_character_facts.md' }) } }],
+    finish_reason: 'tool_calls',
+  });
+  mock.enqueueChat(2, {
+    content: 'Read the section and proceed with the canon extraction.',
+    onReceive: (body) => {
+      const messages = body.messages as Array<{ role: string; content?: string }>;
+      capturedTask = String(messages.find((message) => message.role === 'user')?.content ?? '');
+      capturedSectionOutput = String(messages.find((message) => message.role === 'tool')?.content ?? '');
+    },
+  });
+  const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
+  await service.ingestArchive(repoDir, { sourcePathOrUrl: sourcePath, sourceName: 'long_bible', type: 'md' });
+  expect(capturedTask).toContain('250-line / 10000-character cap');
+  expect(capturedTask).toContain('up to two files per cat/bash call');
+  expect(capturedTask).toContain('1–2 compound bash commands');
+  expect(capturedTask).toContain('sections/002_characters_character_facts.md');
+  expect(capturedSectionOutput.split(/\r?\n/).length).toBeGreaterThan(80);
+  expect(capturedSectionOutput.length).toBeGreaterThan(2500);
+  expect(capturedSectionOutput).not.toContain('[TRUNCATED:');
+  expect(readTextNormalized(path.join(repoDir, 'archives', 'long_bible', 'bible.md'))).toBe(bible);
+}, 20000);

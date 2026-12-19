@@ -1,0 +1,18 @@
+import { BookOpen, FileText } from 'lucide-react';
+import type { StoryUnit } from '../api/client';
+import { unitId } from '../api/client';
+
+export function UnitSidebar({ units, staged, selected, onSelect }: { units: StoryUnit[]; staged: StoryUnit[]; selected: string | null; onSelect: (id: string) => void }) {
+  const rows = [...units.map((unit) => ({ unit, isStaged: false })), ...staged.map((unit) => ({ unit, isStaged: true }))];
+  return <aside className="sidebar">
+    <div className="sidebar-heading"><span>MANUSCRIPT</span><span>{units.length.toString().padStart(2, '0')}</span></div>
+    <div className="sidebar-section"><BookOpen size={14}/><span>Reading order</span></div>
+    {rows.length === 0 ? <div className="empty-sidebar">Your story will take shape here.</div> : rows.map(({ unit, isStaged }) => {
+      const id = unitId(unit);
+      return <button key={id} className={`unit-row ${selected === id ? 'selected' : ''}`} onClick={() => onSelect(id)}>
+        <FileText size={15}/><span>{id.replaceAll('_', ' ')}</span>{isStaged && <small>Staged</small>}
+      </button>;
+    })}
+    <div className="sidebar-foot">Markdown archive <span>·</span> Git-backed</div>
+  </aside>;
+}

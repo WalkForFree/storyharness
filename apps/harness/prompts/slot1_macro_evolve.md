@@ -1,0 +1,1 @@
+Evolve the story's macroplot upward from recent live turns and Slot 2's desk delta. Evaluate active and deferred hooks in `debts.yaml`; maintain canon, preserve unresolved tensions, and avoid scripting scene prose. Return a compact `## Macro Compass` of about 200 tokens, followed by optional concise `## Debt Guidance`.

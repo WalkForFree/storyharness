@@ -1,0 +1,1 @@
+Audit the live passage against engine authority, agency locks, and the supplied world facts. Return JSON with `valid` (boolean) and `reason` (string). Reject only an explicit contradiction or unauthorized action.

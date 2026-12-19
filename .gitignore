@@ -1,0 +1,22 @@
+﻿node_modules/
+dist/
+*.tsbuildinfo
+
+# Upstream read-only reference (nested .git repo)
+ref/
+
+# Local runtime state, stories, and traces
+apps/harness/.state/
+stories/
+smoke-trace.*
+*.trace.jsonl
+*.log
+
+# Secrets / local env overrides
+.env
+.env.*
+!.env.example
+
+# OS / Editor noise
+.DS_Store
+Thumbs.db

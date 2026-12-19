@@ -1,0 +1,340 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { DebtEntry } from '@story-harness/shared';
+import type { ParsedEntity } from './parsers.ts';
+import { loadDebts, loadEntities, resolveEntityChain } from './repoLoader.ts';
+import {
+  countTokens,
+  extractEntitySlugFromRef,
+  readTextNormalized,
+  toPosixPath,
+} from './utils.ts';
+
+export const DESK_BUDGETS = {
+  'desk_showrunner.md': 3500,
+  'desk_stage.md': 800,
+} as const;
+
+export type DeskName = keyof typeof DESK_BUDGETS;
+
+export interface ExpandedDeskItem {
+  line: number;
+  pointer: string;
+  resolvedPointer: string;
+  sticky?: string;
+  content: string;
+  tokens: number;
+}
+
+export interface DeskExpansionResult {
+  ok: boolean;
+  desk: string;
+  maxTokens: number;
+  totalTokens: number;
+  overBudget: boolean;
+  items: ExpandedDeskItem[];
+  errors: string[];
+  expandedText: string;
+  diagnostic?: string;
+}
+
+function formatDebtEntry(debt: DebtEntry): string {
+  const lines: string[] = [
+    `debt_id: ${debt.debt_id}`,
+    `type: ${debt.type}`,
+    `status: ${debt.status}`,
+    `summary: ${debt.summary}`,
+    `entities: [${debt.entities.join(', ')}]`,
+    `created_unit: ${debt.created_unit}`,
+  ];
+  if (debt.earliest_unit !== undefined) lines.push(`earliest_unit: ${debt.earliest_unit}`);
+  if (debt.rule) lines.push(`rule: ${debt.rule}`);
+  if (debt.candidate_explanations && debt.candidate_explanations.length > 0) {
+    lines.push(`candidate_explanations: ${debt.candidate_explanations.join('; ')}`);
+  }
+  if (debt.resolution) lines.push(`resolution: ${debt.resolution}`);
+  return lines.join('\n');
+}
+
+export interface PointerResolveContext {
+  repoDir: string;
+  entities: Map<string, ParsedEntity>;
+  debtMap: Map<string, DebtEntry>;
+}
+
+export type ResolvePointerResult =
+  | { ok: true; resolvedPointer: string; content: string }
+  | { ok: false; error: string };
+
+/**
+ * Resolves a single pointer target (without outer [[ ]]) to its verbatim archive content.
+ * Supports:
+ * - entities/<slug>.md#Invariants
+ * - entities/<slug>.md#<epoch>/<Section>
+ * - entities/<slug>.md (whole entity body, or resolved through merged_into)
+ * - debts.yaml#<debt_id>
+ * - units/<file>.md:<start>-<end> (and staged/<file>.md:<start>-<end>)
+ */
+export function resolvePointerTarget(
+  ctx: PointerResolveContext,
+  rawTarget: string
+): ResolvePointerResult {
+  const target = toPosixPath(rawTarget.trim());
+
+  // 1. debts.yaml#<debt_id>
+  if (target.startsWith('debts.yaml#')) {
+    const debtId = target.slice('debts.yaml#'.length).trim();
+    if (!debtId) {
+      return { ok: false, error: `Missing debt_id in pointer "[[${target}]]"` };
+    }
+    const debt = ctx.debtMap.get(debtId);
+    if (!debt) {
+      return { ok: false, error: `Unresolved debt pointer "[[${target}]]": "${debtId}" not found in debts.yaml` };
+    }
+    return {
+      ok: true,
+      resolvedPointer: `debts.yaml#${debtId}`,
+      content: formatDebtEntry(debt),
+    };
+  }
+
+  // 2. units/<file>.md:<start>-<end> or staged/<file>.md:<start>-<end>
+  const sliceMatch = target.match(/^((?:units|staged)\/[a-zA-Z0-9_.-]+\.md):(\d+)-(\d+)$/);
+  if (sliceMatch) {
+    const relPath = sliceMatch[1]!;
+    const startLine = Number.parseInt(sliceMatch[2]!, 10);
+    const endLine = Number.parseInt(sliceMatch[3]!, 10);
+    const fullPath = path.join(ctx.repoDir, relPath);
+    if (!fs.existsSync(fullPath)) {
+      return { ok: false, error: `Unresolved unit slice "[[${target}]]": file "${relPath}" not found` };
+    }
+    const lines = readTextNormalized(fullPath).split('\n');
+    if (startLine < 1 || endLine < startLine || endLine > lines.length) {
+      return {
+        ok: false,
+        error: `Invalid line slice "[[${target}]]": range ${startLine}-${endLine} out of bounds (file has ${lines.length} lines)`,
+      };
+    }
+    return {
+      ok: true,
+      resolvedPointer: `${relPath}:${startLine}-${endLine}`,
+      content: lines.slice(startLine - 1, endLine).join('\n'),
+    };
+  }
+
+  // 3. Entity pointers: entities/<slug>.md#<fragment> or <slug>#<fragment>
+  const hashIdx = target.indexOf('#');
+  const basePath = hashIdx >= 0 ? target.slice(0, hashIdx) : target;
+  const fragment = hashIdx >= 0 ? target.slice(hashIdx + 1).trim() : '';
+
+  const slug = extractEntitySlugFromRef(basePath);
+  if (!slug || (basePath.includes('/') && !basePath.startsWith('entities/'))) {
+    // Check if it is a direct file pointer like units/unit_01.md or archives/...
+    const directPath = path.join(ctx.repoDir, basePath);
+    if (fs.existsSync(directPath) && fs.statSync(directPath).isFile()) {
+      return {
+        ok: true,
+        resolvedPointer: basePath,
+        content: readTextNormalized(directPath).trim(),
+      };
+    }
+    return { ok: false, error: `Unresolved pointer "[[${target}]]"` };
+  }
+
+  const resolved = resolveEntityChain(ctx.entities, slug);
+  if (!resolved.ok) {
+    if (resolved.reason === 'cycle') {
+      return {
+        ok: false,
+        error: `Redirect cycle resolving "[[${target}]]": ${resolved.chain.join(' -> ')}`,
+      };
+    }
+    return {
+      ok: false,
+      error: `Unresolved entity pointer "[[${target}]]": entity "${slug}" not found (chain: ${resolved.chain.join(' -> ')})`,
+    };
+  }
+
+  const entity = resolved.entity;
+  const resolvedBase = `entities/${entity.slug}.md`;
+
+  if (!fragment) {
+    return {
+      ok: true,
+      resolvedPointer: resolvedBase,
+      content: entity.body.trim(),
+    };
+  }
+
+  if (fragment.toLowerCase() === 'invariants') {
+    if (!entity.invariantsRaw && entity.invariantLines.length === 0) {
+      return {
+        ok: false,
+        error: `Unresolved section "[[${target}]]": "## Invariants" missing or empty in "${resolvedBase}"`,
+      };
+    }
+    return {
+      ok: true,
+      resolvedPointer: `${resolvedBase}#Invariants`,
+      content: entity.invariantsRaw,
+    };
+  }
+
+  const slashIdx = fragment.indexOf('/');
+  if (slashIdx <= 0) {
+    return {
+      ok: false,
+      error: `Invalid entity fragment "[[${target}]]": expected "#Invariants" or "#<epoch>/<Section>"`,
+    };
+  }
+
+  const epochId = fragment.slice(0, slashIdx).trim();
+  const sectionName = fragment.slice(slashIdx + 1).trim();
+  const epoch = entity.epochMap.get(epochId);
+  if (!epoch) {
+    return {
+      ok: false,
+      error: `Unresolved epoch "[[${target}]]": "## Epoch: ${epochId}" not found in "${resolvedBase}"`,
+    };
+  }
+
+  const exactSection = epoch.sections[sectionName];
+  const matchedKey =
+    exactSection !== undefined
+      ? sectionName
+      : Object.keys(epoch.sections).find((k) => k.toLowerCase() === sectionName.toLowerCase());
+
+  if (!matchedKey) {
+    return {
+      ok: false,
+      error: `Unresolved section "[[${target}]]": "### ${sectionName}" not found under "## Epoch: ${epochId}" in "${resolvedBase}"`,
+    };
+  }
+
+  return {
+    ok: true,
+    resolvedPointer: `${resolvedBase}#${epochId}/${matchedKey}`,
+    content: epoch.sections[matchedKey] ?? '',
+  };
+}
+
+/**
+ * Parses and expands a desk manifest (desk_showrunner.md or desk_stage.md) verbatim,
+ * preserving `| sticky: ...` notes, following `merged_into` redirects, and checking
+ * token budgets with exact per-item cost breakdown on overflow.
+ */
+export function expandDesk(
+  repoDir: string,
+  deskFile: DeskName | string,
+  maxTokensOverride?: number
+): DeskExpansionResult {
+  const maxTokens =
+    maxTokensOverride ??
+    (deskFile in DESK_BUDGETS ? DESK_BUDGETS[deskFile as DeskName] : 3500);
+  const fullPath = path.join(repoDir, deskFile);
+
+  if (!fs.existsSync(fullPath)) {
+    return {
+      ok: false,
+      desk: deskFile,
+      maxTokens,
+      totalTokens: 0,
+      overBudget: false,
+      items: [],
+      errors: [`Missing desk manifest "${deskFile}"`],
+      expandedText: '',
+      diagnostic: `Missing desk manifest "${deskFile}"`,
+    };
+  }
+
+  const { entities, errors: entityErrors } = loadEntities(repoDir);
+  const { debtMap, error: debtError } = loadDebts(repoDir);
+  const errors: string[] = [...entityErrors];
+  if (debtError) errors.push(debtError);
+
+  const ctx: PointerResolveContext = { repoDir, entities, debtMap };
+  const raw = readTextNormalized(fullPath);
+  const lines = raw.split('\n');
+
+  const items: ExpandedDeskItem[] = [];
+  const expandedBlocks: string[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const lineNum = i + 1;
+    const lineText = lines[i]!;
+    const trimmed = lineText.trim();
+    if (!trimmed) continue;
+
+    // Match pointer line containing [[...]] and optional | sticky: ...
+    const ptrMatch = trimmed.match(/\[\[([^\[\]\n]+?)\]\]/);
+    if (!ptrMatch) {
+      // Non-pointer heading or note line: keep in expanded output and account for tokens
+      if (!trimmed.startsWith('#')) {
+        expandedBlocks.push(trimmed);
+        items.push({
+          line: lineNum,
+          pointer: '(note)',
+          resolvedPointer: '(note)',
+          content: trimmed,
+          tokens: countTokens(trimmed),
+        });
+      }
+      continue;
+    }
+
+    const pointerTarget = ptrMatch[1]!.trim();
+    const stickyMatch = trimmed.match(/\|\s*sticky:\s*(.+)$/i);
+    const sticky = stickyMatch ? stickyMatch[1]!.trim() : undefined;
+
+    const resolved = resolvePointerTarget(ctx, pointerTarget);
+    if (!resolved.ok) {
+      errors.push(`${deskFile}:${lineNum}: ${resolved.error}`);
+      continue;
+    }
+
+    const header = sticky
+      ? `### [[${resolved.resolvedPointer}]] | sticky: ${sticky}`
+      : `### [[${resolved.resolvedPointer}]]`;
+    const block = resolved.content.length > 0 ? `${header}\n${resolved.content}` : header;
+    const itemTokens = countTokens(block);
+
+    expandedBlocks.push(block);
+    items.push({
+      line: lineNum,
+      pointer: `[[${pointerTarget}]]`,
+      resolvedPointer: `[[${resolved.resolvedPointer}]]`,
+      sticky,
+      content: resolved.content,
+      tokens: itemTokens,
+    });
+  }
+
+  const expandedText = expandedBlocks.join('\n\n');
+  const totalTokens = countTokens(expandedText);
+  const overBudget = totalTokens > maxTokens;
+
+  let diagnostic: string | undefined;
+  if (overBudget) {
+    const sortedBreakdown = [...items].sort((a, b) => b.tokens - a.tokens);
+    const breakdownLines = sortedBreakdown.map((item) => {
+      const stickyLabel = item.sticky ? ` (sticky: ${item.sticky})` : '';
+      return `  - ${item.pointer}${stickyLabel}: ${item.tokens} tok`;
+    });
+    diagnostic =
+      `${deskFile} exceeds token budget (${totalTokens} / ${maxTokens} tok). Item costs:\n` +
+      breakdownLines.join('\n');
+    errors.push(diagnostic);
+  }
+
+  return {
+    ok: errors.length === 0 && !overBudget,
+    desk: deskFile,
+    maxTokens,
+    totalTokens,
+    overBudget,
+    items,
+    errors,
+    expandedText,
+    diagnostic,
+  };
+}

@@ -1,0 +1,24 @@
+{
+  "name": "story-harness",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "test": "bun test apps packages",
+    "typecheck": "tsc --noEmit && bun run --cwd apps/web typecheck",
+    "dev:harness": "bun --watch apps/harness/src/dev.ts",
+    "dev:web": "bun run --cwd apps/web dev"
+  },
+  "dependencies": {
+    "js-tiktoken": "^1.0.21",
+    "yaml": "^2.7.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@types/bun": "^1.2.4",
+    "typescript": "^5.8.2"
+  }
+}
