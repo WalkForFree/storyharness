@@ -1,141 +1,68 @@
-Here is the **consolidated synthesis of the Archive**—the complete storage, indexing, temporal, and integrity layer behind the Story Engine.
+# Slot 2 — The Assistant Specification
 
-Designed around **plain Markdown + YAML + Git + `ripgrep` (`rg`)**, it eliminates databases and sync bugs while staying **100% genre-agnostic, medium-agnostic, and archive-agnostic**.
+## 1. Core Identity & Harness Setup
+- **Role:** Archive-agnostic researcher, bilingual prose-to-JSON translator, dual-desk curator, and two-way bridge connecting `Slot 0` (Scene Writer / Director) and `Slot 1` (Persistent Author / Showrunner).
+- **Execution:** Bounded ReAct agent (`id_slot: 2`, `llama-server -np 3 -kvu`, `stream: true`, `cache_prompt: true`, `temperature: 0.2`) with a generous safety fuse (`maxSteps: 25` via `SLOT2_MAX_STEPS`, `maxDurationMs: 300_000` via `SLOT2_MAX_DURATION_MS`, **no** stuck-loop detector).
+- **Model/Gemma-4 Thinking Rules (Tool Calls):**
+  - Keep thinking enabled with `reasoning_budget_tokens: 128` and `reasoning_budget_message: "\n\nI have enough to act now.\n"`.
+  - Replay `reasoning_content` on assistant `tool_calls` messages across steps.
+  - Do **not** include instructions about how to think/reason inside tool-enabled system prompts.
+  - Keep tool parameter keys strictly alphabetical (`dictsort` safety).
+- **Tool Surface (2 Standard Coding-Agent Tools — Zero Custom CLIs):**
+  1. **`bash(command, timeout_sec?)`** *(native Windows Git Bash `bash.exe` + `rg.exe`; `cwd` locked to repo; `timeout_sec` clamped `5–300`, default `30`; `taskkill /PID <pid> /T /F` on timeout/abort; `stdout`+`stderr` truncated at ~`2,500` chars / `80` lines; blocks raw `git commit` and `git tag`)*:
+     - Reading/searching (`rg`, `sed -n`, `head`, `tail`, `cat`, `git show/log/diff`), writing small 5–15 line pointer files (`cat << 'EOF' > desk_*.md`), batching multi-file heredocs, and calling external archive/wiki CLIs in `$PATH`.
+  2. **`str_replace(path, old_string, new_string)`** *(repo-contained, `\r\n` → `\n` normalized, exact single match required)*:
+     - Surgical mid-file updates inside `entities/*.md`, `debts.yaml`, `units/` frontmatter, and `reader_taste.md`.
 
----
+## 2. Invisible In-Process Linters & Zero-LLM Indexes
+Every file-mutating tool call runs `lintRepo()` in-process (no shell `.git/hooks/pre-commit`) and appends `[LINT OK]` or `[LINT ERR: ...]` straight into the `role: "tool"` output so `Slot 2` self-corrects:
+- **Syntax & Authority:** Validates YAML/JSON (`debts.yaml`, `turn_events.json`, frontmatter) and enforces `strict_engine_authority` when attached to an external engine.
+- **Flat Namespace & Anti-Duplicate Gate:** Enforces flat lowercase snake_case `entities/<slug>.md` (`kind:` freeform YAML, no subfolders). Rejects duplicate names/aliases against `INDEX.md` unless `distinct_from:` is set; transparently follows `merged_into: [[target]]` redirect stubs.
+- **Invariant Guard:** Inspects `git diff` on `## Invariants`—blocking silent edits/deletions unless linked to `debts.yaml` or marked `[retcon]`.
+- **Desk Budget & Pointer Verification:** Confirms all `[[path#Heading]]`, `[[path#epoch/Section]]`, and `[[units/unit.md:lines]]` pointers resolve and fit local `js-tiktoken` budgets (`desk_showrunner.md <= 3,500 tok`, `desk_stage.md <= 800 tok`), returning exact per-item token breakdowns on overflow.
+- **Temporal DAG Cycle Detection:** Checks both `units/*.md` (`after`/`before`/`parallel_with`) and `entities/*.md` (`## Epoch:` edges) for cycles and missing targets.
+- **Zero-LLM Auto-Generated Indexes** *(rebuilt on commit — never before lint passes, avoiding self-collision)*:
+  - `entities/INDEX.md`: Slugs, `kind`, `status`, `aliases`, `links`, Epoch DAG topology, and exact `#epoch/Section(Nt)` token sizes.
+  - `units/TIMELINE.md`: Grouped by `strand` / `## Unanchored / Liminal`, topologically sorted via `relation` + freeform `time_label`, pairing `Slot 2`'s causal `meaning:` with code-extracted `[entities]` (retroactively back-linking newly discovered entities across prior units).
 
-### 1. Directory Topology
+## 3. KV-Cache & Context Strategy
+- **Within a Request:** Keep multi-step ReAct history (`reasoning_content` + `tool_calls` + `tool` outputs) alive across steps.
+- **Across Requests (Ephemeral Branching Off Cached Root):** Never carry old `bash`/`rg` traces across separate tasks, and do not call `action=erase` after every request. Always start from:
+  `[Static Assistant System Prompt] + [Fresh Disk Snapshot: INDEX.md + annotated desk sizes + active debts (stale >8u flagged)] + [Task]`
+  `cache_prompt: true` keeps the system prompt (and unchanged snapshots) warm while dropping previous tool tails automatically. *(Reserve `POST /slots/2?action=erase` strictly for clearing giant one-off `ingest` runs.)*
+- **Live Runtime Meter (KV-Safe):** Append `[meter: step=N | ctx=X/Y (Z%) | cache=W% | elapsed=Ts]` at the end of each dynamic `role: "tool"` output (setting `nearFuse` only when `step >= maxSteps - 3`). Never mutate `messages[0]`.
 
-```text
-story-repo/ (.git)
-├── narrative_profile.yaml     # Delivery cadence, agency_lock, strict_engine_authority
-├── reader_taste.md            # ~10–15 compact Reader/Player stylistic rules
-├── author_intent.md           # Author's subjective long-arc notes (Author-owned; read-only to Slot 2)
-├── desk_showrunner.md         # Slot 1 pointer manifest (<= 3,500 tok expanded) + sticky notes
-├── desk_stage.md              # Slot 0 pointer manifest (<= 800 tok expanded) + stage notes
-├── debts.yaml                 # Bidirectional hooks: UNEXPLAINED_DEBT | DEFERRED | FORWARD_PREREQUISITE
-├── turn_events.json           # Outbound qualitative story_events JSON for External Game Engines
-│
-├── entities/                  # STRICTLY FLAT namespace (no subfolders, lowercase snake_case)
-│   ├── INDEX.md               # Auto-generated (0 LLM): aliases, status, Epoch DAG, #Section(tok)
-│   ├── elena.md               # Living state node (Invariants + Epoch DAGs)
-│   └── hooded_courier.md      # Optional 2-line redirect stub (merged_into: [[elena]])
-│
-├── units/                     # Immutable committed narrative units (Reading Order)
-│   ├── TIMELINE.md            # Auto-generated (0 LLM): sorted by strand + topological DAG + entities
-│   ├── unit_01.md             # Pure prose/dialogue + lightweight YAML (strand, relation, meaning)
-│   └── unit_02.md
-│
-├── staged/                    # Mutable lookahead buffer (Cycle A Mode B only; max_lead = 1)
-│   └── unit_03.md
-│
-├── states/                    # Optional standalone fallback (ONLY when no External Engine attached)
-│   └── main.yaml              # Freeform per-strand invariants (no mandatory clock/weather fields)
-│
-└── archives/                  # Read-only external corpora (ingested via FanFicFare / MarkItDown / Crawl4AI)
-    └── setting_lore/
-        ├── INDEX.md
-        └── ...
-```
+## 4. Runtime Jobs (+ Explicit Setup)
 
----
+### Job 1 — On-Demand Investigative Researcher *(Sync — Called by `Slot 1` via `consult_assistant`)*
+- Translates plain-English requests (`recall_canon`, `check_state`, `find_hooks`, `check_ripple`, `world_research`, `verbatim`) into iterative `bash` lookups:
+  - Boolean/semantic `rg` intersections across `units/TIMELINE.md`.
+  - Historical entity snapshots via `git show <unit_tag>:entities/<slug>.md`.
+  - External sources under `archives/` or `$PATH` CLIs (enforcing Canon Precedence: `units/ > external wikis > reference fics`).
+- Returns a neutral brief (`<= 150` words; exact quotes when `verbatim: true`; strictly `"Unestablished in canon"` if absent).
 
-### 2. Canonical Entity Node (`entities/<slug>.md`)
+### Job 2 — Post-Unit Two-Way Bridge *(After Every Completed/Promoted Unit)*
+Runs over `(Completed Unit + Script/Macro Compass + Cross-Review Hook Note if Cycle A)`:
+- **Material-Delta Rule:**
+  - **Quiet/Routine Unit (Fast Path):** Update `units/<unit>.md` frontmatter (`strand`, optional `relation`/`time_label`, causal `meaning:`), emit `turn_events.json` (`plot_significance: minor`), skip entity file edits completely.
+  - **Material Delta Occurred:**
+    1. **Entities (`str_replace` / `bash`):** Create recurring/state-bearing nodes (Persistence Gate — including factions/threats recurring across 2+ units), update `#Showrunner`/`#Stage` in place within the active `## Epoch:` (forking a new `## Epoch:` **only** on flashbacks, major time-skips, or route splits), and attach `[since: <epoch>]` invariants.
+    2. **Debts (`debts.yaml`):** Search `units/` via `rg` before opening `UNEXPLAINED_DEBT`, resolving payoffs, or updating `FORWARD_PREREQUISITE` / `DEFERRED` items.
+    3. **External Signals & Taste:** Write qualitative `story_events` JSON (`turn_events.json`, respecting `strict_engine_authority` + setting `plot_significance: major | minor` for Cycle B `Slot 1` waking) and clean conflicting rules in `reader_taste.md` inline when a veto occurs.
+    4. **Dual-Desk Curation (`cat << 'EOF' >`):** Update `desk_stage.md` (`<= 800 tok`, Director view for `Slot 0`) and `desk_showrunner.md` (`<= 3,500 tok`, Showrunner view for `Slot 1`: evict cold cards, promote discoveries, surface 1-hop Unknown Unknowns with `sticky:` notes).
+- **Deterministic Commit:** `Slot 2` leaves edits in the working tree. `apps/harness` calls `commitUnit(repoDir, unitId)` deterministically (lint → rebuild `INDEX.md`/`TIMELINE.md` → `git add` → `git commit` → `git tag`), feeding any lint error back into `Slot 2` for a repair pass if needed. On timeout/abort/exhaustion with `revertOnFailure: true`, dirty edits revert cleanly.
 
-Entities cover anything narratively persistent (characters, starships, factions, curses, rooms, artifacts), separated structurally without any hardcoded genre fields:
+### Job 3 — Tool-Less Fast Audits *(Keeps `Slot 1` KV Cache Unbroken)*
+- Cycle A **`1-Pass Audit`** and Cycle B optional **`turn_gate`** run on `id_slot: 2` with `chat_template_kwargs: { enable_thinking: false }`, **no `tools`**, and `json_schema` output—preventing `Slot 1` from ever losing its persistent tool-enabled KV cache.
 
-```markdown
----
-kind: person                   # Completely freeform (person, ship, syndicate, law, location)
-status: active                 # Or "deceased [unit_10]" / "destroyed [unit_10]" (NEVER deleted!)
-aliases: [El, the courier]
-links: [[marcus]], [[pier_09]]
----
-## Invariants
-- Hazel eyes; left-handed.
-- Crescent scar under left cheekbone [since: past_harbor].
+### Explicit One-Time Setup — Archive / Story Bible Ingestion
+- Supports local `.md` file, directory of `.md` files, browser-uploaded `bibleText`, or external sources converted via `FanFicFare`/`markitdown`/`crawl4ai` into `archives/<name>/`.
+- When starting from a Story Bible (`bible.md`), ingestion runs **before** `Slot 1` synthesizes `author_intent.md`: treats the Bible as authoritative canon, extracts starter `entities/*.md`, planned `FORWARD_PREREQUISITE` debts, and desk pointers, refreshes indexes, and calls `eraseSlot(2)` afterward.
 
-## Epoch: past_academy (before: past_harbor)
-### Showrunner
-- Idealistic recruit; trusts [[julian]] completely.
-### Stage
-- Clean navy uniform; unscarred; warm, open vocal cadence.
-
-## Epoch: past_harbor (after: past_academy, before: main)
-### Showrunner
-- Suspects Julian sold out the dock patrol.
-### Stage
-- Fresh stitches on left cheek; worn canvas jacket.
-
-## Epoch: main (after: past_harbor)
-### Showrunner
-- Hiding forged seal; wired emergency cash to "brother Leo" ([[debts.yaml#div_014]]).
-### Stage
-- Soaked grey trench coat; clipped speech without contractions when bluffing.
-```
-
-*   **Consistent Path Syntax:** Every linear story starts with `## Epoch: main` (`[[entities/elena.md#main/Stage]]`), so adding a flashback `## Epoch: past_academy` later uses the exact same `#epoch/Section` addressing with zero parser edge cases.
-*   **Golden Anti-Bloat Rules:**
-    1. **Persistence Gate:** Disposable extras/props stay in `units/` prose; only recurring/invariant/state-bearing elements get a file.
-    2. **Material-Delta Only:** Quiet scenes don't touch `entities/*.md` (raw `units/` carry micro-continuity).
-    3. **Edit In Place Per Strand, Fork Only on Discontinuities:** Continuous chapters update `## Epoch: main` in place (Git stores version ticks). Only create a new `## Epoch:` for flashbacks, major time-skips, or route splits (`diverged_from:`).
-    4. **Never Delete Dead/Destroyed Nodes:** Marking `status: deceased` preserves Unknown Unknowns (warning against visiting burned ruins) and retains `#Stage` voice/appearance for flashbacks.
-
----
-
-### 3. Two Cleanly Separated Temporal Axes
-
-| Axis | Owned By | Tracks | Key Operations |
-| :--- | :--- | :--- | :--- |
-| **Authoring & Version Time** | **Git** | Commit order (`unit_01 → unit_02`), exact historical snapshots of every entity, rollbacks | `git show unit_03:entities/elena.md`, `git reset --hard unit_07` |
-| **In-World Causal Story Time** | **`units/TIMELINE.md` + Entity `## Epoch:` DAGs** | Relative partial order (`after`, `before`, `parallel_with`, `unanchored`) grouped by `strand` + optional freeform `time_label` | Works with strict clocks, mythic eras, flashbacks, or timeless fever dreams without rigid timestamps |
-
----
-
-### 4. Zero-LLM Auto-Generated Indexes *(Rebuilt on Every Save/Commit)*
-
-1. **`entities/INDEX.md` (Solves Blind Heading Guessing & Budgets):**
-   ```markdown
-   - elena (person | active) | aliases: El, the courier | links: [[marcus]], [[pier_09]]
-     invariants(24t) | epochs: past_academy → past_harbor → main
-       #past_academy/Showrunner(55t), #past_academy/Stage(45t), #main/Showrunner(140t), #main/Stage(110t)
-   ```
-   Gives `Slot 2` exact entity slugs, aliases, link hops, status, and exact `#Section(tok)` sizes in one file.
-
-2. **`units/TIMELINE.md` (Solves Tag Rot & 5W1H Intersections):**
-   `Slot 2` writes *only* `strand`, optional `relation`/`time_label`, and causal **`meaning:`** in unit frontmatter. Python deterministically scans the unit text against all entity `aliases` + active `desk_stage.md` pointers to auto-populate **`[entities]`** (even retroactively back-linking newly discovered entities across earlier units!):
-   ```markdown
-   ## Strand: main
-   - [unit_01] ("Rainy night") [marcus, pier_09, vane] — Vane corners Marcus over the harbor arson.
-   - [unit_02] ("Later") [elena, forged_seal, laundromat_4th, marcus] — Elena claims to be an only child to deflect probing.
-
-   ## Strand: past_academy
-   - [unit_12] ("Before the harbor fire") [elena, julian] — Elena swears the dockside oath.
-
-   ## Unanchored / Liminal
-   - [unit_09] ("Dream") [elena, forged_seal] — Recurring nightmare of the flooded vault.
-   ```
-   Supports instant boolean + semantic `rg` pipes (`rg "elena" TIMELINE.md | rg -v "marcus" | rg -i "lie|deflect"`).
-
----
-
-### 5. Pointer-Based Desks & `debts.yaml`
-
-*   **Pointer Desks (`desk_showrunner.md` & `desk_stage.md`):** Tiny 5–15 line pointer lists (`- [[entities/elena.md#main/Stage]]`, `- [[debts.yaml#div_04]]`, `- [[units/unit_01.md:40-65]] | sticky: ...`). Middleware expands them **verbatim** via Python—zero LLM paraphrasing, zero loss of micro-traits.
-*   **Bidirectional `debts.yaml`:** Tracks `UNEXPLAINED_DEBT` (macro divergences turned into future twists), `DEFERRED` (user-postponed reveals with `earliest_unit`), and `FORWARD_PREREQUISITE` (setup required for End-First climaxes). Auto-flags entries untouched `> 8` units.
-
----
-
-### 6. Automatic Linter & External Corpus Boundary
-
-*   **Post-Write & `.git/hooks/pre-commit` Integrity Gate:**
-    1. Syntax valid (`YAML`/`JSON`).
-    2. Flat `entities/<snake_case>.md` path check + fuzzy slug/alias duplicate gate (`distinct_from:` escape hatch).
-    3. `[[wikilink]]` resolution (transparently following `merged_into:` stubs).
-    4. Exact `/tokenize` desk budget check (`<= 3,500` Showrunner, `<= 800` Stage).
-    5. `## Invariants` `git diff` guard (blocks silent edits without `debts.yaml` link or retcon).
-    6. DAG cycle check across both `TIMELINE.md` and `entities/*.md` epochs.
-*   **External Sources (`archives/` & `$PATH` CLIs):**
-    *   Static corpora (AO3/fanfic via `FanFicFare`, PDF/EPUB/HTML via `markitdown`/`crawl4ai`) live read-only under `archives/`, queried by `Slot 2` via `rg` alongside live `$PATH` scripts (`wiki-lookup`).
-    *   **Strict Canon Precedence:** `Tier 1 (units/ + entities/)` **always** overrides `Tier 2 (source wikis)` and `Tier 3 (reference fics)`.
-
+## 5. Hard Boundaries (Never Does)
+- Never writes narrative prose or alters `units/`/`staged/` story body text (frontmatter only).
+- Never executes raw `git commit` or `git tag` directly.
+- Never invents missing lore during lookups or reconciliation.
+- Never edits `author_intent.md` (Author-owned; read-only for `Slot 2` during `consult_assistant()`).
+- Never vetoes creative twists (records contradictions as `debts.yaml` hooks; only `strict_engine_authority` blocks invalid game mechanics).
+- Never runs background `P2` maintenance daemons or stuck-loop detectors.
