@@ -17,6 +17,7 @@ import {
   runGit,
 } from '@story-harness/repo';
 import type { NarrativeProfile } from '@story-harness/shared';
+import type { GenesisStep, GenesisStepStatus } from '@story-harness/shared';
 import { loadPrompt } from './prompts.ts';
 import type { IngestArchiveInput, Slot2Service } from './slot2Service.ts';
 
@@ -33,9 +34,15 @@ export interface IgniteStoryInput {
   premise: string;
   narrativeProfile?: Partial<NarrativeProfile>;
   seedArchive?: IngestArchiveInput;
+  ingestAction?: 'continue' | 'skip';
+  ingestMaxSteps?: number;
+  ingestCompleted?: boolean;
   gitAuthor?: { name: string; email: string };
   signal?: AbortSignal;
+  keepOnAbort?: boolean;
   onPhase?: (phase: 'splitting_bible' | 'ingesting_canon' | 'refreshing_indexes' | 'synthesizing_intent' | 'committing_genesis') => void;
+  onCheckpoint?: (step: GenesisStep, status: GenesisStepStatus, message?: string) => void;
+  onIngestionComplete?: (completed: boolean) => void;
   onProgress?: (ev: Slot2ProgressEvent) => void;
   onToken?: (token: string) => void;
 }
@@ -113,7 +120,7 @@ export class SessionZeroService {
       return await this.igniteStoryInternal(repoDir, input);
     } catch (error) {
       const committed = fs.existsSync(repoDir) && runGit(repoDir, ['tag', '--list', 'unit_00']).stdout.trim().length > 0;
-      if (!repoAlreadyExisted && input.signal?.aborted && !committed) fs.rmSync(repoDir, { recursive: true, force: true });
+      if (!input.keepOnAbort && !repoAlreadyExisted && input.signal?.aborted && !committed) fs.rmSync(repoDir, { recursive: true, force: true });
       throw error;
     }
   }
@@ -138,6 +145,7 @@ export class SessionZeroService {
 
     try {
       initStoryRepo(repoDir, { profile: input.narrativeProfile });
+      input.onCheckpoint?.('repo', 'done');
       if (input.gitAuthor) {
         const fs = await import('node:fs');
         fs.appendFileSync(
@@ -149,10 +157,26 @@ export class SessionZeroService {
 
       let archiveSummary = typeof ignition.archiveSummary === 'string' ? ignition.archiveSummary : '';
       let starterArchiveIndex = typeof ignition.starterArchiveIndex === 'string' ? ignition.starterArchiveIndex : '';
-      if (input.seedArchive && ignition.ingest_done !== true) {
+      const shouldIngest = !!input.seedArchive
+        && input.ingestAction !== 'skip'
+        && input.ingestCompleted !== true
+        && (input.ingestAction === 'continue' || input.ingestCompleted === false || ignition.ingest_done !== true);
+      if (input.ingestAction === 'skip') {
+        const message = 'Skipped remaining ingestion; kept existing entities.';
+        ignition = { ...ignition, ingest_done: true, ingestCompleted: true, indexes_done: true, bootstrap_done: true };
+        saveIgnition();
+        input.onIngestionComplete?.(true);
+        input.onCheckpoint?.('archives', 'skipped', message);
+        input.onCheckpoint?.('entities', 'skipped', message);
+      } else if (shouldIngest) {
+        ignition = { ...ignition, ingestCompleted: false };
+        saveIgnition();
+        input.onCheckpoint?.('archives', 'running');
         setPhase('splitting_bible');
         const ingested = await this.options.slot2Service.ingestArchive(repoDir, {
-          ...input.seedArchive,
+          ...input.seedArchive!,
+          resumePartial: input.ingestAction === 'continue' || input.ingestCompleted === false,
+          ingestMaxSteps: input.ingestMaxSteps,
           signal: input.signal,
           onProgress: input.onProgress,
           onPhase: setPhase,
@@ -164,8 +188,17 @@ export class SessionZeroService {
         } catch {
           archiveSummary = `Ingested archive at ${ingested.archiveDir}`;
         }
-        ignition = { ...ignition, ingest_done: true, archiveSummary, starterArchiveIndex };
+        ignition = { ...ignition, ingest_done: true, ingestCompleted: true, archiveSummary, starterArchiveIndex };
         saveIgnition();
+        input.onIngestionComplete?.(true);
+        input.onCheckpoint?.('archives', 'done');
+      } else {
+        if (input.seedArchive && input.ingestCompleted === undefined && ignition.ingest_done === true) {
+          ignition = { ...ignition, ingestCompleted: true };
+          saveIgnition();
+          input.onIngestionComplete?.(true);
+        }
+        input.onCheckpoint?.('archives', 'skipped');
       }
 
       if (input.seedArchive && ignition.indexes_done !== true) {
@@ -180,6 +213,7 @@ export class SessionZeroService {
 
       // 1. Slot 2 drafts author_intent.md so Slot 1 stays a persistent Author session.
       setPhase('synthesizing_intent');
+      input.onCheckpoint?.('intent', ignition.intent_done === true ? 'skipped' : 'running');
       let authorIntent = typeof ignition.authorIntent === 'string' ? ignition.authorIntent : '';
       if (ignition.intent_done !== true) {
       const intentRes = await this.options.scheduler.run(
@@ -213,6 +247,7 @@ export class SessionZeroService {
       writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
       ignition = { ...ignition, intent_done: true, authorIntent };
       saveIgnition();
+      input.onCheckpoint?.('intent', 'done');
       } else if (!fs.existsSync(path.join(repoDir, 'author_intent.md'))) {
         writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
       }
@@ -228,6 +263,7 @@ export class SessionZeroService {
       });
 
       if (ignition.bootstrap_done !== true) {
+        input.onCheckpoint?.('entities', 'running');
         await runner.run({
           freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
           task: [
@@ -241,9 +277,13 @@ export class SessionZeroService {
         });
         ignition = { ...ignition, bootstrap_done: true };
         saveIgnition();
+        input.onCheckpoint?.('entities', 'done');
+      } else {
+        input.onCheckpoint?.('entities', 'skipped');
       }
 
       setPhase('committing_genesis');
+      input.onCheckpoint?.('unit_00', 'running');
       let commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });
       if (!commitRes.ok) {
         const errs = commitRes.errors
@@ -261,6 +301,8 @@ export class SessionZeroService {
           );
         }
       }
+
+      input.onCheckpoint?.('unit_00', 'done');
 
       return {
         repoDir,

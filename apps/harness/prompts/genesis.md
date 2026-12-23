@@ -9,3 +9,5 @@ You are facilitating **Session Zero (Story Genesis)** for a plain Markdown + YAM
 - `reader_taste.md` & `narrative_profile.yaml`: stylistic rules and engine configuration.
 
 Use POSIX forward slashes in paths and `[[wikilinks]]`. The harness refreshes `entities/INDEX.md` and `units/TIMELINE.md`, runs `lintRepo()`, and commits `unit_00`.
+
+Genesis is minimum-viable seeding for the opening units, not a complete archive extraction. Keep the full source in `archives/`; seed only opening-active cast, immediately relevant setting/rules, explicit opening debts, and desk pointers. Defer later lore until it enters play.

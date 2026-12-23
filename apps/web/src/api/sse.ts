@@ -1,6 +1,20 @@
 import { parseErrorResponse } from './client';
 
-export type HarnessEvent = 'token' | 'unit_ready' | 'signals' | 'status' | 'error';
+export type HarnessEvent = 'token' | 'unit_ready' | 'signals' | 'status' | 'phase' | 'progress' | 'ready' | 'error';
+export type GenesisStep = 'repo' | 'archives' | 'entities' | 'intent' | 'unit_00';
+export type GenesisStepStatus = 'pending' | 'skipped' | 'running' | 'done' | 'failed' | 'paused';
+export interface GenesisCheckpointEvent { phase?: string; message?: string; step?: GenesisStep; status?: GenesisStepStatus }
+export interface GenesisSseError {
+  code?: string;
+  message?: string;
+  phase?: string;
+  recoverable?: boolean;
+  reason?: 'max_steps' | 'max_duration';
+  stepsUsed?: number;
+  maxSteps?: number;
+  elapsedMs?: number;
+  maxDurationMs?: number;
+}
 export interface SseFrame { event: HarnessEvent | string; data: unknown }
 export interface ReadSseOptions { expectTerminalEvents?: string[] }
 
@@ -58,8 +72,10 @@ export async function postSse(
   body: unknown,
   onEvent: (frame: SseFrame) => void,
   signal?: AbortSignal,
-  options?: ReadSseOptions
+  options?: ReadSseOptions,
+  keepDraft = false
 ): Promise<void> {
-  const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' }, body: JSON.stringify(body), signal });
+  const target = keepDraft ? `${url}${url.includes('?') ? '&' : '?'}keep=1` : url;
+  const response = await fetch(target, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' }, body: JSON.stringify(body), signal });
   await readSse(response, onEvent, signal, options);
 }

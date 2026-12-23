@@ -75,6 +75,10 @@ export interface IngestArchiveInput {
   type: 'md' | 'local' | 'url' | 'fanfic' | 'crawl';
   /** UTF-8 Markdown uploaded by a browser file picker; never treated as a server-side path. */
   bibleText?: string;
+  /** A previous genesis ingestion stopped before finishing its canon pass. */
+  resumePartial?: boolean;
+  /** Per-run continuation budget; the profile default remains unchanged. */
+  ingestMaxSteps?: number;
   signal?: AbortSignal;
   onProgress?: (ev: Slot2ProgressEvent) => void;
   onPhase?: (phase: 'splitting_bible' | 'ingesting_canon') => void;
@@ -649,29 +653,39 @@ export class Slot2Service {
     let erasedSlot: number | null = 2;
     try {
       input.onPhase?.('ingesting_canon');
+      const entityDir = path.join(repoDir, 'entities');
+      const hasExistingEntities = fs.existsSync(entityDir)
+        && fs.readdirSync(entityDir).some((name) => name.toLowerCase().endsWith('.md') && name.toLowerCase() !== 'index.md');
       res = await runner.run({
         freshSnapshot: this.buildFreshSnapshot(repoDir),
         task: [
+          ...(input.resumePartial && hasExistingEntities ? [
+            'This ingestion was previously paused before completion. Inspect existing files in entities/ and finish only what is still missing or incomplete; preserve completed work and do not redo it.',
+          ] : []),
           `An external archive was placed in "${archiveRelDir}/".`,
           ...(markdownSections.length > 0 ? [
-            'A deterministic INDEX.md section map has already been generated. Preserve its section links and line counts; add any concise canon summary without replacing the TOC.',
+            'A deterministic INDEX.md section map has already been generated. Preserve its section links and line counts; do not replace the TOC with a whole-bible summary.',
             `Section TOC:\n${deterministicIndex}`,
-            'Read listed section files in small batches of up to two files per cat/bash call, keeping each output within the 250-line / 10000-character cap.',
-            'Extract the archive in one pass. Batch all related entities/*.md creation in 1–2 compound bash commands with multiple heredocs; batch the debts.yaml, desk, and INDEX edits rather than making many small tool calls.',
+            'Keep the full source bible preserved under archives/ as searchable canon. Do not transcribe or summarize it all into entities/; use targeted rg and section reads for opening-unit facts only.',
+            'Seed only active core cast directly involved in the opening, the primary opening setting and any immediately relevant premise-critical rule, explicit opening hooks in debts.yaml, and initial desk_showrunner.md / desk_stage.md pointers. Aim for roughly 3–6 core entities; leave later cast, factions, history, and lore in archives/ until they enter play.',
+            'Inspect targeted sections in small batches and batch related starter-file writes (for example, multiple heredocs in one bash call) instead of one tiny tool call per entity.',
           ] : [
-            `Create "${archiveRelDir}/INDEX.md" summarizing its contents, and bootstrap key starter entities in "entities/" if appropriate.`,
+            `Create "${archiveRelDir}/INDEX.md" as a concise navigation aid, not a whole-archive synopsis; bootstrap only opening-unit seed entities in "entities/" if appropriate.`,
           ]),
           ...(input.type === 'md' ? [
             'STORY BIBLE CANON POLICY: These Markdown files are the authoritative canon for this story. Preserve explicit facts faithfully; do not contradict them, silently reinterpret them, or invent unsupported details.',
-            'Read every archived Markdown source. Extract persistent characters, locations, factions, objects, and world rules into flat entities/*.md with accurate ## Invariants and ## Epoch: main sections. Keep explicit facts distinct from uncertain implications.',
-            'Capture planned promises/payoffs as debts.yaml entries with type FORWARD_PREREQUISITE, status OPEN, created_unit: 0, and a concise summary. Do not turn unplanned speculation into a debt.',
-            'Populate both desk_showrunner.md and desk_stage.md with selective pointers to the extracted canon, using POSIX-style wikilinks. Keep each desk within its existing token budget.',
+            'Keep the full Story Bible in archives/ and searchable on demand. Do not read/extract every source up front or copy its complete cast, lore, history, factions, and objects into entities/.',
+            'Create only the minimum seed set for opening units: active directly involved cast, the primary opening setting and immediately relevant premise-critical rules, and roughly 3–6 core entities even for a long Bible.',
+            'Record only explicit opening hooks/payoffs in debts.yaml (FORWARD_PREREQUISITE, OPEN, created_unit: 0); leave later-act lore and secondary entities in archives/ until they enter play. Add initial desk_showrunner.md and desk_stage.md with selective POSIX-style pointers.',
+            'Inspect targeted rg/section results and batch related file writes rather than spending one tool call per entity.',
             'Extract any explicit POV, grammatical tense, tone, or prose-style rules stated in the Story Bible into reader_taste.md. Add concise narrative_profile.yaml style_notes only when an appropriate style_notes field already exists or can be updated safely; do not invent stylistic preferences.',
             'Write a concise, usable starter INDEX.md that summarizes the authoritative canon and points Slot 1 toward the important facts and planned setups.',
           ] : []),
           'Do NOT run git commit.',
         ].join('\n'),
         ...(markdownSections.length > 0 ? { maxOutputLines: 250, maxOutputChars: 10_000 } : {}),
+        ...(input.ingestMaxSteps !== undefined ? { maxSteps: input.ingestMaxSteps } : {}),
+        preserveChangesOnLimit: true,
         signal: input.signal,
         onProgress: input.onProgress,
       });

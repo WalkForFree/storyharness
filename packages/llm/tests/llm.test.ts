@@ -20,6 +20,7 @@ import {
   LlamaError,
   PreemptedError,
   Slot2AgentRunner,
+  Slot2LimitError,
   SlotScheduler,
   resolveBashTimeoutMs,
 } from '../src/index.ts';
@@ -612,18 +613,38 @@ Elena arrived.
       finish_reason: 'tool_calls',
     });
 
-    await expect(
-      runner.run({
+    let caught: unknown;
+    try {
+      await runner.run({
         freshSnapshot: '# Snapshot',
         task: 'Perform edits.',
-      })
-    ).rejects.toThrow(/exceeded maxSteps/i);
+      });
+    } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(Slot2LimitError);
+    expect(caught).toMatchObject({ code: 'SLOT2_MAX_STEPS', reason: 'max_steps', recoverable: true, stepsUsed: 2, maxSteps: 2 });
 
     // Dirty tracked edits and untracked partial entity must be reverted; committed unit_01 preserved
     expect(readTextNormalized(path.join(dir, 'desk_stage.md'))).toBe('# Desk: Stage\n\n');
     expect(fs.existsSync(path.join(dir, 'entities', 'ghost.md'))).toBe(false);
     expect(fs.existsSync(path.join(dir, 'units', 'unit_01.md'))).toBe(true);
     expect(runGit(dir, ['status', '--porcelain', '-uall']).stdout.trim()).toBe('');
+  }, 15000);
+
+  test('Slot2AgentRunner honors a per-run maxSteps override and returns a typed limit when exhausted', async () => {
+    const dir = createTempRepo();
+    const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
+    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const runner = new Slot2AgentRunner({ client, scheduler, repoDir: dir, maxSteps: 1 });
+    mockServer.enqueueChatStep({ tool_calls: [{ id: 'override_tool', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'pwd' }) } }], finish_reason: 'tool_calls' });
+    mockServer.enqueueChatStep({ content: 'Finished after the additional pass.', finish_reason: 'stop' });
+    const result = await runner.run({ freshSnapshot: '# Snapshot', task: 'Use two steps.', maxSteps: 2 });
+    expect(result.stepsUsed).toBe(2);
+
+    mockServer.enqueueChatStep({ tool_calls: [{ id: 'limit_tool', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'pwd' }) } }], finish_reason: 'tool_calls' });
+    let caught: unknown;
+    try { await runner.run({ freshSnapshot: '# Snapshot', task: 'Stop after one step.', maxSteps: 1 }); } catch (error) { caught = error; }
+    expect(caught).toBeInstanceOf(Slot2LimitError);
+    expect(caught).toMatchObject({ code: 'SLOT2_MAX_STEPS', stepsUsed: 1, maxSteps: 1 });
   }, 15000);
 
   test('7. LlamaClient throws LlamaError on mid-stream SSE error and non-JSON /apply-template', async () => {

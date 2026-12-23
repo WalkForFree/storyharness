@@ -1,9 +1,20 @@
-import type { DebtEntry, NarrativeProfile } from '@story-harness/shared';
+import type { DebtEntry, ModelProfile, NarrativeProfile, StoryRecoveryState, StorySummary } from '@story-harness/shared';
 
 export interface StoryRef { id: string }
+export type { StorySummary };
+export interface IngestionResumeOptions { ingestAction?: 'continue' | 'skip'; extraSteps?: number }
+export interface StoryCreateInput extends IngestionResumeOptions { [key: string]: unknown }
+export interface ModelProfileEntry { file: string; name?: string; execution_mode?: ModelProfile['execution_mode']; tools?: ModelProfile['tools']; profile?: ModelProfile; rawYaml: string; error?: string }
+export const listProfiles = () => json<{ active: string; profiles: ModelProfileEntry[] }>('/profiles');
+export const saveProfile = (file: string, input: { profile?: ModelProfile; rawYaml?: string }) => json<{ file: string; profile: ModelProfile; rawYaml: string; isActive: boolean; requiresReload: boolean }>(`/profiles/${encodeURIComponent(file)}`, { method: 'PUT', body: JSON.stringify(input) });
+export const setActiveProfile = (file: string) => json<{ active: string; profile: ModelProfile; loadedStoriesCount: number; notice?: string }>('/profiles/active', { method: 'POST', body: JSON.stringify({ file }) });
+export interface StoriesResponse { stories: string[]; summaries?: StorySummary[] }
 export interface StoryUnit { id?: string; unitId?: string; unit_id?: string; path?: string; meaning?: string; text?: string; body?: string }
 export interface StoryState {
   narrative_profile?: Partial<NarrativeProfile>;
+  execution_mode?: 'split_slots' | 'freehand_single';
+  model_profile_name?: string;
+  recovery?: StoryRecoveryState;
   units?: StoryUnit[];
   staged?: StoryUnit[];
   latestEvents?: unknown;
@@ -22,10 +33,16 @@ export class ApiError extends Error {
   readonly code?: string;
   readonly phase?: string;
   readonly details?: unknown;
+  readonly recoverable?: boolean;
+  readonly reason?: 'max_steps' | 'max_duration';
+  readonly stepsUsed?: number;
+  readonly maxSteps?: number;
+  readonly elapsedMs?: number;
+  readonly maxDurationMs?: number;
 
   constructor(
     message: string,
-    info: { status: number; code?: string; phase?: string; details?: unknown }
+    info: { status: number; code?: string; phase?: string; details?: unknown; recoverable?: boolean; reason?: 'max_steps' | 'max_duration'; stepsUsed?: number; maxSteps?: number; elapsedMs?: number; maxDurationMs?: number }
   ) {
     super(message);
     this.name = 'ApiError';
@@ -33,6 +50,12 @@ export class ApiError extends Error {
     this.code = info.code;
     this.phase = info.phase;
     this.details = info.details;
+    this.recoverable = info.recoverable;
+    this.reason = info.reason;
+    this.stepsUsed = info.stepsUsed;
+    this.maxSteps = info.maxSteps;
+    this.elapsedMs = info.elapsedMs;
+    this.maxDurationMs = info.maxDurationMs;
   }
 }
 
@@ -47,7 +70,7 @@ export async function parseErrorResponse(response: Response, fallbackMessage?: s
 
   try {
     const parsed = JSON.parse(trimmed) as {
-      error?: string | { code?: string; message?: string; phase?: string; details?: unknown };
+      error?: string | { code?: string; message?: string; phase?: string; details?: unknown; recoverable?: boolean; reason?: 'max_steps' | 'max_duration'; stepsUsed?: number; maxSteps?: number; elapsedMs?: number; maxDurationMs?: number };
       message?: string;
       code?: string;
       phase?: string;
@@ -61,6 +84,12 @@ export async function parseErrorResponse(response: Response, fallbackMessage?: s
           code: parsed.error.code,
           phase: parsed.error.phase,
           details: parsed.error.details,
+          recoverable: parsed.error.recoverable,
+          reason: parsed.error.reason,
+          stepsUsed: parsed.error.stepsUsed,
+          maxSteps: parsed.error.maxSteps,
+          elapsedMs: parsed.error.elapsedMs,
+          maxDurationMs: parsed.error.maxDurationMs,
         });
       }
       if (typeof parsed.error === 'string' && parsed.error.trim()) {
@@ -92,15 +121,25 @@ async function json<T>(path: string, init?: RequestInit): Promise<T> {
   if (!response.ok) throw await parseErrorResponse(response);
   return (await response.json()) as T;
 }
+export async function listStories(): Promise<{ stories: string[]; summaries?: StorySummary[] }> {
+  const result = await json<{ stories: Array<string | StoryRef>; summaries?: StorySummary[] }>('/stories');
+  return { stories: result.stories.map((story) => typeof story === 'string' ? story : story.id), summaries: result.summaries };
+}
 export const api = {
-  stories: () => json<{ stories: StoryRef[] }>('/stories'),
+  listProfiles, saveProfile, setActiveProfile,
+  stories: async () => {
+    const result = await listStories();
+    return { stories: result.stories.map((id) => ({ id })), summaries: result.summaries };
+  },
   state: (id: string) => json<StoryState>(`/stories/${encodeURIComponent(id)}/state`),
   unit: async (id: string, unitId: string) => {
     const response = await fetch(`/api/stories/${encodeURIComponent(id)}/units/${encodeURIComponent(unitId)}`);
     if (!response.ok) throw await parseErrorResponse(response, `Unable to load ${unitId} (${response.status})`);
     return response.text();
   },
-  create: (body: unknown) => json<{ id: string; repoDir: string }>('/stories', { method: 'POST', body: JSON.stringify(body) }),
+  create: (body: StoryCreateInput) => json<{ id: string; repoDir: string }>('/stories', { method: 'POST', body: JSON.stringify(body) }),
+  deleteStory: (id: string) => json<{ ok: boolean; id: string }>(`/stories/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  patchProfile: (id: string, patch: Partial<NarrativeProfile>) => json<{ narrative_profile: NarrativeProfile }>(`/stories/${encodeURIComponent(id)}/profile`, { method: 'PATCH', body: JSON.stringify(patch) }),
   profile: (id: string, profile: Partial<NarrativeProfile>) => json(`/stories/${encodeURIComponent(id)}/profile`, { method: 'PATCH', body: JSON.stringify(profile) }),
   brainstorm: (id: string, message: string) => json<{ reply: string }>(`/stories/${encodeURIComponent(id)}/brainstorm`, { method: 'POST', body: JSON.stringify({ message }) }),
   pivot: (id: string, targetUnitTag: string, pivotInstruction: string) => json(`/stories/${encodeURIComponent(id)}/steering/pivot`, { method: 'POST', body: JSON.stringify({ targetUnitTag, pivotInstruction }) }),

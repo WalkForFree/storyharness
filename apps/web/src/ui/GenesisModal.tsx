@@ -1,7 +1,8 @@
-import { useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, BookOpen, LoaderCircle, MessageCircle, Sparkles, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { AlertCircle, ArrowLeft, ArrowRight, BookOpen, Check, Circle, Loader2, LoaderCircle, MessageCircle, Sparkles, X } from 'lucide-react';
 import { api } from '../api/client';
-import type { SseFrame } from '../api/sse';
+import type { GenesisSseError, SseFrame } from '../api/sse';
+import type { StorySummary } from '../api/client';
 
 export interface GenesisData {
   id: string;
@@ -16,6 +17,10 @@ export interface GenesisData {
   seedType: string;
   bibleText?: string;
   bibleFileName?: string;
+  resume?: boolean;
+  saveInputs?: boolean;
+  ingestAction?: 'continue' | 'skip';
+  extraSteps?: number;
 }
 
 const initial: GenesisData = {
@@ -37,9 +42,15 @@ const STEP_LABELS = ['Prepare & Split', 'Extract Canon', 'Author Intent', 'Git C
 export function GenesisModal({
   onClose,
   onIgnite,
+  setupMode = 'create',
+  resumeTarget,
+  onDiscard,
 }: {
   onClose: () => void;
   onIgnite: (data: GenesisData, signal: AbortSignal, onEvent: (frame: SseFrame) => void) => Promise<void>;
+  setupMode?: 'create' | 'resume';
+  resumeTarget?: StorySummary;
+  onDiscard: (id: string) => Promise<void>;
 }) {
   const [form, setForm] = useState(initial);
   const [mode, setMode] = useState<'prompt' | 'bible'>('prompt');
@@ -51,11 +62,32 @@ export function GenesisModal({
   const [igniting, setIgniting] = useState(false);
   const [showConsole, setShowConsole] = useState(false);
   const [error, setError] = useState('');
+  const [limitError, setLimitError] = useState<GenesisSseError | null>(null);
   const [phase, setPhase] = useState('');
   const [activity, setActivity] = useState<string[]>([]);
   const [files, setFiles] = useState<string[]>([]);
   const [intent, setIntent] = useState('');
   const abortRef = useRef<AbortController | null>(null);
+  const logRef = useRef<HTMLDivElement | null>(null);
+  const keepRef = useRef(false);
+  const [editInputs, setEditInputs] = useState(false);
+  const [checkpoints, setCheckpoints] = useState<Record<string, string>>({});
+  const [paused, setPaused] = useState(false);
+  const [discardConfirm, setDiscardConfirm] = useState(false);
+  const discardAfterStop = useRef(false);
+
+  useEffect(() => {
+    if (setupMode === 'resume' && resumeTarget) {
+      setForm((current) => ({ ...current, id: resumeTarget.id, premise: resumeTarget.premisePreview ?? '' }));
+      setError(resumeTarget.lastError ?? '');
+      setLimitError(resumeTarget.lastCode === 'SLOT2_MAX_STEPS' || resumeTarget.lastCode === 'SLOT2_MAX_DURATION'
+        ? { code: resumeTarget.lastCode, message: resumeTarget.lastError, phase: resumeTarget.lastPhase, recoverable: true }
+        : null);
+      setCheckpoints({ repo: resumeTarget.checkpoints.repo ? 'skipped' : 'pending', archives: resumeTarget.checkpoints.archives ? 'skipped' : 'pending', entities: resumeTarget.checkpoints.entities ? 'skipped' : 'pending', intent: resumeTarget.checkpoints.authorIntent ? 'skipped' : 'pending', unit_00: resumeTarget.checkpoints.unit00 ? 'done' : 'pending' });
+      if ((resumeTarget.lastCode === 'SLOT2_MAX_STEPS' || resumeTarget.lastCode === 'SLOT2_MAX_DURATION') && resumeTarget.lastPhase === 'ingesting_canon') setCheckpoints((current) => ({ ...current, archives: 'paused' }));
+    }
+  }, [setupMode, resumeTarget]);
+  useEffect(() => { if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight; }, [activity, intent]);
 
   const set = <K extends keyof GenesisData>(key: K, value: GenesisData[K]) =>
     setForm((v) => ({ ...v, [key]: value }));
@@ -116,22 +148,31 @@ export function GenesisModal({
     }
   };
 
-  const ignite = async () => {
+  const ignite = async (recovery?: { ingestAction: 'continue' | 'skip'; extraSteps?: number }) => {
+    keepRef.current = false;
+    setPaused(false);
     const abort = new AbortController();
     abortRef.current = abort;
     setIgniting(true);
     setShowConsole(true);
     setError('');
+    setLimitError(null);
     setPhase('');
     setActivity([]);
     setFiles([]);
     setIntent('');
     try {
-      await onIgnite(form, abort.signal, (frame) => {
+      await onIgnite({ ...form, resume: setupMode === 'resume' || !!recovery, saveInputs: setupMode === 'resume' && editInputs, ...recovery }, abort.signal, (frame) => {
         const data = frame.data as Record<string, unknown>;
         if (frame.event === 'phase') setPhase(String(data.phase ?? ''));
+        if (frame.event === 'phase' && typeof data.step === 'string' && typeof data.status === 'string') setCheckpoints((current) => ({ ...current, [data.step as string]: data.status as string }));
         if (frame.event === 'token') setIntent((v) => v + String(data.token ?? ''));
         if (frame.event === 'error') {
+          const typedError = data as GenesisSseError;
+          if (typedError.recoverable && (typedError.code === 'SLOT2_MAX_STEPS' || typedError.code === 'SLOT2_MAX_DURATION')) {
+            setLimitError(typedError);
+            if (typedError.phase === 'ingesting_canon') setCheckpoints((current) => ({ ...current, archives: 'paused' }));
+          }
           const errMsg = String(data.message ?? 'Ignition failed');
           const prefix = [data.code, data.phase].filter(Boolean).join(' · ');
           setError(prefix ? `[${prefix}] ${errMsg}` : errMsg);
@@ -161,11 +202,24 @@ export function GenesisModal({
           abortRef.current = null;
         }
       });
+      if (discardAfterStop.current) {
+        discardAfterStop.current = false;
+        await onDiscard(form.id);
+        onClose();
+        return;
+      }
     } catch (e) {
+      if (discardAfterStop.current) {
+        discardAfterStop.current = false;
+        try { await onDiscard(form.id); onClose(); return; }
+        catch (discardError) { setError((discardError as Error).message); }
+      }
       if ((e as Error).name !== 'AbortError') {
         setError((e as Error).message);
       } else {
-        setActivity((v) => [...v, 'Ignition cancelled.']);
+        setPaused(keepRef.current);
+        setError(keepRef.current ? 'Paused by user' : '');
+        setActivity((v) => [...v, keepRef.current ? 'Setup paused and saved for resume.' : 'Ignition cancelled.']);
       }
       setIgniting(false);
       abortRef.current = null;
@@ -175,7 +229,18 @@ export function GenesisModal({
     }
   };
 
+  const discard = async () => {
+    if (!discardConfirm) { setDiscardConfirm(true); return; }
+    if (igniting) { discardAfterStop.current = true; keepRef.current = false; abortRef.current?.abort(); return; }
+    try { await onDiscard(form.id); onClose(); } catch (e) { setError((e as Error).message); setDiscardConfirm(false); }
+  };
+
   const activeStepIdx = STEP_KEYS.indexOf(phase as (typeof STEP_KEYS)[number]);
+  const activeLimitCode = limitError?.code ?? (!igniting ? resumeTarget?.lastCode : undefined);
+  const activeLimitPhase = limitError?.phase ?? resumeTarget?.lastPhase;
+  const isLimitPause = activeLimitPhase === 'ingesting_canon' && (activeLimitCode === 'SLOT2_MAX_STEPS' || activeLimitCode === 'SLOT2_MAX_DURATION');
+  const maxSteps = (limitError?.maxSteps ?? Number(resumeTarget?.lastError?.match(/maxSteps\s*\((\d+)\)/i)?.[1])) || 25;
+  const maxDurationMs = (limitError?.maxDurationMs ?? Number(resumeTarget?.lastError?.match(/maxDurationMs\s*\((\d+)\)/i)?.[1])) || undefined;
 
   return (
     <div className="modal-scrim" role="presentation">
@@ -196,7 +261,8 @@ export function GenesisModal({
 
         <div className="modal-intro">
           <div className="eyebrow">SESSION ZERO · BEGIN WITH A SEED</div>
-          <h1 id="genesis-title">Every story starts<br />somewhere.</h1>
+          <h1 id="genesis-title">{setupMode === 'resume' ? 'Resume Story Setup' : 'Every story starts somewhere.'}</h1>
+          {setupMode === 'resume' && <code className="resume-id">{resumeTarget?.id}</code>}
           <p>
             {showConsole
               ? 'Preparing your archive and drafting initial canon.'
@@ -204,15 +270,16 @@ export function GenesisModal({
           </p>
         </div>
 
+        {isLimitPause && !igniting && <div className="resume-error limit-warning" role="status"><strong>{activeLimitCode === 'SLOT2_MAX_STEPS' ? `Ingestion hit the step limit (${maxSteps} steps)` : `Ingestion hit the time limit${maxDurationMs ? ` (${Math.round(maxDurationMs / 1000)} seconds)` : ''}`}</strong><p>Partial canon files written so far are safely saved on disk. You can give Slot 2 another pass to finish, or skip remaining ingestion and continue to Author Intent.</p><div className="modal-actions genesis-footer limit-recovery-actions"><button className="secondary-button" onClick={() => void ignite({ ingestAction: 'skip' })}>Skip Remaining</button><span/><button className="primary-button" onClick={() => void ignite({ ingestAction: 'continue', extraSteps: 25 })}><Sparkles size={14}/> Continue (+25 steps)</button></div></div>}
+        {setupMode === 'resume' && error && !igniting && !isLimitPause && <div className="resume-error">{resumeTarget?.lastPhase && `Failed during ${resumeTarget.lastPhase}\n`}{error}</div>}
+        {(setupMode === 'resume' || showConsole) && <div className="resume-checklist">{(['repo', 'archives', 'entities', 'intent', 'unit_00'] as const).map((step) => { const labels: Record<string, string> = { repo: 'Repository', archives: 'Archives', entities: 'Entities', intent: 'Author Intent', unit_00: 'Initial Commit (unit_00)' }; const status = checkpoints[step] ?? 'pending'; const rowClass = status === 'done' || status === 'skipped' ? 'done' : status === 'running' ? 'active' : status === 'failed' ? 'error' : status === 'paused' ? 'paused' : ''; const statusLabel = status === 'paused' ? 'Paused · Limit hit' : status === 'skipped' ? 'Cached' : status; return <div className={`resume-row ${rowClass}`} key={step}>{status === 'running' ? <Loader2 className="spin" size={15}/> : status === 'failed' || status === 'paused' ? <AlertCircle size={15}/> : status === 'done' || status === 'skipped' ? <Check size={15}/> : <Circle size={14}/>}<span>{labels[step]}</span>{status !== 'pending' && <small>{statusLabel}</small>}</div>; })}</div>}
         {showConsole ? (
           <section className="ignition-console" aria-live="polite">
             <header>
-              <strong>Live ignition</strong>
+              <strong>{paused ? 'Setup paused' : 'Live ignition'}</strong>
               <span>{phase.replaceAll('_', ' ') || 'Preparing'}</span>
               {igniting ? (
-                <button className="text-button" onClick={() => abortRef.current?.abort()}>
-                  Cancel
-                </button>
+                <><button className="text-button" onClick={() => { keepRef.current = true; abortRef.current?.abort(); }}>Stop & Keep</button><button className="text-button" onClick={() => void discard()}>{discardConfirm ? 'Confirm Discard' : 'Discard Draft'}</button></>
               ) : (
                 <button
                   className="text-button"
@@ -224,6 +291,7 @@ export function GenesisModal({
                   <ArrowLeft size={14} /> Back to Edit
                 </button>
               )}
+              {!igniting && <button className="text-button" onClick={() => void discard()}>{discardConfirm ? 'Confirm Discard' : 'Discard Draft'}</button>}
             </header>
 
             <ol className="ignition-steps">
@@ -257,7 +325,7 @@ export function GenesisModal({
               </div>
             )}
 
-            <div className="ignition-log">
+            <div className="ignition-log" ref={logRef}>
               {activity.map((line, i) => (
                 <div key={`${i}-${line}`}>{line}</div>
               ))}
@@ -268,12 +336,14 @@ export function GenesisModal({
               <pre className="intent-preview">{intent || 'Author Intent is being drafted…'}</pre>
             )}
 
-            {error && (
+            {error && !isLimitPause && (
               <div className="ignition-error-box" role="alert">
                 {error}
               </div>
             )}
           </section>
+        ) : setupMode === 'resume' && !editInputs ? (
+          <div className="resume-idle"><p className="draft-preview">{resumeTarget?.premisePreview || 'Saved setup is ready to resume.'}</p><button className="text-button" onClick={() => setEditInputs(true)}>Edit saved premise / inputs</button><div className="modal-actions genesis-footer"><button className="text-button" onClick={() => void discard()}>{discardConfirm ? 'Confirm Discard' : 'Discard Draft'}</button><span/><button className="text-button" onClick={onClose}>Close</button>{!isLimitPause && <button className="primary-button" onClick={() => void ignite()}><Sparkles size={15}/> Resume Setup</button>}</div></div>
         ) : (
           <>
             <div role="tablist" aria-label="Story creation mode">
@@ -405,7 +475,7 @@ export function GenesisModal({
                 onClick={() => void ignite()}
               >
                 <Sparkles size={16} />
-                {mode === 'bible' ? 'Ignite From Bible' : 'Ignite story'}
+                {setupMode === 'resume' ? 'Retry / Resume' : mode === 'bible' ? 'Ignite From Bible' : 'Create Story'}
               </button>
             </div>
           </>

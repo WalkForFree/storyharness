@@ -138,6 +138,62 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     expect(ingestionCount).toBe(1);
   });
 
+  test('Session Zero continue reruns incomplete ingestion without deleting existing entities and applies the per-run budget', async () => {
+    const dir = makeTempDir('ignite-ingest-continue-');
+    const stateDir = makeTempDir('ignite-ingest-continue-state-');
+    initStoryRepo(dir);
+    const partialPath = path.join(dir, 'entities', 'partial.md');
+    writeTextNormalized(partialPath, '---\nkind: person\n---\n## Invariants\n- Existing partial canon.\n');
+    writeTextNormalized(path.join(dir, 'author_intent.md'), '# Author Intent\n\nA continuing story.\n');
+    const runtimePath = path.join(stateDir, `${path.basename(dir)}.json`);
+    writeTextNormalized(runtimePath, JSON.stringify({ ignition: { ingest_done: true, ingestCompleted: false, indexes_done: true, intent_done: true, authorIntent: '# Author Intent\n\nA continuing story.\n', bootstrap_done: true } }));
+    const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
+    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const slot2 = new Slot2Service({ client, scheduler, stateDir });
+    let observed: { resumePartial?: boolean; ingestMaxSteps?: number } | undefined;
+    slot2.ingestArchive = async (repoDir, input) => {
+      observed = input;
+      expect(fs.existsSync(partialPath)).toBe(true);
+      fs.mkdirSync(path.join(repoDir, 'archives', 'seed'), { recursive: true });
+      writeTextNormalized(path.join(repoDir, 'archives', 'seed', 'INDEX.md'), '# Seed\n\nCanon retained.\n');
+      return { archiveDir: 'archives/seed', indexPath: 'archives/seed/INDEX.md', stepsUsed: 7, erasedSlot: null };
+    };
+    const service = new SessionZeroService({ client, scheduler, slot2Service: slot2, stateDir });
+    await service.igniteStory(dir, { premise: 'A continuing story.', seedArchive: { sourceName: 'seed', type: 'md' }, ingestAction: 'continue', ingestCompleted: false, ingestMaxSteps: 40, gitAuthor: { name: 'Test Author', email: 'test@example.com' } });
+    expect(observed).toMatchObject({ resumePartial: true, ingestMaxSteps: 40 });
+    expect(readTextNormalized(partialPath)).toContain('Existing partial canon.');
+    expect(runGit(dir, ['tag', '--list']).stdout).toContain('unit_00');
+  });
+
+  test('Session Zero skip keeps partial entities, marks ingestion complete, then runs Author Intent and unit_00', async () => {
+    const dir = makeTempDir('ignite-ingest-skip-');
+    const stateDir = makeTempDir('ignite-ingest-skip-state-');
+    initStoryRepo(dir);
+    const partialPath = path.join(dir, 'entities', 'partial.md');
+    writeTextNormalized(partialPath, '---\nkind: person\n---\n## Invariants\n- Keep this partial canon.\n');
+    const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
+    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const slot2 = new Slot2Service({ client, scheduler, stateDir });
+    slot2.ingestArchive = async () => { throw new Error('skip must not call ingestion'); };
+    const service = new SessionZeroService({ client, scheduler, slot2Service: slot2, stateDir });
+    mockServer.enqueueChat(2, { content: '# Author Intent\n\nThe story proceeds from partial canon.', finish_reason: 'stop' });
+    const checkpoints: Array<{ step: string; status: string; message?: string }> = [];
+    let ingestionComplete = false;
+    await service.igniteStory(dir, {
+      premise: 'Proceed from what exists.', seedArchive: { sourceName: 'seed', type: 'md' }, ingestAction: 'skip', ingestCompleted: false,
+      gitAuthor: { name: 'Test Author', email: 'test@example.com' },
+      onCheckpoint: (step, status, message) => checkpoints.push({ step, status, message }),
+      onIngestionComplete: (completed) => { ingestionComplete = completed; },
+    });
+    expect(checkpoints).toContainEqual({ step: 'entities', status: 'skipped', message: 'Skipped remaining ingestion; kept existing entities.' });
+    expect(ingestionComplete).toBe(true);
+    expect(readTextNormalized(partialPath)).toContain('Keep this partial canon.');
+    expect(readTextNormalized(path.join(dir, 'author_intent.md'))).toContain('story proceeds');
+    expect(runGit(dir, ['tag', '--list']).stdout).toContain('unit_00');
+    const runtime = JSON.parse(readTextNormalized(path.join(stateDir, `${path.basename(dir)}.json`))) as { ignition: Record<string, unknown> };
+    expect(runtime.ignition).toMatchObject({ ingestCompleted: true, bootstrap_done: true });
+  });
+
   test('Slot 1 meters only appended user turns, strips natural act marker, and consolidates at 65% after the unit boundary', async () => {
     const dir = setupIgnitedRepo();
     const previousLimit = process.env.LLAMA_CTX_LIMIT;

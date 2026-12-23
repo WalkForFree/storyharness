@@ -15,6 +15,33 @@ import { formatRuntimeMeter, runtimeContextLimit, type DeskMeterEntry } from './
 // editable system prompts (apps/harness/prompts/slot2_assistant.md in this workspace).
 export const DEFAULT_SLOT2_SYSTEM_PROMPT = '';
 
+export type Slot2LimitReason = 'max_steps' | 'max_duration';
+export type Slot2LimitCode = 'SLOT2_MAX_STEPS' | 'SLOT2_MAX_DURATION';
+
+export class Slot2LimitError extends Error {
+  readonly code: Slot2LimitCode;
+  readonly reason: Slot2LimitReason;
+  readonly stepsUsed: number;
+  readonly maxSteps: number;
+  readonly elapsedMs: number;
+  readonly maxDurationMs: number;
+  readonly recoverable = true;
+
+  constructor(input: { reason: Slot2LimitReason; stepsUsed: number; maxSteps: number; elapsedMs: number; maxDurationMs: number }) {
+    const code = input.reason === 'max_steps' ? 'SLOT2_MAX_STEPS' : 'SLOT2_MAX_DURATION';
+    super(input.reason === 'max_steps'
+      ? `Slot2AgentRunner exceeded maxSteps (${input.maxSteps}) without completing.`
+      : `Slot2AgentRunner exceeded maxDurationMs (${input.maxDurationMs}) between steps.`);
+    this.name = 'Slot2LimitError';
+    this.code = code;
+    this.reason = input.reason;
+    this.stepsUsed = input.stepsUsed;
+    this.maxSteps = input.maxSteps;
+    this.elapsedMs = input.elapsedMs;
+    this.maxDurationMs = input.maxDurationMs;
+  }
+}
+
 export interface Slot2AgentRunnerOptions {
   client: LlamaClient;
   scheduler: SlotScheduler;
@@ -34,6 +61,8 @@ export interface Slot2AgentRunnerOptions {
   deskMeter?: () => { showrunner?: DeskMeterEntry; stage?: DeskMeterEntry };
   allowGitWrite?: boolean;
   revertOnFailure?: boolean;
+  /** Keep tool edits when this run hits its step or duration fuse. */
+  preserveChangesOnLimit?: boolean;
   reasoningBudget?: number;
   reasoningBudgetMessage?: string;
   traceLogger?: (entry: Record<string, unknown>) => void;
@@ -58,6 +87,8 @@ export interface Slot2RunRequest {
   deskMeter?: () => { showrunner?: DeskMeterEntry; stage?: DeskMeterEntry };
   allowGitWrite?: boolean;
   revertOnFailure?: boolean;
+  /** Keep tool edits when this run hits its step or duration fuse. */
+  preserveChangesOnLimit?: boolean;
   reasoningBudget?: number;
   signal?: AbortSignal;
   onToken?: (token: string, kind: 'content' | 'reasoning_content') => void;
@@ -214,7 +245,7 @@ export class Slot2AgentRunner {
     try {
       for (let step = 1; step <= maxSteps; step++) {
         if (performance.now() - startedAt >= maxDurationMs) {
-          throw new Error(`Slot2AgentRunner exceeded maxDurationMs (${maxDurationMs}) between steps.`);
+          throw new Slot2LimitError({ reason: 'max_duration', stepsUsed: step - 1, maxSteps, elapsedMs: performance.now() - startedAt, maxDurationMs });
         }
         if (req.signal?.aborted) {
           throw req.signal.reason ?? new DOMException('Aborted', 'AbortError');
@@ -319,9 +350,10 @@ export class Slot2AgentRunner {
         previousStepToolCalls = currentStepToolCalls;
       }
 
-      throw new Error(`Slot2AgentRunner exceeded maxSteps (${maxSteps}) without completing.`);
+      throw new Slot2LimitError({ reason: 'max_steps', stepsUsed: maxSteps, maxSteps, elapsedMs: performance.now() - startedAt, maxDurationMs });
     } catch (err) {
-      if (revertOnFailure && isWorkingTreeDirty(this.options.repoDir)) {
+      const preserveLimitedEdits = err instanceof Slot2LimitError && (req.preserveChangesOnLimit ?? this.options.preserveChangesOnLimit) === true;
+      if (revertOnFailure && !preserveLimitedEdits && isWorkingTreeDirty(this.options.repoDir)) {
         revertDirtyArchiveChanges(this.options.repoDir);
       }
       throw err;

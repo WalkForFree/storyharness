@@ -5,10 +5,18 @@ import { useWorkspace } from '../store';
 import { GenesisModal, type GenesisData } from './GenesisModal';
 import { HomeView } from './HomeView';
 import { WorkspaceLayout } from './WorkspaceLayout';
+import { ModelProfileModal } from './ModelProfileModal';
 import { postSse, type SseFrame } from '../api/sse';
 
 export function App() {
   const stories = useWorkspace((s) => s.stories);
+  const summaries = useWorkspace((s) => s.storySummaries);
+  const setStorySummaries = useWorkspace((s) => s.setStorySummaries);
+  const genesisModalState = useWorkspace((s) => s.genesisModalState);
+  const openResumeModal = useWorkspace((s) => s.openResumeModal);
+  const setGenesisRecoveryOptions = useWorkspace((s) => s.setGenesisRecoveryOptions);
+  const closeGenesisModal = useWorkspace((s) => s.closeGenesisModal);
+  const discardStory = useWorkspace((s) => s.discardStory);
   const setStories = useWorkspace((s) => s.setStories);
   const activeId = useWorkspace((s) => s.activeId);
   const state = useWorkspace((s) => s.state);
@@ -17,6 +25,7 @@ export function App() {
   const selected = useWorkspace((s) => s.selectedUnit);
   const selectUnit = useWorkspace((s) => s.selectUnit);
   const closeStory = useWorkspace((s) => s.closeStory);
+  const loadProfiles = useWorkspace((s) => s.loadProfiles);
 
   const [newStory, setNewStory] = useState(false);
   const [text, setText] = useState('');
@@ -33,10 +42,11 @@ export function App() {
     try {
       const result = await api.stories();
       setStories(result.stories);
+      setStorySummaries(result.summaries ?? []);
     } catch (e) {
       setError((e as Error).message);
     }
-  }, [setStories]);
+  }, [setStories, setStorySummaries]);
 
   const open = useCallback(
     async (story: StoryRef) => {
@@ -88,6 +98,7 @@ export function App() {
   useEffect(() => {
     void loadStories();
   }, [loadStories]);
+  useEffect(() => { void loadProfiles(); }, [loadProfiles]);
 
   const select = async (id: string) => {
     selectUnit(id);
@@ -104,6 +115,8 @@ export function App() {
     setError('');
     let ready = false;
     let createdId = data.id;
+    setGenesisRecoveryOptions(data.ingestAction ? { ingestAction: data.ingestAction, ...(data.extraSteps !== undefined ? { extraSteps: data.extraSteps } : {}) } : undefined);
+    const recoveryOptions = useWorkspace.getState().genesisModalState.recoveryOptions;
     try {
       const bibleMode = data.seedType === 'md';
       const seedArchive =
@@ -124,15 +137,16 @@ export function App() {
         '/api/stories?stream=1',
         {
           id: data.id || undefined,
-          premise: data.premise,
-          narrative_profile: {
+          ...(!data.resume || data.saveInputs ? { premise: data.premise, narrative_profile: {
             delivery_scope: data.title || 'Long-form narrative',
             style_notes: data.style || undefined,
             preferred_cycle: data.cycle,
             agency_lock: data.agencyLock,
             strict_engine_authority: data.strictEngine,
-          },
+          } } : {}),
           ...(seedArchive ? { seedArchive } : {}),
+          ...(data.resume ? { resume: true } : {}),
+          ...(recoveryOptions ?? {}),
         },
         (frame) => {
           onEvent(frame);
@@ -147,31 +161,25 @@ export function App() {
           }
         },
         signal,
-        { expectTerminalEvents: ['ready', 'error'] }
+        { expectTerminalEvents: ['ready', 'error'] },
+        true
       );
       if (!ready) throw new Error('Ignition stream ended before the story was ready.');
       setNewStory(false);
+      closeGenesisModal();
       await loadStories();
       const refreshed = await api.stories();
       const created = refreshed.stories.find((s) => s.id === createdId);
       if (created) await open(created);
     } catch (e) {
-      if ((e as Error).name !== 'AbortError') {
+      await loadStories();
+      if ((e as Error).name === 'AbortError') throw e;
+      else {
         setError((e as Error).message);
         throw e;
       }
     } finally {
       setBusy(false);
-    }
-  };
-
-  const setCycle = async (cycle: 'A' | 'B') => {
-    if (!activeId) return;
-    try {
-      await api.profile(activeId, { preferred_cycle: cycle });
-      await refresh();
-    } catch (e) {
-      setError((e as Error).message);
     }
   };
 
@@ -218,16 +226,16 @@ export function App() {
           }}
           onNewStory={() => setNewStory(true)}
           onRefresh={refresh}
-          onCycle={(cycle) => void setCycle(cycle)}
           onHome={() => {
             closeStory();
             setText('');
           }}
         />
       ) : (
-        <HomeView stories={stories} onOpen={(story) => void open(story)} onNew={() => setNewStory(true)} />
+        <HomeView stories={stories} summaries={summaries} onOpen={(story) => void open(story)} onNew={() => { setNewStory(true); closeGenesisModal(); }} onResume={(summary) => { setNewStory(false); openResumeModal(summary); }} onDiscard={(id) => discardStory(id)} />
       )}
-      {newStory && <GenesisModal onClose={() => setNewStory(false)} onIgnite={ignite} />}
+      {(newStory || genesisModalState.open) && <GenesisModal setupMode={genesisModalState.open ? genesisModalState.mode : 'create'} resumeTarget={genesisModalState.resumeTarget} onDiscard={discardStory} onClose={() => { setNewStory(false); closeGenesisModal(); }} onIgnite={ignite} />}
+      <ModelProfileModal />
     </>
   );
 }

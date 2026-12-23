@@ -24,6 +24,8 @@ import {
 import {
   deriveContextBudgets,
   type DerivedContextBudgets,
+  type GenesisStep,
+  type GenesisStepStatus,
   type ModelProfile,
   type NarrativeProfile,
 } from '@story-harness/shared';
@@ -45,6 +47,7 @@ export interface FreehandGenesisInput {
   narrativeProfile?: Partial<NarrativeProfile>;
   signal?: AbortSignal;
   onPhase?: (phase: 'splitting_bible' | 'ingesting_canon' | 'refreshing_indexes' | 'synthesizing_intent' | 'committing_genesis') => void;
+  onCheckpoint?: (step: GenesisStep, status: GenesisStepStatus, message?: string) => void;
   onProgress?: (ev: Slot2ProgressEvent) => void;
   onToken?: (token: string) => void;
 }
@@ -269,6 +272,9 @@ export class FreehandEngine {
 
   async igniteStory(input: FreehandGenesisInput): Promise<{ repoDir: string; unitId: string; tag: string; commitHash: string; authorIntent: string }> {
     initStoryRepo(this.opts.repoDir, { profile: input.narrativeProfile });
+    input.onCheckpoint?.('repo', 'done');
+    input.onCheckpoint?.('archives', 'skipped', 'FreeHand genesis does not run a separate archive ingestion checkpoint.');
+    input.onCheckpoint?.('entities', 'running');
     input.onPhase?.('synthesizing_intent');
 
     const prompt = [
@@ -282,6 +288,8 @@ export class FreehandEngine {
       onToken: input.onToken,
       onProgress: input.onProgress,
     });
+    input.onCheckpoint?.('entities', 'done');
+    input.onCheckpoint?.('intent', 'done');
 
     const intentPath = path.join(this.opts.repoDir, 'author_intent.md');
     const authorIntent = fs.existsSync(intentPath)
@@ -292,10 +300,12 @@ export class FreehandEngine {
     }
 
     input.onPhase?.('committing_genesis');
+    input.onCheckpoint?.('unit_00', 'running');
     const commitRes = commitUnit(this.opts.repoDir, 'unit_00', { message: 'genesis (freehand)' });
     if (!commitRes.ok) {
       throw new Error(`Freehand genesis commit failed: ${commitRes.errors.map((e) => e.message).join('; ')}`);
     }
+    input.onCheckpoint?.('unit_00', 'done');
     return {
       repoDir: this.opts.repoDir,
       unitId: 'unit_00',

@@ -1,5 +1,21 @@
 import { z } from 'zod';
 
+export type GenesisStep = 'repo' | 'archives' | 'entities' | 'intent' | 'unit_00';
+export type GenesisStepStatus = 'pending' | 'skipped' | 'running' | 'done' | 'failed';
+export interface GenesisCheckpoints { repo: boolean; archives: boolean; entities: boolean; authorIntent: boolean; unit00: boolean }
+export interface StorySummary {
+  id: string; status: 'ready' | 'incomplete'; unitCount: number; checkpoints: GenesisCheckpoints;
+  lastPhase?: string; lastError?: string; lastCode?: string; ingestCompleted?: boolean; updatedAt?: string; premisePreview?: string;
+}
+
+export interface StoryRecoveryState {
+  hasPendingReconcile: boolean;
+  pendingReason?: string;
+  stagedUnit?: string;
+  hasFreehandTranscript?: boolean;
+  freehandTranscriptMessages?: number;
+}
+
 /**
  * Controls delivery cadence, player/reader agency boundaries, external engine authority,
  * and preferred execution cycle ('A' = Script-First, 'B' = Action-First).
