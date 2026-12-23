@@ -83,6 +83,7 @@ EOF`;
 
   let ingestionPrompt = '';
   let authorIntentPrompt = '';
+  let bootstrapSystemPrompt = '';
   let canonExistedBeforeIntent = false;
   mock.enqueueChat(2, {
     tool_calls: [{ id: 'extract_bible_canon', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: canonBootstrap }) } }],
@@ -99,7 +100,13 @@ EOF`;
         && fs.existsSync(path.join(repoDir, 'entities', 'elena.md'));
     },
   });
-  mock.enqueueChat(2, { content: 'Genesis complete; retain the extracted Bible canon.' });
+  mock.enqueueChat(2, {
+    content: 'Genesis complete; retain the extracted Bible canon.',
+    onReceive: (body) => {
+      const messages = body.messages as Array<{ role: string; content?: string }>;
+      bootstrapSystemPrompt = String(messages[0]?.content ?? '');
+    },
+  });
 
   const result = await sessionZero.igniteStory(repoDir, {
     premise: '',
@@ -112,14 +119,159 @@ EOF`;
   expect(ingestionPrompt).toContain('STORY BIBLE CANON POLICY');
   expect(ingestionPrompt).toContain('FORWARD_PREREQUISITE');
   expect(authorIntentPrompt).toContain('Concise Seed Archive Summary');
-  expect(authorIntentPrompt).toContain('Starter Story Bible INDEX.md');
+  expect(authorIntentPrompt).toContain('On-Disk Canon Digest');
+  expect(authorIntentPrompt).toContain('entities/elena.md');
+  expect(authorIntentPrompt).toContain('never abandons a promise');
   expect(authorIntentPrompt).toContain('third harbor visit');
+  expect(authorIntentPrompt).toContain('archives/story_bible_md/INDEX.md');
+  expect(authorIntentPrompt).toContain('archives/story_bible_md/story_bible.md');
+  expect(authorIntentPrompt).not.toContain('STORY BIBLE CANON POLICY');
+  expect(authorIntentPrompt).not.toContain('rg/section reads');
+  expect(authorIntentPrompt).not.toContain('archives/sections/002_theme.md');
+  const digestStart = authorIntentPrompt.indexOf('# On-Disk Canon Digest');
+  expect(digestStart).toBeGreaterThanOrEqual(0);
+  expect(authorIntentPrompt.slice(digestStart).length).toBeLessThanOrEqual(12_000);
+  const layoutExamples = readTextNormalized(path.join(import.meta.dir, '../prompts/layout_examples.md')).trim();
+  expect(bootstrapSystemPrompt.split(layoutExamples)).toHaveLength(2);
   expect(result.authorIntent).toContain('third-visit reveal');
   expect(readTextNormalized(path.join(repoDir, 'archives', 'story_bible_md', 'story_bible.md'))).toContain('permanent quarantine');
   expect(readTextNormalized(path.join(repoDir, 'entities', 'pier_09.md'))).toContain('permanent quarantine');
   expect(readTextNormalized(path.join(repoDir, 'debts.yaml'))).toContain('FORWARD_PREREQUISITE');
   expect(readTextNormalized(path.join(repoDir, 'desk_showrunner.md'))).toContain('reveal_seal_maker');
   expect(readTextNormalized(path.join(repoDir, 'desk_stage.md'))).toContain('pier_09');
+}, 20000);
+
+it('retries invalid author intent without caching placeholders and strips a Runtime Meter footer', async () => {
+  const repoDir = tempDir();
+  const stateDir = tempDir();
+  const client = new LlamaClient({ baseUrl: mock.baseUrl });
+  const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+  const slot2Service = new Slot2Service({ client, scheduler });
+  const sessionZero = new SessionZeroService({ client, scheduler, slot2Service, stateDir });
+  const runtimePath = path.join(stateDir, `${path.basename(repoDir)}.json`);
+  writeTextNormalized(runtimePath, JSON.stringify({ ignition: { intent_done: false } }));
+  let retryPrompt = '';
+  mock.enqueueChat(2, { content: '# Author Intent\n\n[PENDING: premise]\n' });
+  mock.enqueueChat(2, {
+    content: '# Author Intent\n\n[PENDING: canon]\n',
+    onReceive: (body) => {
+      const messages = body.messages as Array<{ role: string; content?: string }>;
+      retryPrompt = String(messages.at(-1)?.content ?? '');
+    },
+  });
+  await expect(sessionZero.igniteStory(repoDir, { premise: 'A lighthouse mystery.' }))
+    .rejects.toThrow('after one retry');
+  expect(retryPrompt).toContain('Correction: return a non-empty, concrete author_intent.md');
+  expect(JSON.parse(readTextNormalized(runtimePath)).ignition.intent_done).toBe(false);
+  expect(readTextNormalized(path.join(repoDir, 'author_intent.md'))).not.toContain('[PENDING:');
+
+  mock.enqueueChat(2, {
+    content: '# Author Intent\n\nA keeper investigates a vanished signal.\n\nRuntime Meter:\nstep=2 ctx=400/4096',
+  });
+  mock.enqueueChat(2, { content: 'Bootstrap complete.' });
+  const result = await sessionZero.igniteStory(repoDir, { premise: 'A lighthouse mystery.' });
+  expect(result.authorIntent).toContain('vanished signal');
+  expect(result.authorIntent).not.toContain('Runtime Meter:');
+  expect(readTextNormalized(path.join(repoDir, 'author_intent.md'))).not.toContain('Runtime Meter:');
+  expect(JSON.parse(readTextNormalized(runtimePath)).ignition.intent_done).toBe(true);
+}, 20000);
+
+it.each([
+  {
+    name: 'missing active cast link',
+    initial: `cat > entities/elena.md <<'EOF'
+---
+kind: person
+status: active
+---
+## Invariants
+- A courier.
+## Epoch: Opening
+### Showrunner
+- Seeking a signal.
+### Stage
+- Weathered coat; clipped speech; determined to find the source; will not enter the sealed tower.
+EOF
+cat > entities/lighthouse.md <<'EOF'
+---
+kind: location
+status: active
+---
+## Invariants
+- It watches the inlet.
+## Epoch: Opening
+### Showrunner
+- The signal began here.
+### Stage
+- A dark tower above the inlet.
+EOF
+printf '# Desk: Stage\\n- [[entities/lighthouse.md#Opening/Stage]]\\n' > desk_stage.md`,
+    repair: `printf '# Desk: Stage\\n- [[entities/elena.md#Opening/Stage]]\\n- [[entities/lighthouse.md#Opening/Stage]]\\n' > desk_stage.md`,
+    expectedIssue: 'desk_stage.md must link at least one non-setting',
+  },
+  {
+    name: 'missing active core Stage subsection',
+    initial: `cat > entities/elena.md <<'EOF'
+---
+kind: person
+status: active
+---
+## Invariants
+- A courier.
+## Epoch: Opening
+### Showrunner
+- Seeking a signal.
+EOF
+printf '# Desk: Stage\\n- [[entities/elena.md#Opening/Showrunner]]\\n' > desk_stage.md`,
+    repair: `cat > entities/elena.md <<'EOF'
+---
+kind: person
+status: active
+---
+## Invariants
+- A courier.
+## Epoch: Opening
+### Showrunner
+- Seeking a signal.
+### Stage
+- Weathered coat; clipped speech; determined to find the source; will not enter the sealed tower.
+EOF
+printf '# Desk: Stage\\n- [[entities/elena.md#Opening/Stage]]\\n' > desk_stage.md`,
+    expectedIssue: 'must contain a ### Stage subsection',
+  },
+])('repairs bootstrap validation for $name', async ({ initial, repair, expectedIssue }) => {
+  const repoDir = tempDir();
+  const client = new LlamaClient({ baseUrl: mock.baseUrl });
+  const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+  const slot2Service = new Slot2Service({ client, scheduler });
+  const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
+  let repairTask = '';
+  const bashCall = (id: string, command: string) => ({
+    tool_calls: [{
+      id,
+      type: 'function' as const,
+      function: { name: 'bash', arguments: JSON.stringify({ command }) },
+    }],
+    finish_reason: 'tool_calls',
+  });
+  mock.enqueueChat(2, { content: '# Author Intent\n\nThe keeper follows the signal to the inlet.' });
+  mock.enqueueChat(2, bashCall('initial_bootstrap', initial));
+  mock.enqueueChat(2, { content: 'Initial bootstrap complete.' });
+  mock.enqueueChat(2, {
+    ...bashCall('repair_bootstrap', repair),
+    onReceive: (body) => {
+      const messages = body.messages as Array<{ role: string; content?: string }>;
+      repairTask = String(messages.find((message) => message.role === 'user')?.content ?? '');
+    },
+  });
+  mock.enqueueChat(2, { content: 'Bootstrap repaired.' });
+
+  await sessionZero.igniteStory(repoDir, { premise: 'A keeper follows a signal.' });
+  expect(repairTask).toContain('Repair these deterministic Session Zero bootstrap issues');
+  expect(repairTask).toContain(expectedIssue);
+  expect(readTextNormalized(path.join(repoDir, 'desk_stage.md'))).toContain('entities/elena.md#Opening/Stage');
+  expect(readTextNormalized(path.join(repoDir, 'entities', 'elena.md'))).toMatch(/^### Stage$/m);
+  expect(runGit(repoDir, ['tag', '--list']).stdout).toContain('unit_00');
 }, 20000);
 
 it('copies Story Bible Markdown from either a single file or a directory into the archive', async () => {

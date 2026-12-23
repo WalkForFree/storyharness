@@ -143,7 +143,8 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     const stateDir = makeTempDir('ignite-ingest-continue-state-');
     initStoryRepo(dir);
     const partialPath = path.join(dir, 'entities', 'partial.md');
-    writeTextNormalized(partialPath, '---\nkind: person\n---\n## Invariants\n- Existing partial canon.\n');
+    writeTextNormalized(partialPath, '---\nkind: person\nstatus: active\n---\n## Invariants\n- Existing partial canon.\n## Epoch: main\n### Showrunner\n- Existing partial canon remains.\n### Stage\n- Alert and guarded; keeps existing boundaries while awaiting the next clue.\n');
+    writeTextNormalized(path.join(dir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#main/Stage]]\n');
     writeTextNormalized(path.join(dir, 'author_intent.md'), '# Author Intent\n\nA continuing story.\n');
     const runtimePath = path.join(stateDir, `${path.basename(dir)}.json`);
     writeTextNormalized(runtimePath, JSON.stringify({ ignition: { ingest_done: true, ingestCompleted: false, indexes_done: true, intent_done: true, authorIntent: '# Author Intent\n\nA continuing story.\n', bootstrap_done: true } }));
@@ -170,7 +171,8 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     const stateDir = makeTempDir('ignite-ingest-skip-state-');
     initStoryRepo(dir);
     const partialPath = path.join(dir, 'entities', 'partial.md');
-    writeTextNormalized(partialPath, '---\nkind: person\n---\n## Invariants\n- Keep this partial canon.\n');
+    writeTextNormalized(partialPath, '---\nkind: person\nstatus: active\n---\n## Invariants\n- Keep this partial canon.\n## Epoch: main\n### Showrunner\n- The story continues from partial canon.\n### Stage\n- Present, alert, and quietly resolute; will not abandon established boundaries.\n');
+    writeTextNormalized(path.join(dir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#main/Stage]]\n');
     const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
     const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
     const slot2 = new Slot2Service({ client, scheduler, stateDir });
@@ -323,12 +325,19 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
 
     // Interactive brainstorm turn
+    let brainstormSystemPrompt = '';
     mockServer.enqueueChat(1, {
       content: 'Consider starting right as the harbor sirens begin.',
       finish_reason: 'stop',
+      onReceive: (body) => {
+        const messages = body.messages as Array<{ role: string; content?: string }>;
+        brainstormSystemPrompt = String(messages[0]?.content ?? '');
+      },
     });
     const brainstorm = await sessionZero.brainstormTurn(dir, 'I want a rainy harbor mystery.');
     expect(brainstorm.reply).toContain('harbor sirens');
+    const layoutExamples = readTextNormalized(path.join(import.meta.dir, '../prompts/layout_examples.md')).trim();
+    expect(brainstormSystemPrompt.split(layoutExamples)).toHaveLength(2);
 
     // igniteStory: Slot 2 writes author_intent.md and bootstraps entity + desk pointers
     mockServer.enqueueChat(2, {

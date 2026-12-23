@@ -27,5 +27,5 @@ const DEFAULT_PROMPTS_DIR = path.resolve(import.meta.dir, '../prompts');
  */
 export function loadPrompt(name: PromptName, promptsDir = DEFAULT_PROMPTS_DIR): string {
   const filePath = path.join(promptsDir, `${name}.md`);
-  return readTextNormalized(filePath).trim();
+  return readTextNormalized(filePath).replace(/^\uFEFF/, '').trim();
 }

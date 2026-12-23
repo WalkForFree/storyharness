@@ -15,6 +15,7 @@ import {
   readTextNormalized,
   writeTextNormalized,
   runGit,
+  parseEntityMarkdown,
 } from '@story-harness/repo';
 import type { NarrativeProfile } from '@story-harness/shared';
 import type { GenesisStep, GenesisStepStatus } from '@story-harness/shared';
@@ -55,6 +56,8 @@ export interface IgniteStoryResult {
   authorIntent: string;
 }
 
+const CANON_DIGEST_MAX_CHARS = 12_000;
+
 /**
  * Handles Session Zero (Story Genesis):
  * - Interactive multi-turn brainstorm with Slot 1
@@ -74,7 +77,7 @@ export class SessionZeroService {
       : '';
     this.genesisPrompt = `${loadPrompt('genesis', options.promptsDir)}${layoutBlock}`;
     this.slot1AuthorPrompt = loadPrompt('slot1_author', options.promptsDir);
-    this.slot2AssistantPrompt = `${loadPrompt('slot2_assistant', options.promptsDir)}${layoutBlock}`;
+    this.slot2AssistantPrompt = loadPrompt('slot2_assistant', options.promptsDir);
   }
 
   /**
@@ -157,6 +160,8 @@ export class SessionZeroService {
 
       let archiveSummary = typeof ignition.archiveSummary === 'string' ? ignition.archiveSummary : '';
       let starterArchiveIndex = typeof ignition.starterArchiveIndex === 'string' ? ignition.starterArchiveIndex : '';
+      let starterArchiveDir = typeof ignition.archiveDir === 'string' ? ignition.archiveDir : '';
+      let starterArchiveIndexPath = typeof ignition.archiveIndexPath === 'string' ? ignition.archiveIndexPath : '';
       const shouldIngest = !!input.seedArchive
         && input.ingestAction !== 'skip'
         && input.ingestCompleted !== true
@@ -181,6 +186,8 @@ export class SessionZeroService {
           onProgress: input.onProgress,
           onPhase: setPhase,
         });
+        starterArchiveDir = ingested.archiveDir;
+        starterArchiveIndexPath = ingested.indexPath;
         const idxPath = path.join(repoDir, ingested.indexPath);
         try {
           starterArchiveIndex = readTextNormalized(idxPath).trim();
@@ -188,7 +195,15 @@ export class SessionZeroService {
         } catch {
           archiveSummary = `Ingested archive at ${ingested.archiveDir}`;
         }
-        ignition = { ...ignition, ingest_done: true, ingestCompleted: true, archiveSummary, starterArchiveIndex };
+        ignition = {
+          ...ignition,
+          ingest_done: true,
+          ingestCompleted: true,
+          archiveSummary,
+          starterArchiveIndex,
+          archiveDir: starterArchiveDir,
+          archiveIndexPath: starterArchiveIndexPath,
+        };
         saveIgnition();
         input.onIngestionComplete?.(true);
         input.onCheckpoint?.('archives', 'done');
@@ -200,6 +215,23 @@ export class SessionZeroService {
         }
         input.onCheckpoint?.('archives', 'skipped');
       }
+
+      if (!starterArchiveDir && input.seedArchive) {
+        const safeName = input.seedArchive.sourceName
+          .toLowerCase()
+          .replace(/[^a-z0-9_]+/g, '_')
+          .replace(/^_+|_+$/g, '');
+        const candidate = `archives/${safeName}`;
+        if (safeName && fs.existsSync(path.join(repoDir, candidate))) {
+          starterArchiveDir = candidate;
+          starterArchiveIndexPath = `${candidate}/INDEX.md`;
+        }
+      }
+      const archiveDirs = listArchiveDirs(repoDir, starterArchiveDir);
+      starterArchiveDir = archiveDirs[0] ?? '';
+      starterArchiveIndexPath = starterArchiveDir && fs.existsSync(path.join(repoDir, starterArchiveDir, 'INDEX.md'))
+        ? `${starterArchiveDir}/INDEX.md`
+        : '';
 
       if (input.seedArchive && ignition.indexes_done !== true) {
         // Slot 2 may have populated canon during ingestion. Refresh deterministic indexes
@@ -215,39 +247,66 @@ export class SessionZeroService {
       setPhase('synthesizing_intent');
       input.onCheckpoint?.('intent', ignition.intent_done === true ? 'skipped' : 'running');
       let authorIntent = typeof ignition.authorIntent === 'string' ? ignition.authorIntent : '';
+      if (ignition.intent_done === true) {
+        const intentPath = path.join(repoDir, 'author_intent.md');
+        const cachedIntent = fs.existsSync(intentPath) ? readTextNormalized(intentPath) : authorIntent;
+        authorIntent = cleanAuthorIntent(cachedIntent);
+        if (cachedIntent !== authorIntent && fs.existsSync(intentPath)) {
+          writeTextNormalized(intentPath, authorIntent + '\n');
+        }
+        if (!isValidAuthorIntent(authorIntent)) {
+          ignition = { ...ignition, intent_done: false };
+          saveIgnition();
+        } else if (ignition.authorIntent !== authorIntent) {
+          ignition = { ...ignition, authorIntent };
+          saveIgnition();
+        }
+      }
       if (ignition.intent_done !== true) {
-      const intentRes = await this.options.scheduler.run(
-        { slotId: 2, priority: 'HIGH', signal: input.signal },
-        (slotSignal) =>
-          this.options.client.chatCompletions({
+        const canonDigest = buildCanonDigest(repoDir, starterArchiveDir, starterArchiveIndexPath);
+        const baseIntentRequest = [
+          loadPrompt('slot1_author_intent', this.options.promptsDir),
+          '',
+          `Premise:\n${input.premise}`,
+          ...(archiveSummary ? ['', `Concise Seed Archive Summary:\n${archiveSummary}`] : []),
+          ...(canonDigest ? [
+            '',
+            `On-Disk Canon Digest (maximum ${CANON_DIGEST_MAX_CHARS} characters):`,
+            canonDigest,
+          ] : []),
+        ].join('\n');
+        const requestIntent = async (content: string) => this.options.scheduler.run(
+          { slotId: 2, priority: 'HIGH', signal: input.signal },
+          (slotSignal) => this.options.client.chatCompletions({
             id_slot: 2,
             cache_prompt: true,
             temperature: 0.5,
             chat_template_kwargs: { enable_thinking: false },
             messages: [
               { role: 'system', content: `${this.slot1AuthorPrompt}\n\n${this.genesisPrompt}` },
-              {
-                role: 'user',
-                content: [
-                  loadPrompt('slot1_author_intent', this.options.promptsDir),
-                  ...(input.seedArchive?.type === 'md' ? [loadPrompt('genesis_bible_policy', this.options.promptsDir)] : []),
-                  '',
-                  `Premise:\n${input.premise}`,
-                  ...(archiveSummary ? ['', `Concise Seed Archive Summary:\n${archiveSummary}`] : []),
-                  ...(starterArchiveIndex ? ['', `Starter Story Bible INDEX.md:\n${starterArchiveIndex}`] : []),
-                ].join('\n'),
-              },
+              { role: 'user', content },
             ],
             signal: slotSignal,
             onToken: (token) => input.onToken?.(token),
           })
-      );
-
-      authorIntent = intentRes.content.trim() || `# Author Intent\n\n${input.premise || archiveSummary}\n`;
-      writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
-      ignition = { ...ignition, intent_done: true, authorIntent };
-      saveIgnition();
-      input.onCheckpoint?.('intent', 'done');
+        );
+        let generatedIntent = await requestIntent(baseIntentRequest);
+        authorIntent = cleanAuthorIntent(generatedIntent.content);
+        if (!isValidAuthorIntent(authorIntent)) {
+          generatedIntent = await requestIntent([
+            baseIntentRequest,
+            '',
+            'Correction: return a non-empty, concrete author_intent.md with no [PENDING: placeholders and no Runtime Meter footer. Use the premise and supplied canon digest. Output only the Markdown document.',
+          ].join('\n'));
+          authorIntent = cleanAuthorIntent(generatedIntent.content);
+        }
+        if (!isValidAuthorIntent(authorIntent)) {
+          throw new Error('Author Intent synthesis returned empty content or [PENDING: placeholders after one retry.');
+        }
+        writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
+        ignition = { ...ignition, intent_done: true, authorIntent };
+        saveIgnition();
+        input.onCheckpoint?.('intent', 'done');
       } else if (!fs.existsSync(path.join(repoDir, 'author_intent.md'))) {
         writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
       }
@@ -267,7 +326,15 @@ export class SessionZeroService {
         await runner.run({
           freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
           task: [
-            'Bootstrap starter entities/*.md (with ## Invariants and ## Epoch: main containing ### Showrunner and ### Stage) and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
+            'Bootstrap starter entities/*.md and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
+            'Respect each existing opening Epoch name from ingestion (for example ## Epoch: Opening or ## Epoch: main). Do not add a mismatched ## Epoch: main; use an existing opening epoch, and use main only for a new entity with no established epoch.',
+            'Every active core entity must have a concrete ### Stage subsection in its opening epoch covering visible appearance, voice/speech habits, current phase stance, and immediate boundaries. Keep secrets and non-visible facts in ### Showrunner.',
+            'desk_stage.md must link the active opening cast, not only world/setting entities, with [[entities/<slug>.md#<epoch>/Stage]] pointers wherever that epoch has a Stage section.',
+            'Every debts.yaml entry must populate entities: [...] with valid entity slugs that exist in entities/.',
+            'If reader_taste.md is missing or empty, seed concise tone, POV, and anti-cliché guidance grounded in the premise or Story Bible.',
+            ...(starterArchiveIndexPath ? [
+              `Include a relevant Story Bible archive pointer in desk_showrunner.md, such as [[${starterArchiveIndexPath}]] and a timeline section pointer when one exists. Actual archive directory: ${starterArchiveDir}.`,
+            ] : []),
             'Do NOT run git commit.',
             '',
             authorIntent,
@@ -280,6 +347,24 @@ export class SessionZeroService {
         input.onCheckpoint?.('entities', 'done');
       } else {
         input.onCheckpoint?.('entities', 'skipped');
+      }
+
+      let bootstrapIssues = validateGenesisBootstrap(repoDir);
+      if (bootstrapIssues.length > 0) {
+        await runner.run({
+          freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
+          task: [
+            'Repair these deterministic Session Zero bootstrap issues without running git commit:',
+            ...bootstrapIssues.map((issue) => `- ${issue}`),
+            'Preserve established canon and Epoch names. Keep active core cast linked from desk_stage.md with valid #<epoch>/Stage pointers and concrete ### Stage subsections.',
+          ].join('\n'),
+          signal: input.signal,
+          onProgress: input.onProgress,
+        });
+        bootstrapIssues = validateGenesisBootstrap(repoDir);
+        if (bootstrapIssues.length > 0) {
+          throw new Error(`Genesis bootstrap validation failed after repair: ${bootstrapIssues.join('; ')}`);
+        }
       }
 
       setPhase('committing_genesis');
@@ -320,10 +405,185 @@ export class SessionZeroService {
   }
 }
 
+function cleanAuthorIntent(content: string): string {
+  return content
+    .replace(/^\uFEFF/, '')
+    .replace(/\n(?:\*\*)?Runtime Meter:(?:\*\*)?[\s\S]*$/i, '')
+    .trim();
+}
+
+function isValidAuthorIntent(content: string): boolean {
+  return content.trim().length > 0 && !content.includes('[PENDING:');
+}
+
+function validateGenesisBootstrap(repoDir: string): string[] {
+  const issues: string[] = [];
+  const intentPath = path.join(repoDir, 'author_intent.md');
+  if (!fs.existsSync(intentPath) || readTextNormalized(intentPath).includes('[PENDING:')) {
+    issues.push('author_intent.md must exist and must not contain [PENDING: placeholders.');
+  }
+
+  const entityDir = path.join(repoDir, 'entities');
+  const entities: Array<{ slug: string; kind: string; status: string; isRedirect: boolean; text: string }> = [];
+  if (fs.existsSync(entityDir)) {
+    for (const name of fs.readdirSync(entityDir).filter((entry) => /\.md$/i.test(entry) && entry.toLowerCase() !== 'index.md')) {
+      const slug = name.replace(/\.md$/i, '');
+      const text = readTextNormalized(path.join(entityDir, name));
+      try {
+        const parsed = parseEntityMarkdown(slug, text);
+        entities.push({
+          slug,
+          kind: parsed.frontmatter.kind?.toLowerCase() ?? '',
+          status: parsed.frontmatter.status.toLowerCase(),
+          isRedirect: parsed.isRedirect,
+          text,
+        });
+      } catch (error) {
+        issues.push(`entities/${name} could not be inspected: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  const isCore = (entity: { kind: string; isRedirect: boolean }) =>
+    !entity.isRedirect && !['setting', 'world', 'location', 'rule'].includes(entity.kind);
+  const coreEntities = entities.filter(isCore);
+  const deskPath = path.join(repoDir, 'desk_stage.md');
+  const desk = fs.existsSync(deskPath) ? readTextNormalized(deskPath) : '';
+  const deskLinks = [...desk.matchAll(/\[\[(entities\/[^#\]|]+\.md)(?:#([^\]|]+))?(?:\|[^\]]*)?\]\]/g)]
+    .map((match) => ({ slug: path.basename(match[1]!).replace(/\.md$/i, ''), fragment: match[2] ?? '' }));
+  const linkedSlugs = new Set(deskLinks.map((link) => link.slug));
+
+  if (coreEntities.length > 0 && !coreEntities.some((entity) => linkedSlugs.has(entity.slug))) {
+    issues.push('desk_stage.md must link at least one non-setting active opening entity from entities/.');
+  }
+
+  for (const entity of coreEntities.filter((candidate) => candidate.status === 'active' && linkedSlugs.has(candidate.slug))) {
+    if (!/^###\s+Stage\s*$/im.test(entity.text)) {
+      issues.push(`Active core entity entities/${entity.slug}.md linked from desk_stage.md must contain a ### Stage subsection.`);
+    }
+    if (!deskLinks.some((link) => link.slug === entity.slug && /(?:^|\/)Stage$/.test(link.fragment))) {
+      issues.push(`desk_stage.md must point to entities/${entity.slug}.md#<epoch>/Stage.`);
+    }
+  }
+  return issues;
+}
+
+function buildCanonDigest(repoDir: string, archiveDir: string, archiveIndexPath: string): string {
+  const entityDir = path.join(repoDir, 'entities');
+  const entityFiles = fs.existsSync(entityDir)
+    ? fs.readdirSync(entityDir)
+      .filter((name) => /\.md$/i.test(name) && name.toLowerCase() !== 'index.md')
+      .sort((a, b) => a.localeCompare(b))
+      .map((name) => ({ label: `entities/${name}`, content: readTextNormalized(path.join(entityDir, name)) }))
+    : [];
+  const debtsPath = path.join(repoDir, 'debts.yaml');
+  const debts = fs.existsSync(debtsPath) ? readTextNormalized(debtsPath) : '';
+  const archiveDirs = listArchiveDirs(repoDir, archiveDir);
+  const archiveIndexes = archiveDirs
+    .map((dir) => dir === archiveDir && archiveIndexPath ? archiveIndexPath : `${dir}/INDEX.md`)
+    .filter((file) => fs.existsSync(path.join(repoDir, file)))
+    .map((file) => ({ label: file, content: readTextNormalized(path.join(repoDir, file)) }));
+  const archiveFiles = archiveDirs
+    .flatMap((dir) => listMarkdownFiles(path.join(repoDir, dir)))
+    .filter((file) => path.basename(file).toLowerCase() !== 'index.md');
+  const openingSections = collectOpeningArchiveSections(repoDir, archiveFiles);
+
+  if (entityFiles.length === 0 && !debts && archiveIndexes.length === 0 && openingSections.length === 0) return '';
+
+  const sections = [
+    '# On-Disk Canon Digest',
+    '## Existing entities',
+    boundedFileContents(entityFiles, 4_500) || '(none)',
+    '## Opening hooks: debts.yaml',
+    debts ? debts.slice(0, 1_500) : '(none)',
+    '## Story Bible archive',
+    archiveDirs.length > 0 ? `${archiveDirs.length === 1 ? 'Archive directory' : 'Archive directories'}: ${archiveDirs.join(', ')}` : '(no archive directory found)',
+    archiveIndexes.length > 0
+      ? `Actual archive index path${archiveIndexes.length === 1 ? '' : 's'}: ${archiveIndexes.map((entry) => entry.label).join(', ')}`
+      : '(no archive INDEX.md found)',
+    boundedFileContents(archiveIndexes, 1_800),
+    '### Relevant opening source text (introduction, premise, theme, timeline, or opening sections)',
+    boundedFileContents(openingSections, 2_800) || '(no matching opening section found)',
+  ].filter(Boolean);
+  return sections.join('\n\n').slice(0, CANON_DIGEST_MAX_CHARS).trim();
+}
+
+function boundedFileContents(files: Array<{ label: string; content: string }>, cap: number): string {
+  let result = '';
+  for (const file of files) {
+    const entry = `#### ${file.label}\n${file.content.trim()}\n\n`;
+    const remaining = cap - result.length;
+    if (remaining <= 0) break;
+    result += entry.slice(0, remaining);
+  }
+  return result.trim();
+}
+
+function listArchiveDirs(repoDir: string, preferredDir: string): string[] {
+  const archiveRoot = path.join(repoDir, 'archives');
+  if (!fs.existsSync(archiveRoot)) return [];
+  const existing = fs.readdirSync(archiveRoot, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => `archives/${entry.name}`)
+    .sort((a, b) => a.localeCompare(b));
+  return preferredDir && existing.includes(preferredDir)
+    ? [preferredDir, ...existing.filter((dir) => dir !== preferredDir)]
+    : existing;
+}
+
+function listMarkdownFiles(dir: string): string[] {
+  if (!fs.existsSync(dir)) return [];
+  const files: string[] = [];
+  const visit = (current: string) => {
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const fullPath = path.join(current, entry.name);
+      if (entry.isDirectory()) visit(fullPath);
+      else if (entry.isFile() && /\.md$/i.test(entry.name)) files.push(fullPath);
+    }
+  };
+  visit(dir);
+  return files.sort((a, b) => a.localeCompare(b));
+}
+
+function collectOpeningArchiveSections(repoDir: string, files: string[]): Array<{ label: string; content: string }> {
+  const matches: Array<{ label: string; content: string }> = [];
+  for (const file of files) {
+    const text = readTextNormalized(file);
+    const lines = text.split('\n');
+    for (let index = 0; index < lines.length; index++) {
+      const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(lines[index]!);
+      if (!heading || !/\b(intro(?:duction)?|premise|theme|timeline|opening|overview|summary)\b/i.test(heading[2]!)) continue;
+      const level = heading[1]!.length;
+      let end = index + 1;
+      while (end < lines.length) {
+        const nextHeading = /^(#{1,6})\s+/.exec(lines[end]!);
+        if (nextHeading && nextHeading[1]!.length <= level) break;
+        end++;
+      }
+      matches.push({
+        label: path.relative(repoDir, file).replace(/\\/g, '/'),
+        content: lines.slice(index, end).join('\n'),
+      });
+    }
+  }
+  if (matches.length > 0) return matches;
+  const firstSource = files[0];
+  return firstSource
+    ? [{ label: path.relative(repoDir, firstSource).replace(/\\/g, '/'), content: readTextNormalized(firstSource).slice(0, 2_800) }]
+    : [];
+}
+
 function summarizeArchiveIndex(index: string): string {
   const lines = index.split('\n').map((line) => line.trim()).filter(Boolean);
   const summaryHeading = lines.findIndex((line) => /^#{1,3}\s+(summary|overview|canon summary)\b/i.test(line));
-  const selected = summaryHeading >= 0 ? lines.slice(summaryHeading + 1).filter((line) => !/^#{1,3}\s/.test(line)).slice(0, 8) : lines.slice(0, 10);
+  let selected: string[];
+  if (summaryHeading >= 0) {
+    const afterHeading = lines.slice(summaryHeading + 1);
+    const nextHeading = afterHeading.findIndex((line) => /^#{1,3}\s/.test(line));
+    selected = afterHeading.slice(0, nextHeading >= 0 ? nextHeading : undefined);
+  } else {
+    selected = lines.filter((line) => !/^#{1,6}\s/.test(line) && !/^[-*]\s+\[[^\]]+\]\([^)]*\)/.test(line));
+  }
   const summary = selected.join('\n').slice(0, 1800).trim();
-  return summary || index.slice(0, 1800).trim();
+  return summary || 'The archive INDEX.md is a navigation-only table of contents; consult its linked source sections for canon.';
 }
