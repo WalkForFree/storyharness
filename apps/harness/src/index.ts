@@ -6,6 +6,8 @@ export * from './slot0Writer.ts';
 export * from './cycleAEngine.ts';
 export * from './sessionZero.ts';
 export * from './cycleBEngine.ts';
+export * from './freehandEngine.ts';
+export * from './profile.ts';
 export * from './steeringService.ts';
 export * from './server.ts';
 export * from './storyManager.ts';

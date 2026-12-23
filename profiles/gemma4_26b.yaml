@@ -1,0 +1,26 @@
+name: gemma4_26b
+execution_mode: split_slots
+tools:
+  - bash
+  - str_replace
+include_layout_examples: true
+reasoning:
+  slot0_enable_thinking: false
+  slot1_tool_budget_tokens: 128
+  slot1_non_tool_enable_thinking: false
+  slot2_tool_budget_tokens: 128
+  budget_message: "\n\nI have enough to act now.\n"
+samplers:
+  dry_multiplier: 0
+  min_p: 0.05
+  repeat_penalty: 1.05
+ratios:
+  desk_showrunner_ratio: 0.15
+  desk_stage_ratio: 0.05
+  rolling_prose_ratio: 0.15
+  compaction_warn_ratio: 0.75
+safety:
+  default_timeout_s: 30
+  max_timeout_s: 300
+  safety_max_steps: 25
+  fallback_n_ctx: 24576

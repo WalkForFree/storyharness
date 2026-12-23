@@ -197,8 +197,8 @@ ${bloatedStage}
     expect(overRes.diagnostic!).toContain('tok');
 
     const lint = lintRepo(dir);
-    expect(lint.ok).toBe(false);
-    expect(lint.errors.some((e) => e.code === 'DESK_BUDGET_EXCEEDED')).toBe(true);
+    expect(lint.ok).toBe(true);
+    expect(lint.warnings.some((w) => w.code === 'DESK_BUDGET_EXCEEDED')).toBe(true);
   });
 
   test('3. Flat path rejection + duplicate alias collision (captain_vane vs vane, distinct_from escape hatch)', () => {
@@ -224,8 +224,8 @@ aliases: [Harbor Inspector]
       `---\nkind: faction\n---\n`
     );
     let lint = lintRepo(dir);
-    expect(lint.ok).toBe(false);
-    expect(lint.errors.some((e) => e.code === 'FLAT_NAMESPACE')).toBe(true);
+    expect(lint.ok).toBe(true);
+    expect(lint.warnings.some((w) => w.code === 'FLAT_NAMESPACE')).toBe(true);
     fs.rmSync(path.join(dir, 'entities', 'factions'), { recursive: true, force: true });
 
     // Non-snake_case filename rejected
@@ -249,8 +249,8 @@ kind: person
 `
     );
     lint = lintRepo(dir);
-    expect(lint.ok).toBe(false);
-    expect(lint.errors.some((e) => e.code === 'ENTITY_COLLISION')).toBe(true);
+    expect(lint.ok).toBe(true);
+    expect(lint.warnings.some((w) => w.code === 'ENTITY_COLLISION')).toBe(true);
 
     // Adding distinct_from: [vane] resolves the collision
     writeTextNormalized(
@@ -529,9 +529,8 @@ kind: person
 `
     );
     let lint = lintRepo(dir);
-    expect(lint.ok).toBe(false);
-    expect(lint.errors.some((e) => e.code === 'INVARIANT_GUARD')).toBe(true);
-    expect(commitUnit(dir, 'unit_02').ok).toBe(false);
+    expect(lint.ok).toBe(true);
+    expect(lint.warnings.some((w) => w.code === 'INVARIANT_GUARD')).toBe(true);
 
     // Marked with [retcon] -> allowed
     writeTextNormalized(
@@ -559,8 +558,8 @@ kind: person
 `
     );
     lint = lintRepo(dir);
-    expect(lint.ok).toBe(false);
-    expect(lint.errors.some((e) => e.code === 'INVARIANT_GUARD')).toBe(true);
+    expect(lint.ok).toBe(true);
+    expect(lint.warnings.some((w) => w.code === 'INVARIANT_GUARD')).toBe(true);
 
     // Linked to debts.yaml -> allowed
     writeTextNormalized(

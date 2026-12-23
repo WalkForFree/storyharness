@@ -243,17 +243,28 @@ function debtTouchesEntity(debt: DebtEntry, slug: string): boolean {
   return re.test(debt.summary) || (debt.resolution ? re.test(debt.resolution) : false);
 }
 
+export interface LintRepoOptions {
+  deskBudgets?: {
+    'desk_showrunner.md'?: number;
+    'desk_stage.md'?: number;
+  };
+}
+
 /**
- * Runs all deterministic integrity checks across the Story Archive repository:
- * 1. YAML/JSON syntax & schema validity
- * 2. Flat entities/ namespace (^[a-z0-9_]+\.md$, no subdirectories)
- * 3. Duplicate/alias collision check for newly added entities against INDEX.md (distinct_from escape hatch)
- * 4. [[wikilink]] resolution (following merged_into)
- * 5. Topological DAG cycle check for units/*.md and entities/*.md ## Epoch: edges
- * 6. Desk pointer existence & token budget check (3500 / 800)
- * 7. ## Invariants git diff guard (blocks silent modification/deletion without debts.yaml or [retcon])
+ * Runs deterministic integrity checks across the Story Archive repository.
+ * Hard boundaries emit `errors` (blocking commits):
+ * - YAML/JSON syntax & schema validity
+ * - [[wikilink]] resolution (following merged_into)
+ * - Topological DAG cycle checks for units/*.md and entities/*.md ## Epoch: edges
+ * - Invalid unit/entity parsing and broken redirects
+ *
+ * Soft heuristics emit `warnings` (non-blocking `[LINT WARN]` feedback):
+ * - Non-flat entities/ subfolder hints
+ * - Fuzzy entity name/alias overlaps (ENTITY_COLLISION)
+ * - Soft desk token ratio overages (DESK_BUDGET_EXCEEDED)
+ * - ## Invariants edits not yet linked to a debt or [retcon] (INVARIANT_GUARD)
  */
-export function lintRepo(repoDir: string): LintResult {
+export function lintRepo(repoDir: string, options: LintRepoOptions = {}): LintResult {
   const issues: LintIssue[] = [];
   const addError = (code: string, message: string, file?: string, line?: number) => {
     issues.push({ code, severity: 'error', file, line, message });
@@ -317,14 +328,14 @@ export function lintRepo(repoDir: string): LintResult {
     }
   }
 
-  // 5. Flat entities/ namespace check
+  // 5. Flat entities/ namespace hint (warning for subfolders; error for invalid filenames)
   const entitiesDir = path.join(repoDir, 'entities');
   if (fs.existsSync(entitiesDir)) {
     for (const entry of fs.readdirSync(entitiesDir, { withFileTypes: true })) {
       if (entry.isDirectory()) {
-        addError(
+        addWarning(
           'FLAT_NAMESPACE',
-          `Subdirectory "entities/${entry.name}/" is forbidden; entities/ must be strictly flat.`,
+          `Subdirectory "entities/${entry.name}/" found; prefer flat entities/<snake_case>.md files for simpler wikilinks and indexing.`,
           `entities/${entry.name}`
         );
       } else if (entry.isFile() && entry.name !== 'INDEX.md') {
@@ -425,7 +436,7 @@ export function lintRepo(repoDir: string): LintResult {
       for (const existing of existingMap.values()) {
         const reason = findNameCollisionReason(newCand, existing);
         if (reason) {
-          addError(
+          addWarning(
             'ENTITY_COLLISION',
             `Potential duplicate entity: ${reason}. Add "distinct_from: [${existing.slug}]" or use "merged_into" if intentional.`,
             `entities/${newSlug}.md`
@@ -440,7 +451,7 @@ export function lintRepo(repoDir: string): LintResult {
         if (!otherEntity) continue;
         const reason = findNameCollisionReason(newCand, candidateFromEntity(otherEntity));
         if (reason) {
-          addError(
+          addWarning(
             'ENTITY_COLLISION',
             `Potential duplicate entity: ${reason}. Add "distinct_from" or use "merged_into" if intentional.`,
             `entities/${newSlug}.md`
@@ -547,11 +558,15 @@ export function lintRepo(repoDir: string): LintResult {
     }
   }
 
-  // 10. Desk pointer existence & token budget check
-  for (const [deskName, budget] of Object.entries(DESK_BUDGETS)) {
+  // 10. Desk pointer existence & soft token budget check
+  const effectiveBudgets: Record<string, number> = {
+    'desk_showrunner.md': options.deskBudgets?.['desk_showrunner.md'] ?? DESK_BUDGETS['desk_showrunner.md'],
+    'desk_stage.md': options.deskBudgets?.['desk_stage.md'] ?? DESK_BUDGETS['desk_stage.md'],
+  };
+  for (const [deskName, budget] of Object.entries(effectiveBudgets)) {
     const deskRes = expandDesk(repoDir, deskName, budget);
     if (deskRes.overBudget && deskRes.diagnostic) {
-      addError('DESK_BUDGET_EXCEEDED', deskRes.diagnostic, deskName);
+      addWarning('DESK_BUDGET_EXCEEDED', deskRes.diagnostic, deskName);
     }
     for (const err of deskRes.errors) {
       if (deskRes.diagnostic && err === deskRes.diagnostic) continue;
@@ -612,9 +627,9 @@ export function lintRepo(repoDir: string): LintResult {
 
         if (!hasNewRetconMarker && !hasNewInlineDebtLink && !hasDebtFileChange) {
           const firstMissing = missingLines[0]!;
-          addError(
+          addWarning(
             'INVARIANT_GUARD',
-            `Silent modification/deletion of "## Invariants" in "${relPath}" ("${firstMissing.text}"). Link a debt in debts.yaml or mark with [retcon].`,
+            `Modification/deletion of "## Invariants" in "${relPath}" ("${firstMissing.text}") is not yet linked to debts.yaml or marked [retcon].`,
             relPath,
             firstMissing.line
           );

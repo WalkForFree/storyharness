@@ -28,4 +28,25 @@ describe('POST SSE parser', () => {
     expect(frames[2]?.data).toEqual({ plot_significance: 'minor', events: [] });
     expect(frames[4]?.data).toEqual({ message: 'failed' });
   });
+
+  it('throws on premature EOF when expected terminal event is missing', async () => {
+    const frames: Array<{ event: string; data: unknown }> = [];
+    await expect(
+      readSse(
+        streamed(['event: token\ndata: {"token":"partial"}\n\n']),
+        (frame) => frames.push(frame),
+        undefined,
+        { expectTerminalEvents: ['unit_ready', 'error'] }
+      )
+    ).rejects.toThrow(/Stream ended unexpectedly before completion/i);
+    expect(frames).toHaveLength(1);
+  });
+
+  it('surfaces structured error bodies on non-2xx SSE responses', async () => {
+    const res = new Response(
+      JSON.stringify({ error: { code: 'VALIDATION_ERROR', phase: 'turn', message: 'bad turn payload' } }),
+      { status: 400, headers: { 'Content-Type': 'application/json' } }
+    );
+    await expect(readSse(res, () => undefined)).rejects.toThrow('bad turn payload');
+  });
 });

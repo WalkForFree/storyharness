@@ -25,6 +25,7 @@ export interface SessionZeroOptions {
   scheduler: SlotScheduler;
   slot2Service: Slot2Service;
   promptsDir?: string;
+  includeLayoutExamples?: boolean;
 }
 
 export interface IgniteStoryInput {
@@ -60,9 +61,12 @@ export class SessionZeroService {
 
   constructor(options: SessionZeroOptions) {
     this.options = options;
-    this.genesisPrompt = loadPrompt('genesis', options.promptsDir);
+    const layoutBlock = (options.includeLayoutExamples ?? true)
+      ? `\n\n${loadPrompt('layout_examples', options.promptsDir)}`
+      : '';
+    this.genesisPrompt = `${loadPrompt('genesis', options.promptsDir)}${layoutBlock}`;
     this.slot1AuthorPrompt = loadPrompt('slot1_author', options.promptsDir);
-    this.slot2AssistantPrompt = loadPrompt('slot2_assistant', options.promptsDir);
+    this.slot2AssistantPrompt = `${loadPrompt('slot2_assistant', options.promptsDir)}${layoutBlock}`;
   }
 
   /**
@@ -114,120 +118,135 @@ export class SessionZeroService {
   }
 
   private async igniteStoryInternal(repoDir: string, input: IgniteStoryInput): Promise<IgniteStoryResult> {
-    initStoryRepo(repoDir, { profile: input.narrativeProfile });
-    if (input.gitAuthor) {
-      const fs = await import('node:fs');
-      fs.appendFileSync(
-        path.join(repoDir, '.git', 'config'),
-        `\n[user]\n\tname = ${input.gitAuthor.name}\n\temail = ${input.gitAuthor.email}\n`,
-        'utf8'
-      );
-    }
+    type IgnitionPhase = 'splitting_bible' | 'ingesting_canon' | 'refreshing_indexes' | 'synthesizing_intent' | 'committing_genesis';
+    let currentPhase: IgnitionPhase | undefined;
+    const setPhase = (phase: IgnitionPhase) => {
+      currentPhase = phase;
+      input.onPhase?.(phase);
+    };
 
-    let archiveSummary = '';
-    let starterArchiveIndex = '';
-    if (input.seedArchive) {
-      const ingested = await this.options.slot2Service.ingestArchive(repoDir, {
-        ...input.seedArchive,
-        signal: input.signal,
-        onProgress: input.onProgress,
-        onPhase: input.onPhase,
-      });
-      const idxPath = path.join(repoDir, ingested.indexPath);
-      try {
-        starterArchiveIndex = readTextNormalized(idxPath).trim();
-        archiveSummary = summarizeArchiveIndex(starterArchiveIndex);
-      } catch {
-        archiveSummary = `Ingested archive at ${ingested.archiveDir}`;
-      }
-      // Slot 2 may have populated canon during ingestion. Refresh deterministic indexes
-      // before the Author synthesis and genesis bootstrap so both see those facts.
-      input.onPhase?.('refreshing_indexes');
-      rebuildEntityIndex(repoDir);
-      rebuildTimeline(repoDir);
-    }
-
-    // 1. Slot 2 drafts author_intent.md so Slot 1 stays a persistent Author session.
-    input.onPhase?.('synthesizing_intent');
-    const intentRes = await this.options.scheduler.run(
-      { slotId: 2, priority: 'HIGH', signal: input.signal },
-      (slotSignal) =>
-        this.options.client.chatCompletions({
-          id_slot: 2,
-          cache_prompt: true,
-          temperature: 0.5,
-          chat_template_kwargs: { enable_thinking: false },
-          messages: [
-            { role: 'system', content: `${this.slot1AuthorPrompt}\n\n${this.genesisPrompt}` },
-            {
-              role: 'user',
-              content: [
-                'Synthesize the premise and any seed canon below into a clean, durable `author_intent.md` Markdown document.',
-                'Output ONLY the Markdown content for `author_intent.md`.',
-                ...(input.seedArchive?.type === 'md' ? ['The Story Bible is authoritative canon. Do not contradict or dilute its explicit facts; carry forward its important characters, world rules, invariants, and planned setups. Leave POV, tense, tone, and prose-style rule extraction to Slot 2 in reader_taste.md (and narrative_profile.yaml style_notes when appropriate); do not claim ownership of those files.'] : []),
-                '',
-                `Premise:\n${input.premise}`,
-                ...(archiveSummary ? ['', `Concise Seed Archive Summary:\n${archiveSummary}`] : []),
-                ...(starterArchiveIndex ? ['', `Starter Story Bible INDEX.md:\n${starterArchiveIndex}`] : []),
-              ].join('\n'),
-            },
-          ],
-          signal: slotSignal,
-          onToken: (token) => input.onToken?.(token),
-        })
-    );
-
-    const authorIntent = intentRes.content.trim() || `# Author Intent\n\n${input.premise || archiveSummary}\n`;
-    writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
-
-    // 2. Slot 2 creates starter entities/*.md and populates desk_showrunner.md & desk_stage.md
-    const runner = new Slot2AgentRunner({
-      client: this.options.client,
-      scheduler: this.options.scheduler,
-      repoDir,
-      systemPrompt: `${this.slot2AssistantPrompt}\n\n${this.genesisPrompt}`,
-      priority: 'NORMAL',
-      revertOnFailure: true,
-    });
-
-    await runner.run({
-      freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
-      task: [
-        'Bootstrap starter entities/*.md (with ## Invariants and ## Epoch: main containing ### Showrunner and ### Stage) and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
-        'Do NOT run git commit.',
-        '',
-        authorIntent,
-      ].join('\n'),
-      signal: input.signal,
-      onProgress: input.onProgress,
-    });
-
-    input.onPhase?.('committing_genesis');
-    let commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });
-    if (!commitRes.ok) {
-      const errs = commitRes.errors
-        .map((e) => `- [${e.code}] ${e.file ?? ''} ${e.message}`.trim())
-        .join('\n');
-      await runner.run({
-        freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
-        task: `Genesis commitUnit("unit_00") failed lintRepo:\n${errs}\nFix these issues without running git commit.`,
-        signal: input.signal,
-      });
-      commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });
-      if (!commitRes.ok) {
-        throw new Error(
-          `Genesis commitUnit("unit_00") failed: ${commitRes.errors.map((e) => e.message).join('; ')}`
+    try {
+      initStoryRepo(repoDir, { profile: input.narrativeProfile });
+      if (input.gitAuthor) {
+        const fs = await import('node:fs');
+        fs.appendFileSync(
+          path.join(repoDir, '.git', 'config'),
+          `\n[user]\n\tname = ${input.gitAuthor.name}\n\temail = ${input.gitAuthor.email}\n`,
+          'utf8'
         );
       }
-    }
 
-    return {
-      repoDir,
-      unitId: 'unit_00',
-      tag: commitRes.tag,
-      commitHash: commitRes.commitHash,
-      authorIntent,
-    };
+      let archiveSummary = '';
+      let starterArchiveIndex = '';
+      if (input.seedArchive) {
+        setPhase('splitting_bible');
+        const ingested = await this.options.slot2Service.ingestArchive(repoDir, {
+          ...input.seedArchive,
+          signal: input.signal,
+          onProgress: input.onProgress,
+          onPhase: setPhase,
+        });
+        const idxPath = path.join(repoDir, ingested.indexPath);
+        try {
+          starterArchiveIndex = readTextNormalized(idxPath).trim();
+          archiveSummary = summarizeArchiveIndex(starterArchiveIndex);
+        } catch {
+          archiveSummary = `Ingested archive at ${ingested.archiveDir}`;
+        }
+        // Slot 2 may have populated canon during ingestion. Refresh deterministic indexes
+        // before the Author synthesis and genesis bootstrap so both see those facts.
+        setPhase('refreshing_indexes');
+        rebuildEntityIndex(repoDir);
+        rebuildTimeline(repoDir);
+      }
+
+      // 1. Slot 2 drafts author_intent.md so Slot 1 stays a persistent Author session.
+      setPhase('synthesizing_intent');
+      const intentRes = await this.options.scheduler.run(
+        { slotId: 2, priority: 'HIGH', signal: input.signal },
+        (slotSignal) =>
+          this.options.client.chatCompletions({
+            id_slot: 2,
+            cache_prompt: true,
+            temperature: 0.5,
+            chat_template_kwargs: { enable_thinking: false },
+            messages: [
+              { role: 'system', content: `${this.slot1AuthorPrompt}\n\n${this.genesisPrompt}` },
+              {
+                role: 'user',
+                content: [
+                  'Synthesize the premise and any seed canon below into a clean, durable `author_intent.md` Markdown document.',
+                  'Output ONLY the Markdown content for `author_intent.md`.',
+                  ...(input.seedArchive?.type === 'md' ? ['The Story Bible is authoritative canon. Do not contradict or dilute its explicit facts; carry forward its important characters, world rules, invariants, and planned setups. Leave POV, tense, tone, and prose-style rule extraction to Slot 2 in reader_taste.md (and narrative_profile.yaml style_notes when appropriate); do not claim ownership of those files.'] : []),
+                  '',
+                  `Premise:\n${input.premise}`,
+                  ...(archiveSummary ? ['', `Concise Seed Archive Summary:\n${archiveSummary}`] : []),
+                  ...(starterArchiveIndex ? ['', `Starter Story Bible INDEX.md:\n${starterArchiveIndex}`] : []),
+                ].join('\n'),
+              },
+            ],
+            signal: slotSignal,
+            onToken: (token) => input.onToken?.(token),
+          })
+      );
+
+      const authorIntent = intentRes.content.trim() || `# Author Intent\n\n${input.premise || archiveSummary}\n`;
+      writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
+
+      // 2. Slot 2 creates starter entities/*.md and populates desk_showrunner.md & desk_stage.md
+      const runner = new Slot2AgentRunner({
+        client: this.options.client,
+        scheduler: this.options.scheduler,
+        repoDir,
+        systemPrompt: `${this.slot2AssistantPrompt}\n\n${this.genesisPrompt}`,
+        priority: 'NORMAL',
+        revertOnFailure: true,
+      });
+
+      await runner.run({
+        freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
+        task: [
+          'Bootstrap starter entities/*.md (with ## Invariants and ## Epoch: main containing ### Showrunner and ### Stage) and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
+          'Do NOT run git commit.',
+          '',
+          authorIntent,
+        ].join('\n'),
+        signal: input.signal,
+        onProgress: input.onProgress,
+      });
+
+      setPhase('committing_genesis');
+      let commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });
+      if (!commitRes.ok) {
+        const errs = commitRes.errors
+          .map((e) => `- [${e.code}] ${e.file ?? ''} ${e.message}`.trim())
+          .join('\n');
+        await runner.run({
+          freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
+          task: `Genesis commitUnit("unit_00") failed lintRepo:\n${errs}\nFix these issues without running git commit.`,
+          signal: input.signal,
+        });
+        commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });
+        if (!commitRes.ok) {
+          throw new Error(
+            `Genesis commitUnit("unit_00") failed: ${commitRes.errors.map((e) => e.message).join('; ')}`
+          );
+        }
+      }
+
+      return {
+        repoDir,
+        unitId: 'unit_00',
+        tag: commitRes.tag,
+        commitHash: commitRes.commitHash,
+        authorIntent,
+      };
+    } catch (error) {
+      if (error && typeof error === 'object' && currentPhase && !('phase' in error && (error as { phase?: string }).phase)) {
+        (error as { phase?: IgnitionPhase }).phase = currentPhase;
+      }
+      throw error;
+    }
   }
 }
 

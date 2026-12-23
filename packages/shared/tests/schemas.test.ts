@@ -46,32 +46,22 @@ describe('shared schemas', () => {
     expect(() => EntityFrontmatterSchema.parse({})).toThrow();
   });
 
-  test('UnitFrontmatterSchema defaults strand, validates relations, and forbids manual tags/entities', () => {
+  test('UnitFrontmatterSchema defaults strand, validates relations, and allows passthrough custom keys', () => {
     const valid = UnitFrontmatterSchema.parse({
       relation: 'after unit_01, before unit_03',
       time_label: 'Midnight',
       meaning: 'Elena hands over the forged seal.',
+      pov: 'elena',
+      motif: 'rain',
     });
     expect(valid.strand).toBe('main');
+    expect(valid.pov).toBe('elena');
+    expect(valid.motif).toBe('rain');
 
     expect(() =>
       UnitFrontmatterSchema.parse({
         meaning: 'Bad relation',
         relation: 'during unit_01',
-      })
-    ).toThrow();
-
-    expect(() =>
-      UnitFrontmatterSchema.parse({
-        meaning: 'Manual tags forbidden',
-        tags: ['noir'],
-      })
-    ).toThrow();
-
-    expect(() =>
-      UnitFrontmatterSchema.parse({
-        meaning: 'Manual entities forbidden',
-        entities: ['elena'],
       })
     ).toThrow();
   });

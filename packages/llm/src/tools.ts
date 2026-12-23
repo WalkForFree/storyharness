@@ -16,7 +16,7 @@ export const BASH_TOOL: OpenAIToolDefinition = {
   function: {
     name: 'bash',
     description:
-      'Execute a bash command inside the story archive repository (Git Bash on Windows). Git history is read-only: do not run git commit or git tag. Output defaults to 2500 chars / 80 lines (a task may configure higher limits); markdown/YAML/JSON changes are automatically checked by lintRepo.',
+      'Execute a bash command inside the story archive repository (Git Bash on Windows). Output limit scales with available context headroom; markdown/YAML/JSON changes are automatically checked by lintRepo.',
     parameters: {
       type: 'object',
       properties: {
@@ -24,9 +24,13 @@ export const BASH_TOOL: OpenAIToolDefinition = {
           type: 'string',
           description: 'Bash command to execute in the repository working directory',
         },
+        timeout_s: {
+          type: 'integer',
+          description: 'Optional command timeout in seconds (1-300, default 30).',
+        },
         timeout_sec: {
           type: 'integer',
-          description: 'Optional command timeout in seconds (5-300, default 30).',
+          description: 'Alias for timeout_s.',
         },
       },
       required: ['command'],
@@ -65,12 +69,25 @@ export const STR_REPLACE_TOOL: OpenAIToolDefinition = {
 
 export const SLOT2_TOOLS: OpenAIToolDefinition[] = [BASH_TOOL, STR_REPLACE_TOOL];
 
+export function getToolsForProfile(
+  allowed: ReadonlyArray<'bash' | 'str_replace'> = ['bash', 'str_replace']
+): OpenAIToolDefinition[] {
+  const result: OpenAIToolDefinition[] = [];
+  if (allowed.includes('bash')) result.push(BASH_TOOL);
+  if (allowed.includes('str_replace')) result.push(STR_REPLACE_TOOL);
+  return result.length > 0 ? result : [BASH_TOOL];
+}
+
 export interface BashExecOptions {
   timeoutMs?: number;
   timeoutSec?: number;
+  defaultTimeoutS?: number;
+  maxTimeoutS?: number;
   signal?: AbortSignal;
   maxOutputChars?: number;
   maxOutputLines?: number;
+  remainingCtxTokens?: number;
+  allowGitWrite?: boolean;
   /** @deprecated Use maxOutputChars. */
   maxChars?: number;
   /** @deprecated Use maxOutputLines. */
@@ -86,10 +103,46 @@ export interface BashExecResult {
   lint?: LintResult;
 }
 
-export function resolveBashTimeoutMs(timeoutSec?: number, callerTimeoutMs?: number): number {
-  if (timeoutSec === undefined) return callerTimeoutMs ?? 30_000;
-  const safeSeconds = Number.isFinite(timeoutSec) ? Math.min(300, Math.max(5, Math.floor(timeoutSec))) : 30;
+export function resolveBashTimeoutMs(
+  timeoutSec?: number,
+  callerTimeoutMs?: number,
+  defaultTimeoutS = 30,
+  maxTimeoutS = 300
+): number {
+  const safeMax = Math.max(1, Math.floor(maxTimeoutS));
+  const safeDefault = Math.min(safeMax, Math.max(1, Math.floor(defaultTimeoutS)));
+  if (timeoutSec === undefined) return callerTimeoutMs ?? safeDefault * 1000;
+  const safeSeconds = Number.isFinite(timeoutSec)
+    ? Math.min(safeMax, Math.max(1, Math.floor(timeoutSec)))
+    : safeDefault;
   return safeSeconds * 1000;
+}
+
+export function computeDynamicOutputLimits(remainingCtxTokens?: number): {
+  maxChars: number;
+  maxLines: number;
+} {
+  if (remainingCtxTokens === undefined || !Number.isFinite(remainingCtxTokens)) {
+    return { maxChars: 2500, maxLines: 80 };
+  }
+  // Allocate up to 25% of remaining free context headroom, capped so one stray `cat` cannot blow VRAM.
+  const tokenBudget = Math.min(16_000, Math.max(625, Math.floor(remainingCtxTokens * 0.25)));
+  const maxChars = tokenBudget * 4;
+  const maxLines = Math.max(80, Math.min(2000, Math.floor(maxChars / 40)));
+  return { maxChars, maxLines };
+}
+
+const SECRET_ENV_RE = /(api_key|token|secret|^ssh_)/i;
+
+export function stripSecretEnv(
+  source: Record<string, string | undefined>
+): Record<string, string | undefined> {
+  const clean: Record<string, string | undefined> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (key === 'LLAMA_API_KEY' || SECRET_ENV_RE.test(key)) continue;
+    clean[key] = value;
+  }
+  return clean;
 }
 
 function attemptsDirectGitWrite(command: string): boolean {
@@ -225,7 +278,7 @@ export function resolveBashPath(): string {
 }
 
 function buildSandboxEnv(bashPath: string): Record<string, string | undefined> {
-  const env: Record<string, string | undefined> = { ...process.env };
+  const env = stripSecretEnv({ ...process.env });
   if (process.platform === 'win32') {
     const extraDirs: string[] = [];
     if (path.isAbsolute(bashPath)) {
@@ -302,8 +355,10 @@ export function truncateToolOutput(
   if (normalized.length === 0) return '';
 
   const lines = normalized.split('\n');
+  const approxTok = Math.max(1, Math.ceil(normalized.length / 4));
+  const stats = `[output: ${lines.length} lines / ~${approxTok} tok]`;
   if (lines.length <= maxLines && normalized.length <= maxChars) {
-    return normalized;
+    return `${normalized}\n${stats}`;
   }
 
   const kept: string[] = [];
@@ -326,18 +381,25 @@ export function truncateToolOutput(
   const omittedLines = Math.max(0, lines.length - kept.length);
   const keptText = kept.join('\n');
   const omittedChars = Math.max(0, normalized.length - keptText.length);
-  return `${keptText}\n[TRUNCATED: ${omittedLines} more lines (${omittedChars} chars) omitted — narrow your rg/sed slice]`;
+  return `${keptText}\n${stats}\n[TRUNCATED: ${omittedLines} more lines (${omittedChars} chars) omitted — use sed -n / rg to slice]`;
 }
 
 export function formatLintSuffix(lint: LintResult): string {
-  if (lint.ok) {
-    return '[LINT OK]';
-  }
-  const errLines = lint.errors.map((e) => {
+  const formatIssue = (e: LintResult['errors'][number]) => {
     const loc = e.file ? `${e.file}${e.line ? `:${e.line}` : ''}: ` : '';
     return `- [${e.code}] ${loc}${e.message}`;
-  });
-  return `[LINT ERR:\n${errLines.join('\n')}\n]`;
+  };
+  if (lint.ok && lint.warnings.length === 0) {
+    return '[LINT OK]';
+  }
+  const sections: string[] = [];
+  if (lint.warnings.length > 0) {
+    sections.push(`[LINT WARN:\n${lint.warnings.map(formatIssue).join('\n')}\n]`);
+  }
+  if (!lint.ok) {
+    sections.push(`[LINT ERR:\n${lint.errors.map(formatIssue).join('\n')}\n]`);
+  }
+  return sections.join('\n');
 }
 
 function hasChangedArchiveFiles(repoDir: string): boolean {
@@ -367,12 +429,18 @@ export async function executeBashTool(
   command: string,
   options: BashExecOptions = {}
 ): Promise<BashExecResult> {
-  const timeoutMs = resolveBashTimeoutMs(options.timeoutSec, options.timeoutMs);
-  const maxChars = options.maxOutputChars ?? options.maxChars ?? 2500;
-  const maxLines = options.maxOutputLines ?? options.maxLines ?? 80;
+  const timeoutMs = resolveBashTimeoutMs(
+    options.timeoutSec,
+    options.timeoutMs,
+    options.defaultTimeoutS,
+    options.maxTimeoutS
+  );
+  const dynamicLimits = computeDynamicOutputLimits(options.remainingCtxTokens);
+  const maxChars = options.maxOutputChars ?? options.maxChars ?? dynamicLimits.maxChars;
+  const maxLines = options.maxOutputLines ?? options.maxLines ?? dynamicLimits.maxLines;
   const bashPath = resolveBashPath();
 
-  if (attemptsDirectGitWrite(command)) {
+  if (!options.allowGitWrite && attemptsDirectGitWrite(command)) {
     return {
       ok: false,
       exitCode: null,
@@ -606,10 +674,12 @@ export async function executeSlot2ToolCall(
     if (typeof command !== 'string' || command.trim().length === 0) {
       return 'Error: bash tool requires a non-empty string "command" argument.';
     }
-    const requestedTimeout = args.timeout_sec;
-    const timeoutSec = typeof requestedTimeout === 'number' && Number.isFinite(requestedTimeout)
-      ? Math.min(300, Math.max(5, Math.floor(requestedTimeout)))
-      : options.timeoutSec;
+    const requestedTimeout = args.timeout_s ?? args.timeout_sec;
+    const maxS = options.maxTimeoutS ?? 300;
+    const timeoutSec =
+      typeof requestedTimeout === 'number' && Number.isFinite(requestedTimeout)
+        ? Math.min(maxS, Math.max(1, Math.floor(requestedTimeout)))
+        : options.timeoutSec;
     const res = await executeBashTool(repoDir, command, { ...options, timeoutSec });
     return res.output || '[OK]';
   }

@@ -1,4 +1,6 @@
-Here is the **consolidated, final Story Engine Architecture**—unifying all three slots, both bidirectional execution cycles, the archive layer, and the headless I/O boundary with zero internal contradictions.
+Here is the **consolidated, final Story Engine Architecture**—unifying both `split_slots` (3-slot `gemma4_26b.yaml`) and `freehand_single` (`freehand_frontier.yaml`) execution modes, the archive layer, and the headless I/O boundary.
+
+> **FreeHand Profile Model:** Magic numbers and model crutches live in `profiles/*.yaml` (`MODEL_PROFILE`), and soft context/desk/rolling-prose targets derive dynamically from `GET /props` (`n_ctx` / `total_slots`). `lintRepo()` enforces **hard boundaries** (YAML/JSON syntax, `[[wikilinks]]`, DAG cycles, required unit `meaning`, path containment, `strict_engine_authority`, stripped `bash` secrets) while downgrading heuristics (`ENTITY_COLLISION`, desk ratio overages, `INVARIANT_GUARD`, subfolder hints) to non-blocking `[LINT WARN]` feedback.
 
 ---
 

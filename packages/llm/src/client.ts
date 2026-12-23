@@ -121,7 +121,68 @@ export interface EraseSlotResult {
   data?: unknown;
 }
 
+export interface ServerPropsResult {
+  nCtx: number;
+  totalSlots: number;
+  source: 'props' | 'fallback';
+}
+
 const DEFAULT_THINKING_PREFILL = '';
+
+export interface LlamaErrorInfo {
+  slotId?: number;
+  endpoint: string;
+  url: string;
+  status?: number;
+  code?: string;
+  bodySnippet?: string;
+  cause?: unknown;
+}
+
+export class LlamaError extends Error {
+  readonly slotId?: number;
+  readonly endpoint: string;
+  readonly url: string;
+  readonly status?: number;
+  readonly code?: string;
+  readonly bodySnippet?: string;
+
+  constructor(message: string, info: LlamaErrorInfo) {
+    super(message, info.cause !== undefined ? { cause: info.cause } : undefined);
+    this.name = 'LlamaError';
+    this.slotId = info.slotId;
+    this.endpoint = info.endpoint;
+    this.url = info.url;
+    this.status = info.status;
+    this.code = info.code;
+    this.bodySnippet = info.bodySnippet;
+  }
+}
+
+function isAbortError(err: unknown): boolean {
+  return (err instanceof Error && err.name === 'AbortError') || (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError');
+}
+
+function extractChunkError(raw: unknown): { message: string; code?: string } {
+  if (typeof raw === 'string') return { message: raw };
+  if (raw && typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    const message =
+      typeof obj.message === 'string'
+        ? obj.message
+        : typeof obj.error === 'string'
+          ? obj.error
+          : JSON.stringify(raw);
+    const code =
+      typeof obj.code === 'string'
+        ? obj.code
+        : typeof obj.type === 'string'
+          ? obj.type
+          : undefined;
+    return { message, code };
+  }
+  return { message: String(raw) };
+}
 
 /**
  * Parses a Server-Sent Events (SSE) HTTP body incrementally, yielding parsed JSON payloads.
@@ -196,6 +257,7 @@ export class LlamaClient {
   private readonly onTelemetry?: (event: LlamaTelemetryEvent) => void;
   private readonly traceLogger?: (entry: Record<string, unknown>) => void;
   private readonly traceFile?: string;
+  private cachedProps?: ServerPropsResult;
 
   constructor(options: LlamaClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? 'http://127.0.0.1:8080').replace(/\/+$/, '');
@@ -238,9 +300,46 @@ export class LlamaClient {
     return headers;
   }
 
+  private async fetchWithContext(
+    url: string,
+    init: RequestInit,
+    endpoint: string,
+    slotId: number | undefined
+  ): Promise<Response> {
+    try {
+      return await fetch(url, init);
+    } catch (err) {
+      if (isAbortError(err)) throw err;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      const message = `[slot ${slotId ?? 'default'}] ${endpoint} -> ${url} failed: ${errMsg}`;
+      this.writeTrace({ slot: slotId, endpoint, url, error: message, cause: errMsg });
+      throw new LlamaError(message, { slotId, endpoint, url, cause: err });
+    }
+  }
+
+  private async throwHttpError(
+    response: Response,
+    endpoint: string,
+    url: string,
+    slotId: number | undefined
+  ): Promise<never> {
+    const errBody = await response.text().catch(() => '');
+    const snippet = errBody.slice(0, 500);
+    const message = `[slot ${slotId ?? 'default'}] llama-server ${endpoint} (${url}) failed (${response.status}): ${snippet}`;
+    this.writeTrace({ slot: slotId, endpoint, url, status: response.status, error: message, body: snippet });
+    throw new LlamaError(message, {
+      slotId,
+      endpoint,
+      url,
+      status: response.status,
+      bodySnippet: snippet,
+    });
+  }
+
   async chatCompletions(opts: ChatCompletionsOptions): Promise<ChatCompletionResult> {
     const t0 = performance.now();
-    const url = `${this.getSlotBaseUrl(opts.id_slot)}/v1/chat/completions`;
+    const endpoint = '/v1/chat/completions';
+    const url = `${this.getSlotBaseUrl(opts.id_slot)}${endpoint}`;
     const payload: Record<string, unknown> = {
       id_slot: opts.id_slot,
       cache_prompt: opts.cache_prompt ?? true,
@@ -260,22 +359,26 @@ export class LlamaClient {
     if (opts.reasoning_budget_tokens !== undefined) payload.reasoning_budget_tokens = opts.reasoning_budget_tokens;
     if (opts.reasoning_budget_message !== undefined) payload.reasoning_budget_message = opts.reasoning_budget_message;
 
-    const response = await fetch(url, {
-      method: 'POST',
-      headers: this.buildHeaders(),
-      body: JSON.stringify(payload),
-      signal: opts.signal,
-      keepalive: false,
-    });
+    const response = await this.fetchWithContext(
+      url,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(),
+        body: JSON.stringify(payload),
+        signal: opts.signal,
+        keepalive: false,
+      },
+      endpoint,
+      opts.id_slot
+    );
 
     if (!response.ok) {
-      const errBody = await response.text().catch(() => '');
-      throw new Error(
-        `llama-server /v1/chat/completions failed (${response.status}): ${errBody}`
-      );
+      await this.throwHttpError(response, endpoint, url, opts.id_slot);
     }
     if (!response.body) {
-      throw new Error('llama-server /v1/chat/completions returned empty response body');
+      const message = `[slot ${opts.id_slot}] llama-server ${endpoint} (${url}) returned empty response body`;
+      this.writeTrace({ slot: opts.id_slot, endpoint, url, status: response.status, error: message });
+      throw new LlamaError(message, { slotId: opts.id_slot, endpoint, url, status: response.status });
     }
 
     let content = '';
@@ -285,6 +388,20 @@ export class LlamaClient {
     const toolCallMap = new Map<number, ToolCall>();
 
     for await (const chunk of parseSseJsonStream(response.body, opts.signal)) {
+      if (chunk.error !== undefined && chunk.error !== null) {
+        const { message: errMsg, code } = extractChunkError(chunk.error);
+        const message = `[slot ${opts.id_slot}] ${endpoint} -> ${url} stream error: ${errMsg}`;
+        this.writeTrace({ slot: opts.id_slot, endpoint, url, status: response.status, code, error: message });
+        throw new LlamaError(message, {
+          slotId: opts.id_slot,
+          endpoint,
+          url,
+          status: response.status,
+          code,
+          bodySnippet: errMsg.slice(0, 500),
+        });
+      }
+
       if (chunk.timings && typeof chunk.timings === 'object') {
         timings = chunk.timings as LlamaTimings;
       }
@@ -368,25 +485,56 @@ export class LlamaClient {
     const base = this.getSlotBaseUrl(slotId);
 
     // 1. Render prompt using /apply-template
-    const templateRes = await fetch(`${base}/apply-template`, {
-      method: 'POST',
-      headers: this.buildHeaders(),
-      body: JSON.stringify({ messages: opts.messages, ...(opts.suppressThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}) }),
-      signal: opts.signal,
-      keepalive: false,
-    });
+    const templateEndpoint = '/apply-template';
+    const templateUrl = `${base}${templateEndpoint}`;
+    const templateRes = await this.fetchWithContext(
+      templateUrl,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(),
+        body: JSON.stringify({ messages: opts.messages, ...(opts.suppressThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}) }),
+        signal: opts.signal,
+        keepalive: false,
+      },
+      templateEndpoint,
+      slotId
+    );
 
     if (!templateRes.ok) {
-      const errBody = await templateRes.text().catch(() => '');
-      throw new Error(`llama-server /apply-template failed (${templateRes.status}): ${errBody}`);
+      await this.throwHttpError(templateRes, templateEndpoint, templateUrl, slotId);
     }
 
-    const templateJson = (await templateRes.json()) as { prompt?: string };
-    if (typeof templateJson.prompt !== 'string') {
-      throw new Error('llama-server /apply-template response missing string "prompt" field');
+    const templateRaw = await templateRes.text();
+    let templateJson: { prompt?: string };
+    try {
+      templateJson = JSON.parse(templateRaw) as { prompt?: string };
+    } catch (err) {
+      const contentType = templateRes.headers.get('content-type') ?? 'unknown';
+      const snippet = templateRaw.slice(0, 200);
+      const message = `[slot ${slotId}] llama-server ${templateEndpoint} (${templateUrl}) returned invalid JSON (status ${templateRes.status}, content-type: ${contentType}): ${snippet} (hint: set LLAMA_SKIP_ZROK_INTERSTITIAL=1 if behind zrok)`;
+      this.writeTrace({ slot: slotId, endpoint: templateEndpoint, url: templateUrl, status: templateRes.status, contentType, error: message, body: snippet });
+      throw new LlamaError(message, {
+        slotId,
+        endpoint: templateEndpoint,
+        url: templateUrl,
+        status: templateRes.status,
+        code: 'INVALID_JSON',
+        bodySnippet: snippet,
+        cause: err,
+      });
+    }
+    if (typeof templateJson?.prompt !== 'string') {
+      const message = `[slot ${slotId}] llama-server ${templateEndpoint} (${templateUrl}) response missing string "prompt" field`;
+      this.writeTrace({ slot: slotId, endpoint: templateEndpoint, url: templateUrl, status: templateRes.status, error: message });
+      throw new LlamaError(message, {
+        slotId,
+        endpoint: templateEndpoint,
+        url: templateUrl,
+        status: templateRes.status,
+      });
     }
 
-    this.writeTrace({ slot: slotId, endpoint: '/apply-template', options: { chat_template_kwargs: opts.suppressThinking ? { enable_thinking: false } : undefined }, rendered_prompt_tail: templateJson.prompt.slice(-250) });
+    this.writeTrace({ slot: slotId, endpoint: templateEndpoint, options: { chat_template_kwargs: opts.suppressThinking ? { enable_thinking: false } : undefined }, rendered_prompt_tail: templateJson.prompt.slice(-250) });
 
     let prompt = templateJson.prompt;
     if (opts.suppressThinking) {
@@ -424,20 +572,28 @@ export class LlamaClient {
       }
     }
 
-    const completionRes = await fetch(`${base}/completion`, {
-      method: 'POST',
-      headers: this.buildHeaders(),
-      body: JSON.stringify(completionPayload),
-      signal: opts.signal,
-      keepalive: false,
-    });
+    const completionEndpoint = '/completion';
+    const completionUrl = `${base}${completionEndpoint}`;
+    const completionRes = await this.fetchWithContext(
+      completionUrl,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(),
+        body: JSON.stringify(completionPayload),
+        signal: opts.signal,
+        keepalive: false,
+      },
+      completionEndpoint,
+      slotId
+    );
 
     if (!completionRes.ok) {
-      const errBody = await completionRes.text().catch(() => '');
-      throw new Error(`llama-server /completion failed (${completionRes.status}): ${errBody}`);
+      await this.throwHttpError(completionRes, completionEndpoint, completionUrl, slotId);
     }
     if (!completionRes.body) {
-      throw new Error('llama-server /completion returned empty response body');
+      const message = `[slot ${slotId}] llama-server ${completionEndpoint} (${completionUrl}) returned empty response body`;
+      this.writeTrace({ slot: slotId, endpoint: completionEndpoint, url: completionUrl, status: completionRes.status, error: message });
+      throw new LlamaError(message, { slotId, endpoint: completionEndpoint, url: completionUrl, status: completionRes.status });
     }
 
     let content = '';
@@ -446,6 +602,19 @@ export class LlamaClient {
     let stoppingWord: string | undefined;
 
     for await (const chunk of parseSseJsonStream(completionRes.body, opts.signal)) {
+      if (chunk.error !== undefined && chunk.error !== null) {
+        const { message: errMsg, code } = extractChunkError(chunk.error);
+        const message = `[slot ${slotId}] ${completionEndpoint} -> ${completionUrl} stream error: ${errMsg}`;
+        this.writeTrace({ slot: slotId, endpoint: completionEndpoint, url: completionUrl, status: completionRes.status, code, error: message });
+        throw new LlamaError(message, {
+          slotId,
+          endpoint: completionEndpoint,
+          url: completionUrl,
+          status: completionRes.status,
+          code,
+          bodySnippet: errMsg.slice(0, 500),
+        });
+      }
       if (typeof chunk.content === 'string' && chunk.content.length > 0) {
         content += chunk.content;
         opts.onToken?.(chunk.content);
@@ -480,16 +649,22 @@ export class LlamaClient {
 
   async eraseSlot(slotId: SlotId | number, signal?: AbortSignal): Promise<EraseSlotResult> {
     const base = this.getSlotBaseUrl(slotId);
-    const res = await fetch(`${base}/slots/${slotId}?action=erase`, {
-      method: 'POST',
-      headers: this.buildHeaders(),
-      signal,
-      keepalive: false,
-    });
+    const endpoint = `/slots/${slotId}?action=erase`;
+    const url = `${base}${endpoint}`;
+    const res = await this.fetchWithContext(
+      url,
+      {
+        method: 'POST',
+        headers: this.buildHeaders(),
+        signal,
+        keepalive: false,
+      },
+      endpoint,
+      slotId
+    );
 
     if (!res.ok) {
-      const errBody = await res.text().catch(() => '');
-      throw new Error(`llama-server /slots/${slotId}?action=erase failed (${res.status}): ${errBody}`);
+      await this.throwHttpError(res, endpoint, url, slotId);
     }
 
     const text = await res.text().catch(() => '');
@@ -503,5 +678,57 @@ export class LlamaClient {
     }
 
     return { ok: true, slotId, data };
+  }
+
+  /**
+   * Queries GET /props once on llama-server (cached) to dynamically derive `n_ctx`
+   * and `total_slots`. Gracefully falls back when `/props` is unavailable or disabled.
+   */
+  async fetchProps(fallbackNCtx?: number, signal?: AbortSignal): Promise<ServerPropsResult> {
+    if (this.cachedProps) return this.cachedProps;
+
+    const envFallback = Number(process.env.FALLBACK_N_CTX ?? process.env.LLAMA_CTX_LIMIT ?? fallbackNCtx ?? 24576);
+    const safeFallbackNCtx = Number.isFinite(envFallback) && envFallback > 0 ? Math.floor(envFallback) : 24576;
+    const fallback: ServerPropsResult = { nCtx: safeFallbackNCtx, totalSlots: 1, source: 'fallback' };
+
+    try {
+      const url = `${this.baseUrl}/props`;
+      const res = await fetch(url, {
+        method: 'GET',
+        headers: this.buildHeaders(),
+        signal,
+      });
+      if (!res.ok) {
+        this.cachedProps = fallback;
+        return fallback;
+      }
+      const data = (await res.json()) as {
+        endpoint_props?: boolean;
+        n_ctx?: unknown;
+        total_slots?: unknown;
+        default_generation_settings?: { n_ctx?: unknown };
+      };
+      if (data?.endpoint_props === false) {
+        this.cachedProps = fallback;
+        return fallback;
+      }
+      const rawNCtx =
+        typeof data?.default_generation_settings?.n_ctx === 'number'
+          ? data.default_generation_settings.n_ctx
+          : typeof data?.n_ctx === 'number'
+            ? data.n_ctx
+            : undefined;
+      const rawSlots = typeof data?.total_slots === 'number' ? data.total_slots : undefined;
+
+      this.cachedProps = {
+        nCtx: rawNCtx && rawNCtx > 0 ? Math.floor(rawNCtx) : safeFallbackNCtx,
+        totalSlots: rawSlots && rawSlots > 0 ? Math.floor(rawSlots) : 1,
+        source: rawNCtx && rawNCtx > 0 ? 'props' : 'fallback',
+      };
+      return this.cachedProps;
+    } catch {
+      this.cachedProps = fallback;
+      return fallback;
+    }
   }
 }

@@ -54,7 +54,8 @@ export function isValidUnitRelation(relation: string): boolean {
 
 /**
  * Lightweight YAML frontmatter for narrative units (units/*.md and staged/*.md).
- * Manual tags/entities arrays are strictly forbidden because entities are deterministically extracted.
+ * Passthrough allows custom story keys (e.g., pov, motif, location_note) while
+ * still enforcing required `meaning` and valid relative `relation` syntax.
  */
 export const UnitFrontmatterSchema = z
   .object({
@@ -70,8 +71,88 @@ export const UnitFrontmatterSchema = z
     time_label: z.string().optional(),
     meaning: z.string().min(1),
   })
-  .strict();
+  .passthrough();
 export type UnitFrontmatter = z.infer<typeof UnitFrontmatterSchema>;
+
+/**
+ * Externalized model profile separating environment backstops from model crutches.
+ */
+export const ModelProfileSchema = z.object({
+  name: z.string().min(1).optional(),
+  execution_mode: z.enum(['split_slots', 'freehand_single']).default('split_slots'),
+  tools: z.array(z.enum(['bash', 'str_replace'])).min(1).default(['bash', 'str_replace']),
+  include_layout_examples: z.boolean().default(true),
+  reasoning: z
+    .object({
+      slot0_enable_thinking: z.boolean().default(false),
+      slot1_tool_budget_tokens: z.number().int().nonnegative().default(128),
+      slot1_non_tool_enable_thinking: z.boolean().default(false),
+      slot2_tool_budget_tokens: z.number().int().nonnegative().default(128),
+      budget_message: z.string().default('\n\nI have enough to act now.\n'),
+    })
+    .default({}),
+  samplers: z
+    .object({
+      dry_multiplier: z.number().nonnegative().optional(),
+      min_p: z.number().min(0).max(1).optional(),
+      repeat_penalty: z.number().positive().optional(),
+      temperature_prose: z.number().nonnegative().optional(),
+      temperature_tool: z.number().nonnegative().optional(),
+    })
+    .default({}),
+  ratios: z
+    .object({
+      desk_showrunner_ratio: z.number().gt(0).max(1).default(0.15),
+      desk_stage_ratio: z.number().gt(0).max(1).default(0.05),
+      rolling_prose_ratio: z.number().gt(0).max(1).default(0.15),
+      compaction_warn_ratio: z.number().gt(0).max(1).default(0.75),
+    })
+    .default({}),
+  safety: z
+    .object({
+      default_timeout_s: z.number().int().positive().default(30),
+      max_timeout_s: z.number().int().positive().default(300),
+      safety_max_steps: z.number().int().positive().default(25),
+      fallback_n_ctx: z.number().int().positive().default(24576),
+    })
+    .default({}),
+});
+export type ModelProfile = z.infer<typeof ModelProfileSchema>;
+
+export interface DerivedContextBudgets {
+  nCtx: number;
+  slotCount: number;
+  slotCtx: number;
+  deskShowrunnerTokens: number;
+  deskStageTokens: number;
+  rollingProseTokens: number;
+  compactionWarnTokens: number;
+  hardCompactionTokens: number;
+}
+
+/**
+ * Derives soft context, desk, rolling-prose, and compaction token targets dynamically
+ * from llama-server `n_ctx` and active slot count.
+ */
+export function deriveContextBudgets(
+  profile: ModelProfile,
+  nCtx: number,
+  slotCount = 1
+): DerivedContextBudgets {
+  const safeNCtx = Math.max(1024, Math.floor(nCtx));
+  const safeSlots = Math.max(1, Math.floor(slotCount));
+  const slotCtx = Math.max(1024, Math.floor(safeNCtx / safeSlots));
+  return {
+    nCtx: safeNCtx,
+    slotCount: safeSlots,
+    slotCtx,
+    deskShowrunnerTokens: Math.max(256, Math.floor(slotCtx * profile.ratios.desk_showrunner_ratio)),
+    deskStageTokens: Math.max(128, Math.floor(slotCtx * profile.ratios.desk_stage_ratio)),
+    rollingProseTokens: Math.max(256, Math.floor(slotCtx * profile.ratios.rolling_prose_ratio)),
+    compactionWarnTokens: Math.max(512, Math.floor(slotCtx * profile.ratios.compaction_warn_ratio)),
+    hardCompactionTokens: Math.max(768, Math.floor(slotCtx * 0.92)),
+  };
+}
 
 /**
  * Bidirectional narrative debt entry tracked in debts.yaml.

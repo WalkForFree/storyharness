@@ -148,6 +148,8 @@ export interface Slot1SessionOptions {
   repoDir: string;
   promptsDir?: string;
   actConsolidateThreshold?: number;
+  compactionWarnTokens?: number;
+  ctxLimit?: number;
   temperature?: number;
   stateDir?: string;
 }
@@ -171,6 +173,8 @@ export class Slot1Session {
   private readonly authorPrompt: string;
   private readonly auditPrompt: string;
   private readonly actConsolidateThreshold: number;
+  private readonly compactionWarnTokens: number;
+  private readonly ctxLimit: number;
   private messages: ChatMessage[];
   private lastReportedTokens = 0;
   private lastCacheHitPct = 0;
@@ -183,7 +187,9 @@ export class Slot1Session {
     this.options = options;
     this.authorPrompt = loadPrompt('slot1_author', options.promptsDir);
     this.auditPrompt = loadPrompt('slot1_audit', options.promptsDir);
-    this.actConsolidateThreshold = options.actConsolidateThreshold ?? 20_000;
+    this.ctxLimit = options.ctxLimit ?? runtimeContextLimit();
+    this.compactionWarnTokens = options.compactionWarnTokens ?? Math.floor(this.ctxLimit * 0.75);
+    this.actConsolidateThreshold = options.actConsolidateThreshold ?? Math.floor(this.ctxLimit * 0.92);
     this.messages = this.buildInitialMessages();
     if (runGit(options.repoDir, ['rev-parse', '--verify', 'refs/tags/unit_00']).exitCode === 0 && !this.loadCheckpoint('unit_00')) {
       this.checkpoint('unit_00');
@@ -372,17 +378,31 @@ export class Slot1Session {
     }
   }
 
-  private contextPercent(): number { return (this.estimateMessageTokens() / runtimeContextLimit()) * 100; }
+  private contextPercent(): number { return (this.estimateMessageTokens() / this.ctxLimit) * 100; }
+
+  private meterLine(ctxTokens: number): string {
+    const notice =
+      ctxTokens >= this.compactionWarnTokens
+        ? 'ctx high: consolidate author_intent.md when convenient'
+        : undefined;
+    return formatRuntimeMeter({
+      ctxTokens,
+      ctxLimit: this.ctxLimit,
+      cacheHitPct: this.lastCacheHitPct,
+      elapsedMs: performance.now() - this.sessionStartedAt,
+      notice,
+    });
+  }
 
   private appendMeteredUser(content: string): ChatMessage {
     const ctxTokens = this.estimateMessageTokens();
-    const message: ChatMessage = { role: 'user', content: `${content}\n${formatRuntimeMeter({ ctxTokens, ctxLimit: runtimeContextLimit(), cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}` };
+    const message: ChatMessage = { role: 'user', content: `${content}\n${this.meterLine(ctxTokens)}` };
     this.messages.push(message);
     return message;
   }
 
   private meterToolReply(content: string): string {
-    return `${content}\n${formatRuntimeMeter({ ctxTokens: this.estimateMessageTokens(), ctxLimit: runtimeContextLimit(), cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`;
+    return `${content}\n${this.meterLine(this.estimateMessageTokens())}`;
   }
 
   /**

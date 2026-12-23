@@ -304,8 +304,8 @@ export class Slot2Service {
               typeof d.created_unit === 'number'
                 ? d.created_unit
                 : Number.parseInt(d.created_unit.match(/(\d+)/)?.[1] ?? '0', 10);
-            const staleTag = d.status !== 'RESOLVED' && maxUnit - createdNum > 8 ? ' [STALE >8u]' : '';
-            return `- ${d.debt_id} (${d.type} | ${d.status}${staleTag}) — ${d.summary}`;
+            const age = Math.max(0, maxUnit - createdNum);
+            return `- ${d.debt_id} (${d.type} | ${d.status} | [age: ${age}u]) — ${d.summary}`;
           });
 
     return [

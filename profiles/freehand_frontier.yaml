@@ -1,0 +1,16 @@
+name: freehand_frontier
+execution_mode: freehand_single
+tools:
+  - bash
+include_layout_examples: false
+samplers: {}
+ratios:
+  desk_showrunner_ratio: 0.15
+  desk_stage_ratio: 0.05
+  rolling_prose_ratio: 0.15
+  compaction_warn_ratio: 0.75
+safety:
+  default_timeout_s: 30
+  max_timeout_s: 300
+  safety_max_steps: 25
+  fallback_n_ctx: 65536

@@ -4,9 +4,13 @@ Read `docs/ARCHITECTURE.md`, `docs/ARCHIVE.md`, and `docs/ASSISTANT.md` before p
 
 ## Environment & Philosophy
 - **Prototype priority:** Frictionless development and fast iteration on **native Windows** (`Bun + TypeScript`). Avoid premature optimization.
-- **Inference:** Cloud `llama-server` (`-np 3 -kvu`) over HTTP/SSE (e.g., SSH tunnel to `http://127.0.0.1:8080` or configured endpoint).
-- **Storage:** Plain **Markdown + YAML + Git + `rg.exe`** (using Git Bash `bash.exe` for `Slot 2` later—NO WSL2, NO `bwrap`).
+- **Inference:** Cloud `llama-server` (`-np 3 -kvu`) over HTTP/SSE (e.g., SSH tunnel to `http://127.0.0.1:8080` or configured endpoint). Active profile selected via `MODEL_PROFILE` (default `profiles/gemma4_26b.yaml`; frontier single-slot preset `profiles/freehand_frontier.yaml`). Context/desk targets derive dynamically from `GET /props` (`n_ctx`).
+- **Storage:** Plain **Markdown + YAML + Git + `rg.exe`** (using Git Bash `bash.exe` — NO WSL2, NO `bwrap`).
 - **Windows Path & Line-Ending Rule:** Normalize `\r\n` to `\n` on all repo text reads/writes, and always use POSIX forward slashes (`entities/elena.md`, `units/unit_01.md`) inside Markdown `[[wikilinks]]` and indexes.
+
+## Hard Boundaries vs. Soft Guidance (FreeHand Model)
+- **Hard Boundaries (always block commits):** Valid YAML/JSON syntax, resolving `[[wikilinks]]`, DAG cycle checks (units & entity epochs), required unit `meaning`, repo path containment, secret env-var stripping in `bash`, and `strict_engine_authority` when enabled.
+- **Soft Guidance (`[LINT WARN]` / live meter, never block commits):** Desk token ratios, fuzzy entity name overlaps, non-flat `entities/` subfolder hints, `## Invariants` edits not yet linked to a debt, custom unit frontmatter keys (`passthrough()`), and context compaction timing.
 
 ## Hard Negative Constraints
 1. **NO databases:** No SQLite, Postgres, vector DBs, or graph DBs.

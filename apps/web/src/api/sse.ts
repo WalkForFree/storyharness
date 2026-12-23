@@ -1,13 +1,23 @@
+import { parseErrorResponse } from './client';
+
 export type HarnessEvent = 'token' | 'unit_ready' | 'signals' | 'status' | 'error';
 export interface SseFrame { event: HarnessEvent | string; data: unknown }
+export interface ReadSseOptions { expectTerminalEvents?: string[] }
 
 /** Decode a POST response body as SSE, safely preserving frames split across arbitrary byte chunks. */
-export async function readSse(response: Response, onEvent: (frame: SseFrame) => void, signal?: AbortSignal): Promise<void> {
-  if (!response.ok) throw new Error(`Request failed (${response.status}): ${await response.text()}`);
+export async function readSse(
+  response: Response,
+  onEvent: (frame: SseFrame) => void,
+  signal?: AbortSignal,
+  options?: ReadSseOptions
+): Promise<void> {
+  if (!response.ok) throw await parseErrorResponse(response);
   if (!response.body) throw new Error('Streaming response has no body.');
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  const terminalSet = options?.expectTerminalEvents?.length ? new Set(options.expectTerminalEvents) : null;
+  let sawTerminal = false;
   const dispatch = (block: string) => {
     let event = 'message';
     const data: string[] = [];
@@ -16,6 +26,7 @@ export async function readSse(response: Response, onEvent: (frame: SseFrame) => 
       else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
     }
     if (!data.length) return;
+    if (terminalSet?.has(event)) sawTerminal = true;
     const raw = data.join('\n');
     let parsed: unknown = raw;
     try { parsed = JSON.parse(raw); } catch { /* SSE permits plain text data. */ }
@@ -36,9 +47,19 @@ export async function readSse(response: Response, onEvent: (frame: SseFrame) => 
       if (done) { if (buffer.trim()) dispatch(buffer); break; }
     }
   } finally { reader.releaseLock(); }
+
+  if (terminalSet && !sawTerminal) {
+    throw new Error('Stream ended unexpectedly before completion (possible proxy or timeout disconnect).');
+  }
 }
 
-export async function postSse(url: string, body: unknown, onEvent: (frame: SseFrame) => void, signal?: AbortSignal): Promise<void> {
+export async function postSse(
+  url: string,
+  body: unknown,
+  onEvent: (frame: SseFrame) => void,
+  signal?: AbortSignal,
+  options?: ReadSseOptions
+): Promise<void> {
   const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' }, body: JSON.stringify(body), signal });
-  await readSse(response, onEvent, signal);
+  await readSse(response, onEvent, signal, options);
 }

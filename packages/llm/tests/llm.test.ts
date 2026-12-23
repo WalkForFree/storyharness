@@ -17,6 +17,7 @@ import {
   BASH_TOOL,
   formatRuntimeMeter,
   LlamaClient,
+  LlamaError,
   PreemptedError,
   Slot2AgentRunner,
   SlotScheduler,
@@ -256,14 +257,14 @@ kind: person
     );
     expect(longRes.ok).toBe(true);
     expect(longRes.output).toContain('[TRUNCATED:');
-    expect(longRes.output).toContain('narrow your rg/sed slice');
+    expect(longRes.output).toContain('use sed -n / rg to slice');
     expect(longRes.output.length).toBeLessThan(2800);
 
     const shortLines = 'for i in $(seq 1 120); do echo "Line $i"; done';
     const normalCap = await executeBashTool(dir, shortLines);
     expect(normalCap.output.split('\n').filter((line) => /^Line \d+$/.test(line))).toHaveLength(80);
     expect(normalCap.output).toContain('[TRUNCATED: 40 more lines');
-    expect(longRes.output.length).toBeLessThan(2600);
+    expect(longRes.output.length).toBeLessThan(2700);
     const ingestCap = await executeBashTool(dir, shortLines, { maxOutputLines: 250, maxOutputChars: 10_000 });
     expect(ingestCap.output).toContain('Line 120');
     expect(ingestCap.output).not.toContain('[TRUNCATED:');
@@ -290,10 +291,10 @@ kind: person
   }, 15000);
 
   test('bash timeout schema is ordered, safely clamped, and tool argument timeout cancels a real process', async () => {
-    expect(Object.keys(BASH_TOOL.function.parameters.properties as object)).toEqual(['command', 'timeout_sec']);
+    expect(Object.keys(BASH_TOOL.function.parameters.properties as object)).toEqual(['command', 'timeout_s', 'timeout_sec']);
     expect(resolveBashTimeoutMs(undefined, 1234)).toBe(1234);
     expect(resolveBashTimeoutMs(undefined)).toBe(30_000);
-    expect(resolveBashTimeoutMs(2)).toBe(5_000);
+    expect(resolveBashTimeoutMs(2)).toBe(2_000);
     expect(resolveBashTimeoutMs(900)).toBe(300_000);
     const dir = createTempRepo();
     const started = Date.now();
@@ -373,8 +374,8 @@ Elena arrived.
       `## Invariants${crlf}- Hazel eyes; left-handed.`,
       `## Invariants${crlf}- Blue eyes; left-handed.`
     );
-    expect(invErr.ok).toBe(false);
-    expect(invErr.output).toContain('[LINT ERR:');
+    expect(invErr.ok).toBe(true);
+    expect(invErr.output).toContain('[LINT WARN:');
     expect(invErr.output).toContain('INVARIANT_GUARD');
 
     // Verify file written with normalized LF even when CRLF passed
@@ -507,7 +508,7 @@ Elena stepped onto Pier 09.
     expect(runRes.cacheHits).toBe(4);
     expect(runRes.timings?.cache_n).toBe(720);
     expect(runRes.content).toContain('ready for commitUnit');
-    expect(toolResults[0]).toContain('[LINT ERR:');
+    expect(toolResults[0]).toContain('[LINT WARN:');
     expect(toolResults[0]).toContain('DESK_BUDGET_EXCEEDED');
     expect(toolResults[1]).toContain('[LINT OK]');
     expect(runGit(dir, ['status', '--porcelain']).stdout).toContain('desk_showrunner.md');
@@ -624,4 +625,118 @@ Elena arrived.
     expect(fs.existsSync(path.join(dir, 'units', 'unit_01.md'))).toBe(true);
     expect(runGit(dir, ['status', '--porcelain', '-uall']).stdout.trim()).toBe('');
   }, 15000);
+
+  test('7. LlamaClient throws LlamaError on mid-stream SSE error and non-JSON /apply-template', async () => {
+    const traces: Array<Record<string, unknown>> = [];
+    const errorServer = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        const { pathname } = new URL(req.url);
+        if (pathname === '/v1/chat/completions') {
+          return new Response(
+            'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: {"error":{"message":"slot busy","code":"OVERLOADED"}}\n\n',
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } }
+          );
+        }
+        if (pathname === '/apply-template') {
+          return new Response('<html><body>zrok interstitial</body></html>', {
+            status: 200,
+            headers: { 'Content-Type': 'text/html' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    });
+
+    try {
+      const client = new LlamaClient({
+        baseUrl: errorServer.url.origin,
+        traceLogger: (entry) => traces.push(entry),
+      });
+
+      let chatErr: unknown;
+      try {
+        await client.chatCompletions({
+          id_slot: 2,
+          messages: [{ role: 'user', content: 'hi' }],
+        });
+      } catch (e) {
+        chatErr = e;
+      }
+      expect(chatErr).toBeInstanceOf(LlamaError);
+      const le = chatErr as LlamaError;
+      expect(le.slotId).toBe(2);
+      expect(le.endpoint).toBe('/v1/chat/completions');
+      expect(le.status).toBe(200);
+      expect(le.code).toBe('OVERLOADED');
+      expect(le.message).toContain('slot busy');
+      expect(traces.some((t) => String(t.error ?? '').includes('slot busy'))).toBe(true);
+
+      let tplErr: unknown;
+      try {
+        await client.applyTemplateAndComplete({
+          id_slot: 0,
+          messages: [{ role: 'user', content: 'hi' }],
+        });
+      } catch (e) {
+        tplErr = e;
+      }
+      expect(tplErr).toBeInstanceOf(LlamaError);
+      const te = tplErr as LlamaError;
+      expect(te.slotId).toBe(0);
+      expect(te.endpoint).toBe('/apply-template');
+      expect(te.message).toContain('text/html');
+      expect(te.message).toContain('zrok interstitial');
+      expect(te.message).toContain('LLAMA_SKIP_ZROK_INTERSTITIAL=1');
+      expect(traces.some((t) => String(t.error ?? '').includes('invalid JSON'))).toBe(true);
+    } finally {
+      errorServer.stop(true);
+    }
+  });
+
+  test('8. LlamaClient throws LlamaError on mid-stream /completion error and wraps fetch network failures', async () => {
+    const compServer = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch(req) {
+        const { pathname } = new URL(req.url);
+        if (pathname === '/apply-template') {
+          return Response.json({ prompt: 'hello' });
+        }
+        if (pathname === '/completion') {
+          return new Response('data: {"error":"ctx exhausted"}\n\n', {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    });
+
+    try {
+      const client = new LlamaClient({ baseUrl: compServer.url.origin });
+      await expect(
+        client.applyTemplateAndComplete({
+          id_slot: 0,
+          messages: [{ role: 'user', content: 'hi' }],
+        })
+      ).rejects.toThrow(/ctx exhausted/);
+    } finally {
+      compServer.stop(true);
+    }
+
+    const deadClient = new LlamaClient({ baseUrl: 'http://127.0.0.1:1' });
+    let netErr: unknown;
+    try {
+      await deadClient.chatCompletions({
+        id_slot: 1,
+        messages: [{ role: 'user', content: 'hi' }],
+      });
+    } catch (e) {
+      netErr = e;
+    }
+    expect(netErr).toBeInstanceOf(LlamaError);
+    expect((netErr as LlamaError).message).toContain('[slot 1] /v1/chat/completions -> http://127.0.0.1:1/v1/chat/completions failed:');
+  });
 });

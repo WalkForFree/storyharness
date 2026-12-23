@@ -10,7 +10,9 @@ export type PromptName =
   | 'slot1_turn_gate'
   | 'slot2_turn_gate'
   | 'slot2_assistant'
-  | 'genesis';
+  | 'genesis'
+  | 'layout_examples'
+  | 'freehand_runtime';
 
 const DEFAULT_PROMPTS_DIR = path.resolve(import.meta.dir, '../prompts');
 

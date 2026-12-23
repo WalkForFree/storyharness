@@ -8,8 +8,8 @@ import {
   type ToolCall,
 } from './client.ts';
 import type { SlotScheduler, TaskPriority } from './scheduler.ts';
-import { executeSlot2ToolCall, SLOT2_TOOLS } from './tools.ts';
-import { formatRuntimeMeter, runtimeContextLimit } from './runtimeMeter.ts';
+import { executeSlot2ToolCall, getToolsForProfile } from './tools.ts';
+import { formatRuntimeMeter, runtimeContextLimit, type DeskMeterEntry } from './runtimeMeter.ts';
 
 // Kept as a compatibility export, but intentionally empty: host applications own their
 // editable system prompts (apps/harness/prompts/slot2_assistant.md in this workspace).
@@ -25,8 +25,14 @@ export interface Slot2AgentRunnerOptions {
   temperature?: number;
   priority?: TaskPriority;
   toolTimeoutMs?: number;
+  defaultTimeoutS?: number;
+  maxTimeoutS?: number;
   maxOutputChars?: number;
   maxOutputLines?: number;
+  allowedTools?: ReadonlyArray<'bash' | 'str_replace'>;
+  ctxLimit?: number;
+  deskMeter?: () => { showrunner?: DeskMeterEntry; stage?: DeskMeterEntry };
+  allowGitWrite?: boolean;
   revertOnFailure?: boolean;
   reasoningBudget?: number;
   reasoningBudgetMessage?: string;
@@ -43,8 +49,14 @@ export interface Slot2RunRequest {
   temperature?: number;
   priority?: TaskPriority;
   toolTimeoutMs?: number;
+  defaultTimeoutS?: number;
+  maxTimeoutS?: number;
   maxOutputChars?: number;
   maxOutputLines?: number;
+  allowedTools?: ReadonlyArray<'bash' | 'str_replace'>;
+  ctxLimit?: number;
+  deskMeter?: () => { showrunner?: DeskMeterEntry; stage?: DeskMeterEntry };
+  allowGitWrite?: boolean;
   revertOnFailure?: boolean;
   reasoningBudget?: number;
   signal?: AbortSignal;
@@ -169,9 +181,11 @@ export class Slot2AgentRunner {
     const startedAt = performance.now();
     const temperature = req.temperature ?? this.options.temperature ?? 0.2;
     const priority = req.priority ?? this.options.priority ?? 'NORMAL';
-    const toolTimeoutMs = req.toolTimeoutMs ?? this.options.toolTimeoutMs ?? 30_000;
+    const toolTimeoutMs = req.toolTimeoutMs ?? this.options.toolTimeoutMs ?? (this.options.defaultTimeoutS ?? 30) * 1000;
     const maxOutputChars = req.maxOutputChars ?? this.options.maxOutputChars;
     const maxOutputLines = req.maxOutputLines ?? this.options.maxOutputLines;
+    const tools = getToolsForProfile(this.options.allowedTools);
+    const ctxLimit = this.options.ctxLimit ?? runtimeContextLimit();
     const revertOnFailure = req.revertOnFailure ?? this.options.revertOnFailure ?? true;
     const reasoningBudgetTokens = req.reasoningBudget ?? this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128);
     const trace = (entry: Record<string, unknown>) => {
@@ -212,7 +226,7 @@ export class Slot2AgentRunner {
               temperature,
               reasoning_budget_tokens: reasoningBudgetTokens,
               reasoning_budget_message: this.options.reasoningBudgetMessage ?? '\n\nI have enough to act now.\n',
-              tools: SLOT2_TOOLS,
+              tools,
               messages,
               signal: slotSignal,
               onToken: req.onToken,
@@ -263,27 +277,33 @@ export class Slot2AgentRunner {
           const summary = tc.function.name === 'bash' ? command.slice(0, 140) || 'Run archive command' : String(parsedArgs.path ?? parsedArgs.file ?? 'Update archive file');
           req.onProgress?.({ type: 'tool_call', step, tool: tc.function.name, summary });
           const toolStartedAt = performance.now();
-          const toolOutput = previousStepToolCalls.has(toolCallSignature(tc))
-            ? REPEAT_CALL_ERROR
-            : await executeSlot2ToolCall(this.options.repoDir, tc, {
-                timeoutMs: toolTimeoutMs,
-                maxOutputChars,
-                maxOutputLines,
-                signal: req.signal,
-              });
-          trace({ slot: 2, endpoint: 'tool', step, tool: tc.function.name, args: tc.function.arguments, output: toolOutput.slice(0, 2500), lint_result: toolOutput.includes('[LINT') ? toolOutput.match(/\[LINT[^\]]*\]/)?.[0] : undefined });
-          req.onToolResult?.(step, tc, toolOutput);
-          const lint = toolOutput.match(/\[LINT\s*(OK|ERR)[^\]]*\]/i)?.[1]?.toUpperCase();
-          const fileMatches: string[] = toolOutput.match(/(?:entities|units|archives|staged)\/[\w./-]+\.md|(?:debts|desk_[\w]+|narrative_profile|reader_taste)\.\w+/g) ?? [];
-          const targetPath = parsedArgs.path ?? parsedArgs.file;
-          if (typeof targetPath === 'string' && /(?:entities|units|archives|staged)\/|^(?:debts|desk_|narrative_profile|reader_taste)/.test(targetPath)) fileMatches.push(targetPath.replace(/\\/g, '/'));
-          req.onProgress?.({ type: 'tool_result', step, tool: tc.function.name, lintStatus: lint === 'OK' ? 'OK' : lint === 'ERR' ? 'ERR' : 'NONE', changedFiles: [...new Set(fileMatches)], snippet: toolOutput.replace(/\s+/g, ' ').slice(0, 220) });
           const cacheTokens = res.timings?.cache_n ?? 0;
           const promptTokens = res.timings?.prompt_n ?? 0;
           const predictedTokens = res.timings?.predicted_n ?? 0;
           const contextTokens = cacheTokens + promptTokens + predictedTokens;
+          const remainingCtxTokens = Math.max(0, ctxLimit - contextTokens);
+          const toolOutput = previousStepToolCalls.has(toolCallSignature(tc))
+            ? REPEAT_CALL_ERROR
+            : await executeSlot2ToolCall(this.options.repoDir, tc, {
+                timeoutMs: toolTimeoutMs,
+                defaultTimeoutS: this.options.defaultTimeoutS,
+                maxTimeoutS: this.options.maxTimeoutS,
+                maxOutputChars,
+                maxOutputLines,
+                remainingCtxTokens,
+                allowGitWrite: this.options.allowGitWrite,
+                signal: req.signal,
+              });
+          trace({ slot: 2, endpoint: 'tool', step, tool: tc.function.name, args: tc.function.arguments, output: toolOutput.slice(0, 2500), lint_result: toolOutput.includes('[LINT') ? toolOutput.match(/\[LINT[^\]]*\]/)?.[0] : undefined });
+          req.onToolResult?.(step, tc, toolOutput);
+          const lint = toolOutput.match(/\[LINT\s*(OK|WARN|ERR)[^\]]*\]/i)?.[1]?.toUpperCase();
+          const fileMatches: string[] = toolOutput.match(/(?:entities|units|archives|staged)\/[\w./-]+\.md|(?:debts|desk_[\w]+|narrative_profile|reader_taste)\.\w+/g) ?? [];
+          const targetPath = parsedArgs.path ?? parsedArgs.file;
+          if (typeof targetPath === 'string' && /(?:entities|units|archives|staged)\/|^(?:debts|desk_|narrative_profile|reader_taste)/.test(targetPath)) fileMatches.push(targetPath.replace(/\\/g, '/'));
+          req.onProgress?.({ type: 'tool_result', step, tool: tc.function.name, lintStatus: lint === 'OK' ? 'OK' : lint === 'ERR' ? 'ERR' : 'NONE', changedFiles: [...new Set(fileMatches)], snippet: toolOutput.replace(/\s+/g, ' ').slice(0, 220) });
           const cacheHitPct = contextTokens > 0 ? (cacheTokens / contextTokens) * 100 : 0;
-          const meteredToolOutput = `${toolOutput}\n${formatRuntimeMeter({ ctxTokens: contextTokens, ctxLimit: runtimeContextLimit(), cacheHitPct, elapsedMs: performance.now() - toolStartedAt, step, maxSteps })}`;
+          const desks = this.options.deskMeter?.();
+          const meteredToolOutput = `${toolOutput}\n${formatRuntimeMeter({ ctxTokens: contextTokens, ctxLimit, cacheHitPct, elapsedMs: performance.now() - toolStartedAt, step, maxSteps, desks })}`;
           messages.push({
             role: 'tool',
             tool_call_id: tc.id,
