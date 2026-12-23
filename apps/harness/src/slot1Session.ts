@@ -190,10 +190,11 @@ export class Slot1Session {
     this.ctxLimit = options.ctxLimit ?? runtimeContextLimit();
     this.compactionWarnTokens = options.compactionWarnTokens ?? Math.floor(this.ctxLimit * 0.75);
     this.actConsolidateThreshold = options.actConsolidateThreshold ?? Math.floor(this.ctxLimit * 0.92);
-    this.messages = this.buildInitialMessages();
+    this.messages = this.loadMessages() ?? this.buildInitialMessages();
     if (runGit(options.repoDir, ['rev-parse', '--verify', 'refs/tags/unit_00']).exitCode === 0 && !this.loadCheckpoint('unit_00')) {
       this.checkpoint('unit_00');
     }
+    this.persistMessages();
   }
 
   private buildInitialMessages(extraRecap?: string): ChatMessage[] {
@@ -203,6 +204,10 @@ export class Slot1Session {
       : '# Author Intent\n(not yet set)';
 
     const initContextParts = ['## Author Intent', authorIntent];
+    const showrunnerPath = path.join(this.options.repoDir, 'desk_showrunner.md');
+    if (fs.existsSync(showrunnerPath)) initContextParts.push('', '## Showrunner Desk', readTextNormalized(showrunnerPath).trim());
+    const recentUnits = sortUnitFilesByNumber(listMarkdownFiles(path.join(this.options.repoDir, 'units'), new Set(['TIMELINE.md']))).slice(-2);
+    if (recentUnits.length) initContextParts.push('', '## Recent Published Units', recentUnits.map((file) => parseUnitMarkdown(path.basename(file), readTextNormalized(path.join(this.options.repoDir, 'units', file))).body).join('\n\n'));
     if (extraRecap && extraRecap.trim().length > 0) {
       initContextParts.push('', '## Recent Published Units', extraRecap.trim());
     }
@@ -249,6 +254,41 @@ export class Slot1Session {
   private checkpointFile(): string | undefined {
     return this.options.stateDir ? path.join(this.options.stateDir, `${path.basename(this.options.repoDir)}.json`) : undefined;
   }
+
+  private loadMessages(): ChatMessage[] | undefined {
+    const file = this.checkpointFile(); if (!file || !fs.existsSync(file)) return undefined;
+    try {
+      const value = (JSON.parse(readTextNormalized(file)) as { slot1Messages?: unknown }).slot1Messages;
+      if (Array.isArray(value) && value.length >= 3 && value.every((item) => {
+        if (!item || typeof item !== 'object') return false;
+        const message = item as Record<string, unknown>;
+        return ['system', 'user', 'assistant', 'tool'].includes(String(message.role))
+          && (typeof message.content === 'string' || message.content === null)
+          && (message.tool_calls === undefined || (Array.isArray(message.tool_calls) && message.tool_calls.every((call) => call && typeof call === 'object' && typeof (call as Record<string, unknown>).id === 'string')));
+      })) {
+        for (let i = value.length - 1; i >= 0; i--) {
+          const message = value[i] as Record<string, unknown>;
+          if (message.role !== 'assistant' || !Array.isArray(message.tool_calls)) continue;
+          const pending = new Set(message.tool_calls.map((call) => (call as Record<string, unknown>).id));
+          for (const later of value.slice(i + 1) as Array<Record<string, unknown>>) if (later.role === 'tool' && typeof later.tool_call_id === 'string') pending.delete(later.tool_call_id);
+          if (pending.size) return undefined;
+          break;
+        }
+        return value as ChatMessage[];
+      }
+    } catch { /* reconstruct from durable story files */ }
+    return undefined;
+  }
+
+  private persistMessages(): void {
+    const file = this.checkpointFile(); if (!file) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let state: Record<string, unknown> = {};
+    try { if (fs.existsSync(file)) state = JSON.parse(readTextNormalized(file)) as Record<string, unknown>; } catch { /* replace corrupt runtime state */ }
+    writeTextNormalized(file, JSON.stringify({ ...state, slot1Messages: this.messages }, null, 2) + '\n');
+  }
+
+  private pushMessage(message: ChatMessage): void { this.messages.push(message); this.persistMessages(); }
 
   private persistCheckpoints(): void {
     const file = this.checkpointFile();
@@ -313,7 +353,7 @@ export class Slot1Session {
             signal: slotSignal,
           }));
         if (!res.tool_calls.length) break;
-        this.messages.push({ role: 'assistant', content: res.content || null, tool_calls: res.tool_calls });
+        this.pushMessage({ role: 'assistant', content: res.content || null, tool_calls: res.tool_calls });
         for (const call of res.tool_calls) {
           let content: string;
           if (call.function.name !== 'consult_assistant') {
@@ -326,17 +366,17 @@ export class Slot1Session {
               })).brief;
             } catch (error) { content = `consult_assistant error: ${(error as Error).message}`; }
           }
-          this.messages.push({ role: 'tool', tool_call_id: call.id, name: call.function.name, content: this.meterToolReply(content) });
+          this.pushMessage({ role: 'tool', tool_call_id: call.id, name: call.function.name, content: this.meterToolReply(content) });
         }
         if (round === 3) throw new Error('Slot1Session.evolveMacroplot exceeded maximum consult_assistant rounds.');
       }
       if (!res) throw new Error('Slot1Session.evolveMacroplot did not receive a response.');
     } catch (error) {
-      if (this.messages.at(-1) === appendedRequest) this.messages.pop();
+      if (this.messages.at(-1) === appendedRequest) { this.messages.pop(); this.persistMessages(); }
       throw error;
     }
     this.recordTimings(res.timings);
-    this.messages.push({ role: 'assistant', content: res.content });
+    this.pushMessage({ role: 'assistant', content: res.content });
     const match = res.content.match(/## Macro Compass[\s\S]*?(?=\n## |$)/);
     const compass = match?.[0]?.trim() ?? `## Macro Compass\n${res.content.trim()}`;
     writeTextNormalized(compassPath, compass + '\n');
@@ -397,7 +437,7 @@ export class Slot1Session {
   private appendMeteredUser(content: string): ChatMessage {
     const ctxTokens = this.estimateMessageTokens();
     const message: ChatMessage = { role: 'user', content: `${content}\n${this.meterLine(ctxTokens)}` };
-    this.messages.push(message);
+    this.pushMessage(message);
     return message;
   }
 
@@ -454,7 +494,7 @@ export class Slot1Session {
       if (hasActBreakMarker && this.contextPercent() >= 65) this.pendingActBreak = true;
 
       if (res.tool_calls.length > 0) {
-        this.messages.push({
+        this.pushMessage({
           role: 'assistant',
           content: responseContent.length > 0 ? responseContent : null,
           tool_calls: res.tool_calls,
@@ -488,7 +528,7 @@ export class Slot1Session {
             toolResult = `Unknown tool "${tc.function.name}". Only consult_assistant is permitted.`;
           }
 
-          this.messages.push({
+          this.pushMessage({
             role: 'tool',
             tool_call_id: tc.id,
             name: tc.function.name,
@@ -500,13 +540,13 @@ export class Slot1Session {
 
       try {
         const parsed = parseBeatQueue(responseContent);
-        this.messages.push({ role: 'assistant', content: responseContent });
+        this.pushMessage({ role: 'assistant', content: responseContent });
         return { queue: parsed, timings: lastTimings, consultCount };
       } catch {
         // Some model responses need a tool-free constrained formatting pass.
       }
 
-      this.messages.push({ role: 'assistant', content: responseContent });
+      this.pushMessage({ role: 'assistant', content: responseContent });
       this.appendMeteredUser('Now return the final Beat Queue as JSON matching the requested schema. Do not call tools.');
       const finalRes = await this.options.scheduler.run(
         { slotId: 1, priority: 'HIGH', signal },
@@ -530,7 +570,7 @@ export class Slot1Session {
       const cleanContent = finalRes.content.replace(/\s*\[\[ACT_BREAK_READY\]\]\s*/g, '\n').trim();
       if (hasActBreak && this.contextPercent() >= 65) this.pendingActBreak = true;
       const parsed = parseBeatQueue(cleanContent);
-      this.messages.push({ role: 'assistant', content: cleanContent });
+      this.pushMessage({ role: 'assistant', content: cleanContent });
       return { queue: parsed, timings: lastTimings, consultCount };
     }
 
@@ -581,7 +621,7 @@ export class Slot1Session {
     const delivered =
       verdict.completed_beats.length > 0 ? verdict.completed_beats.join(', ') : 'none';
     const hooks = verdict.hooks_kept.length > 0 ? verdict.hooks_kept.join('; ') : 'none';
-    this.messages.push({
+    this.pushMessage({
       role: 'assistant',
       content: `[Unit ${unitId} Approved | Delivered beats: ${delivered} | Hooks kept: ${hooks}]`,
     });
@@ -645,6 +685,7 @@ export class Slot1Session {
     }
 
     this.messages = this.buildInitialMessages(recapBlocks.join('\n\n'));
+    this.persistMessages();
     this.lastReportedTokens = 0;
     this.pendingActBreak = false;
     await this.options.client.eraseSlot(1, signal);

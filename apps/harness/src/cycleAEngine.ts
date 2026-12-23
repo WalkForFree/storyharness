@@ -19,6 +19,7 @@ export interface CycleAEngineOptions {
   slot0: Slot0Writer;
   slot1: Slot1Session;
   slot2: Slot2Service;
+  stateDir?: string;
 }
 
 export interface TurnExecutionOptions {
@@ -143,6 +144,23 @@ export class CycleAEngine {
 
   constructor(options: CycleAEngineOptions) {
     this.options = options;
+    const file = this.runtimeFile();
+    try {
+      if (file && fs.existsSync(file)) {
+        const saved = JSON.parse(readTextNormalized(file)) as { cycleA?: { activeBeatQueue?: BeatQueue | null; pendingDeskDelta?: string } };
+        this.activeBeatQueue = saved.cycleA?.activeBeatQueue ?? null;
+        this.pendingDeskDelta = saved.cycleA?.pendingDeskDelta;
+      }
+    } catch { /* corrupt runtime state is safely ignored */ }
+  }
+
+  private runtimeFile(): string | undefined { return this.options.stateDir ? path.join(this.options.stateDir, `${path.basename(this.options.repoDir)}.json`) : undefined; }
+  private persistRuntime(): void {
+    const file = this.runtimeFile(); if (!file) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let state: Record<string, unknown> = {};
+    try { if (fs.existsSync(file)) state = JSON.parse(readTextNormalized(file)) as Record<string, unknown>; } catch { /* replace corrupt state */ }
+    writeTextNormalized(file, JSON.stringify({ ...state, cycleA: { activeBeatQueue: this.activeBeatQueue, pendingDeskDelta: this.pendingDeskDelta } }, null, 2) + '\n');
   }
 
   private setStageBarrier(promise: Promise<unknown>): void {
@@ -184,6 +202,19 @@ export class CycleAEngine {
     await this.waitForCommit();
 
     const { repoDir, slot0, slot1, slot2 } = this.options;
+    const pending = slot2.getPendingReconcile(repoDir);
+    if (pending) {
+      const fullPath = path.join(repoDir, pending.unitPath);
+      if (fs.existsSync(fullPath)) {
+        const stored = parseUnitMarkdown(path.basename(fullPath), readTextNormalized(fullPath));
+        const commitPromise = slot2.reconcileAndCurate(repoDir, { unitId: pending.unitId, unitPath: pending.unitPath, unitText: stored.body, signal: opts.signal });
+        this.setStageBarrier(commitPromise);
+        const commitResult = await commitPromise;
+        slot1.checkpoint(pending.unitId);
+        const audit: AuditVerdict = { verdict: 'CLEAN', patches: [], completed_beats: [], hooks_kept: [] };
+        return { unitId: pending.unitId, text: stored.body, mode: 'live_edge', audit, commitPromise, commitResult };
+      }
+    }
     const strand = opts.strand ?? 'main';
     const prevUnitId = getLatestUnitId(repoDir);
     const unitId = computeNextUnitId(repoDir);
@@ -196,6 +227,7 @@ export class CycleAEngine {
         opts.signal
       );
       this.activeBeatQueue = drafted.queue;
+      this.persistRuntime();
       this.pendingDeskDelta = undefined;
     }
 
@@ -222,6 +254,7 @@ export class CycleAEngine {
     );
     const finalProse = applyAuditPatches(gen.text, auditRes.verdict);
     this.consumeCompletedBeats(auditRes.verdict.completed_beats);
+    this.persistRuntime();
 
     const unitRelPath = `units/${unitId}.md`;
     const unitMd = formatUnitMarkdown(
@@ -246,6 +279,7 @@ export class CycleAEngine {
         signal: opts.signal,
       });
       this.pendingDeskDelta = res.deskDelta;
+      this.persistRuntime();
       await slot1.consolidateAct(repoDir, opts.signal);
       slot1.checkpoint(unitId);
       return res;
@@ -426,6 +460,7 @@ export class CycleAEngine {
   async advanceUnit(opts: AdvanceUnitOptions = {}): Promise<AdvanceUnitResult> {
     await this.waitForCommit();
     const { repoDir, slot1, slot2 } = this.options;
+    if (slot2.getPendingReconcile(repoDir)) return this.runLiveEdgeTurn(opts);
     const stagedFiles = listMarkdownFiles(path.join(repoDir, 'staged'));
 
     if (stagedFiles.length === 0) {

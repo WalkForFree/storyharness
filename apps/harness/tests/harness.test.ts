@@ -97,6 +97,47 @@ afterAll(() => {
 });
 
 describe('apps/harness Part A (Cycle A + Session Zero)', () => {
+  test('reconciliation failure preserves Slot 0 prose and pending retry runs Slot 2 only', async () => {
+    const dir = setupIgnitedRepo();
+    const stateDir = makeTempDir('slot2-recovery-state-');
+    const unitText = 'Rain struck Pier 09 as Elena arrived.';
+    writeTextNormalized(path.join(dir, 'units', 'unit_01.md'), `---\nstrand: main\nmeaning: PENDING\n---\n${unitText}\n`);
+    const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
+    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const slot2 = new Slot2Service({ client, scheduler, stateDir, maxSteps: 1 });
+    mockServer.enqueueChat(2, { tool_calls: [{ id: 'mutate_desk', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: "echo '# changed' > desk_stage.md" }) } }], finish_reason: 'tool_calls' });
+    await expect(slot2.reconcileAndCurate(dir, { unitId: 'unit_01', unitPath: 'units/unit_01.md', unitText })).rejects.toThrow();
+    expect(readTextNormalized(path.join(dir, 'units', 'unit_01.md'))).toContain(unitText);
+    expect(slot2.getPendingReconcile(dir)).toEqual({ unitId: 'unit_01', unitPath: 'units/unit_01.md' });
+    mockServer.enqueueChat(2, { content: 'Done.' });
+    await slot2.reconcileAndCurate(dir, { unitId: 'unit_01', unitPath: 'units/unit_01.md', unitText });
+    expect(mockServer.requests.filter((request) => request.slotId === 2)).toHaveLength(2);
+    expect(readTextNormalized(path.join(dir, 'units', 'unit_01.md'))).toContain(unitText);
+    expect(slot2.getPendingReconcile(dir)).toBeUndefined();
+  });
+
+  test('Session Zero retry after synthesizing_intent failure skips completed archive ingestion', async () => {
+    const dir = makeTempDir('ignite-recovery-');
+    const stateDir = makeTempDir('ignite-recovery-state-');
+    const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
+    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const slot2 = new Slot2Service({ client, scheduler, stateDir });
+    let ingestionCount = 0;
+    slot2.ingestArchive = async (repoDir) => {
+      ingestionCount++;
+      fs.mkdirSync(path.join(repoDir, 'archives', 'seed'), { recursive: true });
+      writeTextNormalized(path.join(repoDir, 'archives', 'seed', 'INDEX.md'), '# Seed\n\nCanon fact.\n');
+      return { archiveDir: 'archives/seed', indexPath: 'archives/seed/INDEX.md', stepsUsed: 1, erasedSlot: null };
+    };
+    const service = new SessionZeroService({ client, scheduler, slot2Service: slot2, stateDir });
+    const input = { premise: 'A harbor story.', seedArchive: { sourceName: 'seed', type: 'md' as const } };
+    await expect(service.igniteStory(dir, { ...input, onPhase: (phase) => { if (phase === 'synthesizing_intent') throw new Error('simulated interruption'); } })).rejects.toThrow('simulated interruption');
+    mockServer.enqueueChat(2, { content: '# Author Intent\n\nA harbor story.' });
+    mockServer.enqueueChat(2, { content: 'Bootstrap done.' });
+    await service.igniteStory(dir, input);
+    expect(ingestionCount).toBe(1);
+  });
+
   test('Slot 1 meters only appended user turns, strips natural act marker, and consolidates at 65% after the unit boundary', async () => {
     const dir = setupIgnitedRepo();
     const previousLimit = process.env.LLAMA_CTX_LIMIT;

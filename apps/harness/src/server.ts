@@ -139,12 +139,13 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
   });
   const modelProfile = opts.modelProfile ?? loadModelProfile();
   const scheduler = opts.scheduler ?? new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2 = new Slot2Service({ client, scheduler });
+  const slot2 = new Slot2Service({ client, scheduler, stateDir });
   const sessionZero = new SessionZeroService({
     client,
     scheduler,
     slot2Service: slot2,
     includeLayoutExamples: modelProfile.include_layout_examples,
+    stateDir,
   });
   const stories = new Map<string, StoryRuntime>();
   const brainstorms = new Map<string, import('@story-harness/llm').ChatMessage[]>();
@@ -155,7 +156,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     if (!manager.exists(id)) throw new HarnessHttpError(404, 'NOT_FOUND', `Story ${id} was not found.`);
     const slot0 = new Slot0Writer({ client, scheduler });
     const slot1 = new Slot1Session({ client, scheduler, slot2Service: slot2, repoDir, stateDir });
-    const cycleA = new CycleAEngine({ repoDir, slot0, slot1, slot2 });
+    const cycleA = new CycleAEngine({ repoDir, slot0, slot1, slot2, stateDir });
     const cycleB = new CycleBEngine({ repoDir, slot0, slot1, slot2, stateDir, waitForSlot2: () => cycleA.waitForCommit() });
     const freehand =
       modelProfile.execution_mode === 'freehand_single'
@@ -176,7 +177,16 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
       if (url.pathname === '/api/stories' && req.method === 'POST') {
         const body = await req.json() as { id?: string; premise?: string; pitch?: string; narrative_profile?: unknown; bibleText?: string; seedArchive?: Parameters<SessionZeroService['igniteStory']>[1]['seedArchive'] };
         const id = safeId(body.id ?? `story_${Date.now()}`); if (!id) return response(errorBody({ status: 400, code: 'INVALID_ID', message: 'Invalid story id.' }), 400);
-        const repoDir = manager.storyDir(id); if (fs.existsSync(repoDir)) return response(errorBody({ status: 409, code: 'CONFLICT', message: 'Story already exists.' }), 409);
+        const repoDir = manager.storyDir(id);
+        if (fs.existsSync(repoDir)) {
+          const runtimePath = path.join(stateDir, `${id}.json`);
+          let resumableIgnition = false;
+          try {
+            const runtimeState = JSON.parse(readTextNormalized(runtimePath)) as { ignition?: Record<string, unknown> };
+            resumableIgnition = !!runtimeState.ignition && runGit(repoDir, ['tag', '--list', 'unit_00']).stdout.trim().length === 0;
+          } catch { /* no recoverable ignition checkpoint */ }
+          if (!resumableIgnition) return response(errorBody({ status: 409, code: 'CONFLICT', message: 'Story already exists.' }), 409);
+        }
         const profile = body.narrative_profile ? NarrativeProfileSchema.partial().parse(body.narrative_profile) : undefined;
         const seedArchive = body.seedArchive ? { ...body.seedArchive, bibleText: body.seedArchive.bibleText ?? body.bibleText } : undefined;
         const streaming = req.headers.get('accept')?.includes('text/event-stream') || url.searchParams.get('stream') === '1';

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   LlamaClient,
+  LlamaError,
   Slot2AgentRunner,
   SlotScheduler,
   type LlamaTimings,
@@ -28,6 +29,7 @@ export interface Slot2ServiceOptions {
   maxDurationMs?: number;
   toolTimeoutMs?: number;
   reasoningBudget?: number;
+  stateDir?: string;
 }
 
 export interface ConsultAssistantInput {
@@ -86,9 +88,11 @@ export interface IngestArchiveResult {
 }
 
 function isUnsupportedSlotErase(error: unknown): boolean {
-  const message = (error as Error)?.message ?? String(error);
-  return /slots\/\d+\?action=erase failed \(501\)/i.test(message)
-    && /does not support slots action|not_supported_error/i.test(message);
+  if (!(error instanceof LlamaError)) return false;
+
+  return error.status === 501
+    && /^\/slots\/\d+\?action=erase$/i.test(error.endpoint)
+    && /does not support slots action|not_supported_error/i.test(error.bodySnippet ?? error.message);
 }
 
 export interface MarkdownArchiveSection {
@@ -257,6 +261,31 @@ export class Slot2Service {
     this.systemPrompt = loadPrompt('slot2_assistant', options.promptsDir);
   }
 
+  private runtimeFile(repoDir: string): string | undefined {
+    return this.options.stateDir ? path.join(this.options.stateDir, `${path.basename(repoDir)}.json`) : undefined;
+  }
+
+  private savePendingReconcile(repoDir: string, value: { unitId: string; unitPath: string } | null): void {
+    const file = this.runtimeFile(repoDir);
+    if (!file) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    let state: Record<string, unknown> = {};
+    try { if (fs.existsSync(file)) state = JSON.parse(readTextNormalized(file)) as Record<string, unknown>; } catch { /* replace corrupt state */ }
+    const next = { ...state };
+    if (value) next.pending_reconcile = value; else delete next.pending_reconcile;
+    writeTextNormalized(file, JSON.stringify(next, null, 2) + '\n');
+  }
+
+  getPendingReconcile(repoDir: string): { unitId: string; unitPath: string } | undefined {
+    const file = this.runtimeFile(repoDir);
+    if (!file || !fs.existsSync(file)) return undefined;
+    try {
+      const value = (JSON.parse(readTextNormalized(file)) as { pending_reconcile?: unknown }).pending_reconcile;
+      if (value && typeof value === 'object' && typeof (value as Record<string, unknown>).unitId === 'string' && typeof (value as Record<string, unknown>).unitPath === 'string') return value as { unitId: string; unitPath: string };
+    } catch { /* corrupt state */ }
+    return undefined;
+  }
+
   /**
    * Builds the fresh per-request archive snapshot for Slot 2:
    * entities/INDEX.md + expanded desk sizes + active debts (with [STALE >8u] flags).
@@ -374,6 +403,7 @@ export class Slot2Service {
     repoDir: string,
     input: ReconcileAndCurateInput
   ): Promise<ReconcileAndCurateResult> {
+    this.savePendingReconcile(repoDir, { unitId: input.unitId, unitPath: toPosixPath(input.unitPath) });
     const beforeDesk = expandDesk(repoDir, 'desk_showrunner.md');
 
     const runner = new Slot2AgentRunner({
@@ -476,6 +506,7 @@ export class Slot2Service {
 
     const afterDesk = expandDesk(repoDir, 'desk_showrunner.md');
     const deskDelta = computeDeskDelta(beforeDesk, afterDesk);
+    this.savePendingReconcile(repoDir, null);
 
     return {
       unitId: input.unitId,

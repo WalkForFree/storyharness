@@ -112,8 +112,7 @@ const REPEAT_CALL_ERROR =
   'ERR [REPEAT_CALL]: You already ran this exact command and saw its output above. Proceed to edit files (or create missing entities like new characters) or finish now.';
 
 /**
- * Safely reverts uncommitted dirty changes inside entities/, units/, debts.yaml, and tracked files,
- * preserving all already-committed units/ and history.
+ * Safely reverts reconciliation-owned changes while preserving Slot 0 prose in units/ and staged/.
  */
 export function revertDirtyArchiveChanges(repoDir: string): void {
   const status = runGit(repoDir, ['status', '--porcelain', '-uall']);
@@ -122,6 +121,7 @@ export function revertDirtyArchiveChanges(repoDir: string): void {
   }
 
   const untrackedToClean: string[] = [];
+  const ownedTracked: string[] = [];
   for (const line of status.stdout.split('\n')) {
     if (line.length < 4) continue;
     const code = line.slice(0, 2);
@@ -132,13 +132,12 @@ export function revertDirtyArchiveChanges(repoDir: string): void {
     const renameIdx = filePart.indexOf(' -> ');
     if (renameIdx >= 0) filePart = filePart.slice(renameIdx + 4);
     const posix = toPosixPath(filePart);
+    if (code !== '??' && (posix.startsWith('entities/') || posix === 'debts.yaml' || /^desk_.*\.md$/.test(posix) || posix === 'turn_events.json')) ownedTracked.push(posix);
 
     if (code === '??') {
       if (
         (posix.startsWith('entities/') && posix !== 'entities/INDEX.md') ||
-        (posix.startsWith('units/') && posix !== 'units/TIMELINE.md') ||
-        posix.startsWith('staged/') ||
-        posix === 'debts.yaml'
+        posix === 'debts.yaml' || /^desk_.*\.md$/.test(posix) || posix === 'turn_events.json'
       ) {
         untrackedToClean.push(posix);
       }
@@ -146,8 +145,14 @@ export function revertDirtyArchiveChanges(repoDir: string): void {
   }
 
   if (gitHasHead(repoDir)) {
-    runGit(repoDir, ['reset', '--quiet']);
-    runGit(repoDir, ['checkout', '--', '.']);
+    const tracked = runGit(repoDir, ['ls-files', '--', 'entities/', 'debts.yaml', 'desk_showrunner.md', 'desk_stage.md', 'turn_events.json']);
+    const rollbackPaths = tracked.exitCode === 0
+      ? [...new Set([...ownedTracked, ...tracked.stdout.split('\n').map((item) => item.trim()).filter((item) => item && (item.startsWith('entities/') || item === 'debts.yaml' || /^desk_.*\.md$/.test(item) || item === 'turn_events.json'))])]
+      : ownedTracked;
+    if (rollbackPaths.length) {
+      const restored = runGit(repoDir, ['restore', '--source=HEAD', '--staged', '--worktree', '--', ...rollbackPaths]);
+      if (restored.exitCode !== 0) runGit(repoDir, ['checkout', '--', ...rollbackPaths]);
+    }
   }
 
   for (const rel of untrackedToClean) {

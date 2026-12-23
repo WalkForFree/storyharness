@@ -26,6 +26,7 @@ export interface SessionZeroOptions {
   slot2Service: Slot2Service;
   promptsDir?: string;
   includeLayoutExamples?: boolean;
+  stateDir?: string;
 }
 
 export interface IgniteStoryInput {
@@ -124,6 +125,16 @@ export class SessionZeroService {
       currentPhase = phase;
       input.onPhase?.(phase);
     };
+    const stateFile = this.options.stateDir ? path.join(this.options.stateDir, `${path.basename(repoDir)}.json`) : undefined;
+    let runtime: Record<string, unknown> = {};
+    try { if (stateFile && fs.existsSync(stateFile)) runtime = JSON.parse(readTextNormalized(stateFile)) as Record<string, unknown>; } catch { /* replace corrupt runtime state */ }
+    let ignition = (runtime.ignition && typeof runtime.ignition === 'object' ? runtime.ignition : {}) as Record<string, unknown>;
+    const saveIgnition = () => {
+      if (!stateFile) return;
+      fs.mkdirSync(path.dirname(stateFile), { recursive: true });
+      runtime = { ...runtime, ignition };
+      writeTextNormalized(stateFile, JSON.stringify(runtime, null, 2) + '\n');
+    };
 
     try {
       initStoryRepo(repoDir, { profile: input.narrativeProfile });
@@ -136,9 +147,9 @@ export class SessionZeroService {
         );
       }
 
-      let archiveSummary = '';
-      let starterArchiveIndex = '';
-      if (input.seedArchive) {
+      let archiveSummary = typeof ignition.archiveSummary === 'string' ? ignition.archiveSummary : '';
+      let starterArchiveIndex = typeof ignition.starterArchiveIndex === 'string' ? ignition.starterArchiveIndex : '';
+      if (input.seedArchive && ignition.ingest_done !== true) {
         setPhase('splitting_bible');
         const ingested = await this.options.slot2Service.ingestArchive(repoDir, {
           ...input.seedArchive,
@@ -153,15 +164,24 @@ export class SessionZeroService {
         } catch {
           archiveSummary = `Ingested archive at ${ingested.archiveDir}`;
         }
+        ignition = { ...ignition, ingest_done: true, archiveSummary, starterArchiveIndex };
+        saveIgnition();
+      }
+
+      if (input.seedArchive && ignition.indexes_done !== true) {
         // Slot 2 may have populated canon during ingestion. Refresh deterministic indexes
         // before the Author synthesis and genesis bootstrap so both see those facts.
         setPhase('refreshing_indexes');
         rebuildEntityIndex(repoDir);
         rebuildTimeline(repoDir);
+        ignition = { ...ignition, indexes_done: true };
+        saveIgnition();
       }
 
       // 1. Slot 2 drafts author_intent.md so Slot 1 stays a persistent Author session.
       setPhase('synthesizing_intent');
+      let authorIntent = typeof ignition.authorIntent === 'string' ? ignition.authorIntent : '';
+      if (ignition.intent_done !== true) {
       const intentRes = await this.options.scheduler.run(
         { slotId: 2, priority: 'HIGH', signal: input.signal },
         (slotSignal) =>
@@ -190,8 +210,13 @@ export class SessionZeroService {
           })
       );
 
-      const authorIntent = intentRes.content.trim() || `# Author Intent\n\n${input.premise || archiveSummary}\n`;
+      authorIntent = intentRes.content.trim() || `# Author Intent\n\n${input.premise || archiveSummary}\n`;
       writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
+      ignition = { ...ignition, intent_done: true, authorIntent };
+      saveIgnition();
+      } else if (!fs.existsSync(path.join(repoDir, 'author_intent.md'))) {
+        writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
+      }
 
       // 2. Slot 2 creates starter entities/*.md and populates desk_showrunner.md & desk_stage.md
       const runner = new Slot2AgentRunner({
@@ -203,17 +228,21 @@ export class SessionZeroService {
         revertOnFailure: true,
       });
 
-      await runner.run({
-        freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
-        task: [
-          'Bootstrap starter entities/*.md (with ## Invariants and ## Epoch: main containing ### Showrunner and ### Stage) and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
-          'Do NOT run git commit.',
-          '',
-          authorIntent,
-        ].join('\n'),
-        signal: input.signal,
-        onProgress: input.onProgress,
-      });
+      if (ignition.bootstrap_done !== true) {
+        await runner.run({
+          freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
+          task: [
+            'Bootstrap starter entities/*.md (with ## Invariants and ## Epoch: main containing ### Showrunner and ### Stage) and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
+            'Do NOT run git commit.',
+            '',
+            authorIntent,
+          ].join('\n'),
+          signal: input.signal,
+          onProgress: input.onProgress,
+        });
+        ignition = { ...ignition, bootstrap_done: true };
+        saveIgnition();
+      }
 
       setPhase('committing_genesis');
       let commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });

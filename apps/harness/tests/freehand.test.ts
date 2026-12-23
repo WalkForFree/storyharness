@@ -176,6 +176,7 @@ describe('FreeHand architecture', () => {
     const profile = loadModelProfile(path.resolve(import.meta.dir, '../../../profiles/freehand_frontier.yaml'));
 
     let stepIdx = 0;
+    let resumedMessageCount = 0;
     const mockServer = Bun.serve({
       port: 0,
       hostname: '127.0.0.1',
@@ -185,7 +186,7 @@ describe('FreeHand architecture', () => {
           return Response.json({ total_slots: 1, default_generation_settings: { n_ctx: 65536 } });
         }
         if (pathname === '/v1/chat/completions') {
-          const body = (await req.json()) as { tools?: Array<{ function: { name: string } }> };
+          const body = (await req.json()) as { tools?: Array<{ function: { name: string } }>; messages?: Array<{ role: string; tool_calls?: unknown[] }> };
           expect(body.tools?.map((t) => t.function.name)).toEqual(['bash']);
           stepIdx++;
           const sse = (obj: unknown) =>
@@ -225,6 +226,8 @@ describe('FreeHand architecture', () => {
             });
           }
           if (stepIdx === 3) {
+            resumedMessageCount = body.messages?.length ?? 0;
+            expect(body.messages?.some((message) => JSON.stringify(message.tool_calls ?? []).includes('unfinished'))).toBe(false);
             return sse({
               choices: [
                 {
@@ -274,13 +277,14 @@ describe('FreeHand architecture', () => {
       expect(gen.tag).toBe('unit_00');
       expect(fs.existsSync(engine.getTranscriptPath())).toBe(true);
 
-      // Verify editable transcript.json pruning is respected on next turn
+      // An incomplete trailing call is discarded before the next turn is sent.
       const before = engine.loadTranscript();
-      engine.saveTranscript([before[0]!]);
-      expect(engine.loadTranscript()).toHaveLength(1);
+      engine.saveTranscript([...before, { role: 'assistant', content: null, tool_calls: [{ id: 'unfinished', type: 'function', function: { name: 'bash', arguments: '{}' } }] }]);
+      expect(engine.loadTranscript()).toHaveLength(before.length);
 
       const turn = await engine.executeTurn({ externalInput: 'Begin at Pier 09.' });
       expect(turn.unitId).toBe('unit_01');
+      expect(resumedMessageCount).toBeGreaterThan(before.length);
       expect(turn.text).toContain('Rain hammered the iron pilings');
       expect(turn.commitResult?.ok).toBe(true);
       const events = JSON.parse(readTextNormalized(path.join(repoDir, 'turn_events.json')));

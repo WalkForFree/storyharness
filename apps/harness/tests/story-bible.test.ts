@@ -2,7 +2,7 @@ import { afterAll, afterEach, expect, it } from 'bun:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { LlamaClient, SlotScheduler } from '@story-harness/llm';
+import { LlamaClient, LlamaError, SlotScheduler } from '@story-harness/llm';
 import { initStoryRepo, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
 import { createHarnessServer } from '../src/server.ts';
 import { SessionZeroService, Slot2Service, splitLongMarkdownArchive } from '../src/index.ts';
@@ -139,7 +139,18 @@ it('copies Story Bible Markdown from either a single file or a directory into th
 it('does not abort archive ingestion when the server explicitly lacks slot erase support', async () => {
   const repoDir = tempDir(); initStoryRepo(repoDir);
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
-  client.eraseSlot = async () => { throw new Error('llama-server /slots/2?action=erase failed (501): {"type":"not_supported_error","message":"This server does not support slots action"}'); };
+  client.eraseSlot = async () => {
+    throw new LlamaError(
+      '[slot 2] llama-server /slots/2?action=erase (https://myllamaui999.shares.zrok.io/slots/2?action=erase) failed (501): {"error":{"message":"This server does not support slots action. Start it with `--slot-save-path`","type":"not_supported_error"}}',
+      {
+        slotId: 2,
+        endpoint: '/slots/2?action=erase',
+        url: 'https://myllamaui999.shares.zrok.io/slots/2?action=erase',
+        status: 501,
+        bodySnippet: '{"error":{"message":"This server does not support slots action. Start it with `--slot-save-path`","type":"not_supported_error"}}',
+      },
+    );
+  };
   mock.enqueueChat(2, { content: 'Archive indexed.' });
   const service = new Slot2Service({ client, scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
   const result = await service.ingestArchive(repoDir, { sourceName: 'archive', type: 'md', bibleText: '# Bible\n' });

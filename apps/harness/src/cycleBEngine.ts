@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import type { TurnRequest, StoryEvent } from '@story-harness/shared';
-import { expandDesk, listMarkdownFiles, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
+import { expandDesk, listMarkdownFiles, parseUnitMarkdown, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { formatInboundContext } from './inboundFormatter.ts';
 import type { Slot0Writer } from './slot0Writer.ts';
 import type { Slot1Session } from './slot1Session.ts';
@@ -39,6 +39,18 @@ export class CycleBEngine {
     if (this.slot2Barrier) await this.slot2Barrier;
     if (this.options.waitForSlot2) await this.options.waitForSlot2();
     slot1.preemptBackground();
+    const pending = slot2.getPendingReconcile(repoDir);
+    if (pending) {
+      const fullPath = path.join(repoDir, pending.unitPath);
+      if (fs.existsSync(fullPath)) {
+        const stored = parseUnitMarkdown(path.basename(fullPath), readTextNormalized(fullPath));
+        const commit = await slot2.reconcileAndCurate(repoDir, { unitId: pending.unitId, unitPath: pending.unitPath, unitText: stored.body, signal: turnRequest.signal });
+        const readSignals = this.readSignals(repoDir, turnRequest.metadata);
+        const result: CycleBSignals = { ...readSignals, deskDelta: commit.deskDelta, commit };
+        slot1.checkpoint(pending.unitId);
+        return { unitId: pending.unitId, text: stored.body, signalsPromise: Promise.resolve(result) };
+      }
+    }
     const unitId = this.nextUnitId(repoDir);
     const macroPath = path.join(repoDir, 'macro_compass.md');
     const macro = fs.existsSync(macroPath) ? readTextNormalized(macroPath).trim() : '## Macro Compass\nNo macro guidance established yet.';

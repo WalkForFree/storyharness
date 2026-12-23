@@ -110,7 +110,16 @@ export class FreehandEngine {
       try {
         const parsed = JSON.parse(readTextNormalized(this.transcriptPath)) as ChatMessage[];
         if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
+          const messages = [...parsed];
+          for (let i = messages.length - 1; i >= 0; i--) {
+            const message = messages[i]!;
+            if (message.role !== 'assistant' || !message.tool_calls?.length) continue;
+            const expected = new Set(message.tool_calls.map((call) => call.id));
+            for (const later of messages.slice(i + 1)) if (later.role === 'tool' && later.tool_call_id) expected.delete(later.tool_call_id);
+            if (expected.size) messages.splice(i);
+            break;
+          }
+          return messages;
         }
       } catch {
         // Fallback to fresh transcript if edited into invalid JSON
@@ -121,7 +130,9 @@ export class FreehandEngine {
 
   saveTranscript(messages: ChatMessage[]): void {
     fs.mkdirSync(path.dirname(this.transcriptPath), { recursive: true });
-    fs.writeFileSync(this.transcriptPath, JSON.stringify(messages, null, 2) + '\n', 'utf8');
+    const temporary = `${this.transcriptPath}.${process.pid}.tmp`;
+    fs.writeFileSync(temporary, JSON.stringify(messages, null, 2) + '\n', 'utf8');
+    fs.renameSync(temporary, this.transcriptPath);
   }
 
   private async resolveBudgets(signal?: AbortSignal): Promise<DerivedContextBudgets> {
