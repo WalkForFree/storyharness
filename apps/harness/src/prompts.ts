@@ -12,7 +12,12 @@ export type PromptName =
   | 'slot2_assistant'
   | 'genesis'
   | 'layout_examples'
-  | 'freehand_runtime';
+  | 'freehand_runtime'
+  | 'slot1_author_intent'
+  | 'genesis_bible_policy'
+  | 'freehand_genesis'
+  | 'freehand_turn'
+  | 'slot1_act_consolidate';
 
 const DEFAULT_PROMPTS_DIR = path.resolve(import.meta.dir, '../prompts');
 

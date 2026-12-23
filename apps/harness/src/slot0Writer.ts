@@ -169,7 +169,7 @@ export class Slot0Writer {
         id_slot: 0,
         messages: [
           { role: 'system', content: loadPrompt('slot0_taste_polish', this.options.promptsDir) },
-          { role: 'user', content: `Reader taste instruction:\n${instruction}\n\nExisting staged passage (preserve all plot beats):\n${text}` },
+          { role: 'user', content: `Reader taste instruction:\n${instruction}\n\nExisting staged passage:\n${text}` },
         ], suppressThinking: true, cache_prompt: true, temperature: 0.45, signal: slotSignal,
       }));
     return res.content.trim();

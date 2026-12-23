@@ -272,9 +272,7 @@ export class FreehandEngine {
     input.onPhase?.('synthesizing_intent');
 
     const prompt = [
-      'Initialize this story archive from the premise below.',
-      'Create `author_intent.md`, starter `entities/*.md` files, and populate `desk_showrunner.md` / `desk_stage.md` pointers.',
-      'Do not run git commit; the harness will lint and commit `unit_00`.',
+      loadPrompt('freehand_genesis', this.opts.promptsDir),
       '',
       `Premise:\n${input.premise}`,
     ].join('\n');
@@ -321,8 +319,7 @@ export class FreehandEngine {
     optsStatus(input, `FreeHand writing ${unitId}…`);
     const prompt = [
       `Advance the story by writing \`${unitRelPath}\` (with valid YAML frontmatter requiring \`meaning:\`, plus optional custom keys).`,
-      'Update any persistent `entities/*.md`, `debts.yaml`, `desk_showrunner.md`, `desk_stage.md`, and optional `turn_events.json` as needed.',
-      'Do not run git commit; the harness will lint and commit the unit.',
+      loadPrompt('freehand_turn', this.opts.promptsDir),
       ...(input.externalInput ? ['', `Reader/Player Input:\n${input.externalInput}`] : []),
       ...(constraintsText ? ['', `World Constraints:\n${constraintsText}`] : []),
     ].join('\n');

@@ -195,9 +195,8 @@ export class SessionZeroService {
               {
                 role: 'user',
                 content: [
-                  'Synthesize the premise and any seed canon below into a clean, durable `author_intent.md` Markdown document.',
-                  'Output ONLY the Markdown content for `author_intent.md`.',
-                  ...(input.seedArchive?.type === 'md' ? ['The Story Bible is authoritative canon. Do not contradict or dilute its explicit facts; carry forward its important characters, world rules, invariants, and planned setups. Leave POV, tense, tone, and prose-style rule extraction to Slot 2 in reader_taste.md (and narrative_profile.yaml style_notes when appropriate); do not claim ownership of those files.'] : []),
+                  loadPrompt('slot1_author_intent', this.options.promptsDir),
+                  ...(input.seedArchive?.type === 'md' ? [loadPrompt('genesis_bible_policy', this.options.promptsDir)] : []),
                   '',
                   `Premise:\n${input.premise}`,
                   ...(archiveSummary ? ['', `Concise Seed Archive Summary:\n${archiveSummary}`] : []),

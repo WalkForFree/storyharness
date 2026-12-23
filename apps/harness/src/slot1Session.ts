@@ -645,10 +645,7 @@ export class Slot1Session {
 
     const consolidateReq: ChatMessage = {
       role: 'user',
-      content: `${[
-        'Act boundary reached. Consolidate all subjective arc plans, active tensions, and long-term authorial intentions into a clean updated `author_intent.md` Markdown document.',
-        'Output ONLY the Markdown content for `author_intent.md`.',
-      ].join('\n')}\n${formatRuntimeMeter({ ctxTokens: tokensBefore, ctxLimit: runtimeContextLimit(), cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
+      content: `${loadPrompt('slot1_act_consolidate', this.options.promptsDir)}\n${formatRuntimeMeter({ ctxTokens: tokensBefore, ctxLimit: runtimeContextLimit(), cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
     };
 
     const res = await this.options.scheduler.run(

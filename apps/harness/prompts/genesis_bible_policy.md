@@ -1,0 +1,1 @@
+The Story Bible is authoritative canon. Do not contradict or dilute its explicit facts; carry forward its important characters, world rules, invariants, and planned setups. Leave POV, tense, tone, and prose-style rule extraction to Slot 2 in reader_taste.md (and narrative_profile.yaml style_notes when appropriate); do not claim ownership of those files.
