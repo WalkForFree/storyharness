@@ -182,7 +182,7 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     const checkpoints: Array<{ step: string; status: string; message?: string }> = [];
     let ingestionComplete = false;
     await service.igniteStory(dir, {
-      premise: 'Proceed from what exists.', seedArchive: { sourceName: 'seed', type: 'md' }, ingestAction: 'skip', ingestCompleted: false,
+      premise: 'Proceed from what exists.', ingestAction: 'skip', ingestCompleted: false,
       gitAuthor: { name: 'Test Author', email: 'test@example.com' },
       onCheckpoint: (step, status, message) => checkpoints.push({ step, status, message }),
       onIngestionComplete: (completed) => { ingestionComplete = completed; },
@@ -193,7 +193,8 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     expect(readTextNormalized(path.join(dir, 'author_intent.md'))).toContain('story proceeds');
     expect(runGit(dir, ['tag', '--list']).stdout).toContain('unit_00');
     const runtime = JSON.parse(readTextNormalized(path.join(stateDir, `${path.basename(dir)}.json`))) as { ignition: Record<string, unknown> };
-    expect(runtime.ignition).toMatchObject({ ingestCompleted: true, bootstrap_done: true });
+    expect(runtime.ignition).toMatchObject({ ingestCompleted: true, indexes_done: true, bootstrap_done: true });
+    expect(readTextNormalized(path.join(dir, 'entities', 'INDEX.md'))).toContain('partial');
   });
 
   test('Slot 1 meters only appended user turns, strips natural act marker, and consolidates at 65% after the unit boundary', async () => {

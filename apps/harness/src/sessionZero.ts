@@ -56,7 +56,7 @@ export interface IgniteStoryResult {
   authorIntent: string;
 }
 
-const CANON_DIGEST_MAX_CHARS = 12_000;
+const CANON_DIGEST_MAX_CHARS = 16_000;
 
 /**
  * Handles Session Zero (Story Genesis):
@@ -168,7 +168,7 @@ export class SessionZeroService {
         && (input.ingestAction === 'continue' || input.ingestCompleted === false || ignition.ingest_done !== true);
       if (input.ingestAction === 'skip') {
         const message = 'Skipped remaining ingestion; kept existing entities.';
-        ignition = { ...ignition, ingest_done: true, ingestCompleted: true, indexes_done: true, bootstrap_done: true };
+        ignition = { ...ignition, ingest_done: true, ingestCompleted: true, indexes_done: false, bootstrap_done: true };
         saveIgnition();
         input.onIngestionComplete?.(true);
         input.onCheckpoint?.('archives', 'skipped', message);
@@ -233,9 +233,8 @@ export class SessionZeroService {
         ? `${starterArchiveDir}/INDEX.md`
         : '';
 
-      if (input.seedArchive && ignition.indexes_done !== true) {
-        // Slot 2 may have populated canon during ingestion. Refresh deterministic indexes
-        // before the Author synthesis and genesis bootstrap so both see those facts.
+      if (ignition.indexes_done !== true) {
+        // Refresh deterministic indexes before Author synthesis and genesis bootstrap.
         setPhase('refreshing_indexes');
         rebuildEntityIndex(repoDir);
         rebuildTimeline(repoDir);
@@ -378,6 +377,7 @@ export class SessionZeroService {
           freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
           task: `Genesis commitUnit("unit_00") failed lintRepo:\n${errs}\nFix these issues without running git commit.`,
           signal: input.signal,
+          onProgress: input.onProgress,
         });
         commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });
         if (!commitRes.ok) {
@@ -408,12 +408,12 @@ export class SessionZeroService {
 function cleanAuthorIntent(content: string): string {
   return content
     .replace(/^\uFEFF/, '')
-    .replace(/\n(?:\*\*)?Runtime Meter:(?:\*\*)?[\s\S]*$/i, '')
+    .replace(/(?:^|\n)[ \t]*(?:(?:\*\*\*|---)[ \t]*\n[ \t]*)?(?:\*\*)?Runtime Meter:(?:\*\*)?[\s\S]*$/i, '')
     .trim();
 }
 
 function isValidAuthorIntent(content: string): boolean {
-  return content.trim().length > 0 && !content.includes('[PENDING:');
+  return content.trim().length > 0 && !/\[PENDING\b/i.test(content);
 }
 
 function validateGenesisBootstrap(repoDir: string): string[] {
@@ -503,7 +503,7 @@ function buildCanonDigest(repoDir: string, archiveDir: string, archiveIndexPath:
       : '(no archive INDEX.md found)',
     boundedFileContents(archiveIndexes, 1_800),
     '### Relevant opening source text (introduction, premise, theme, timeline, or opening sections)',
-    boundedFileContents(openingSections, 2_800) || '(no matching opening section found)',
+    boundedFileContents(openingSections, 6_000) || '(no matching opening section found)',
   ].filter(Boolean);
   return sections.join('\n\n').slice(0, CANON_DIGEST_MAX_CHARS).trim();
 }
@@ -548,6 +548,8 @@ function listMarkdownFiles(dir: string): string[] {
 function collectOpeningArchiveSections(repoDir: string, files: string[]): Array<{ label: string; content: string }> {
   const matches: Array<{ label: string; content: string }> = [];
   for (const file of files) {
+    const siblingSectionsDir = path.join(path.dirname(file), 'sections');
+    if (fs.existsSync(siblingSectionsDir) && listMarkdownFiles(siblingSectionsDir).length > 0) continue;
     const text = readTextNormalized(file);
     const lines = text.split('\n');
     for (let index = 0; index < lines.length; index++) {
@@ -566,11 +568,20 @@ function collectOpeningArchiveSections(repoDir: string, files: string[]): Array<
       });
     }
   }
+  matches.sort((a, b) => openingSectionPriority(a.content) - openingSectionPriority(b.content));
   if (matches.length > 0) return matches;
   const firstSource = files[0];
   return firstSource
     ? [{ label: path.relative(repoDir, firstSource).replace(/\\/g, '/'), content: readTextNormalized(firstSource).slice(0, 2_800) }]
     : [];
+}
+
+function openingSectionPriority(section: string): number {
+  const heading = section.match(/^#{1,6}\s+(.+)$/m)?.[1] ?? '';
+  if (/\b(intro(?:duction)?|premise|overview)\b/i.test(heading)) return 0;
+  if (/\btimeline\b/i.test(heading)) return 1;
+  if (/\btheme\b/i.test(heading)) return 2;
+  return 3;
 }
 
 function summarizeArchiveIndex(index: string): string {

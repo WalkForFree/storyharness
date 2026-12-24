@@ -151,7 +151,7 @@ it('retries invalid author intent without caching placeholders and strips a Runt
   const runtimePath = path.join(stateDir, `${path.basename(repoDir)}.json`);
   writeTextNormalized(runtimePath, JSON.stringify({ ignition: { intent_done: false } }));
   let retryPrompt = '';
-  mock.enqueueChat(2, { content: '# Author Intent\n\n[PENDING: premise]\n' });
+  mock.enqueueChat(2, { content: '# Author Intent\n\n[pending without colon]\n' });
   mock.enqueueChat(2, {
     content: '# Author Intent\n\n[PENDING: canon]\n',
     onReceive: (body) => {
@@ -166,7 +166,7 @@ it('retries invalid author intent without caching placeholders and strips a Runt
   expect(readTextNormalized(path.join(repoDir, 'author_intent.md'))).not.toContain('[PENDING:');
 
   mock.enqueueChat(2, {
-    content: '# Author Intent\n\nA keeper investigates a vanished signal.\n\nRuntime Meter:\nstep=2 ctx=400/4096',
+    content: '# Author Intent\n\nA keeper investigates a vanished signal.\n\n---\n**Runtime Meter:**\nstep=2 ctx=400/4096',
   });
   mock.enqueueChat(2, { content: 'Bootstrap complete.' });
   const result = await sessionZero.igniteStory(repoDir, { premise: 'A lighthouse mystery.' });
@@ -174,6 +174,79 @@ it('retries invalid author intent without caching placeholders and strips a Runt
   expect(result.authorIntent).not.toContain('Runtime Meter:');
   expect(readTextNormalized(path.join(repoDir, 'author_intent.md'))).not.toContain('Runtime Meter:');
   expect(JSON.parse(readTextNormalized(runtimePath)).ignition.intent_done).toBe(true);
+
+  const startMeterRepo = tempDir();
+  let startMeterRetry = '';
+  mock.enqueueChat(2, { content: 'Runtime Meter: step=1 ctx=200/4096' });
+  mock.enqueueChat(2, {
+    content: '# Author Intent\n\nThe keeper traces the vanished signal.',
+    onReceive: (body) => {
+      const messages = body.messages as Array<{ role: string; content?: string }>;
+      startMeterRetry = String(messages.at(-1)?.content ?? '');
+    },
+  });
+  mock.enqueueChat(2, { content: 'Bootstrap complete.' });
+  const startMeterResult = await sessionZero.igniteStory(startMeterRepo, { premise: 'A lighthouse mystery.' });
+  expect(startMeterRetry).toContain('Correction: return a non-empty, concrete author_intent.md');
+  expect(startMeterResult.authorIntent).toContain('traces the vanished signal');
+}, 20000);
+
+it('prioritizes opening canon sections, includes the timeline within the larger digest cap, and skips combined root archives', async () => {
+  const repoDir = tempDir();
+  const client = new LlamaClient({ baseUrl: mock.baseUrl });
+  const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+  const slot2Service = new Slot2Service({ client, scheduler });
+  slot2Service.ingestArchive = async (targetDir) => {
+    const archiveDir = path.join(targetDir, 'archives', 'opening_bible');
+    fs.mkdirSync(path.join(archiveDir, 'sections'), { recursive: true });
+    writeTextNormalized(path.join(archiveDir, 'INDEX.md'), '# Story Bible\n\n## Summary\nA lighthouse mystery unfolds in four phases.\n');
+    writeTextNormalized(path.join(archiveDir, 'bible.md'), [
+      '# Root combined Bible',
+      '## Theme',
+      'ROOT_ARCHIVE_COPY_SHOULD_BE_SKIPPED',
+      '## Timeline',
+      'ROOT_TIMELINE_COPY_SHOULD_BE_SKIPPED',
+    ].join('\n'));
+    writeTextNormalized(path.join(archiveDir, 'sections', '001_opening.md'), [
+      '# Opening Sections',
+      '## Theme',
+      'SECTION_THEME_FACT',
+      '## Timeline',
+      ...Array.from({ length: 4 }, (_, index) => `### [P${index + 1}] Phase ${index + 1}: TIMELINE_PHASE_${index + 1}_${'fact '.repeat(260)}`),
+      '## Premise',
+      'SECTION_PREMISE_FACT',
+    ].join('\n'));
+    return { archiveDir: 'archives/opening_bible', indexPath: 'archives/opening_bible/INDEX.md', stepsUsed: 1, erasedSlot: null };
+  };
+  const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
+  let intentPrompt = '';
+  mock.enqueueChat(2, {
+    content: '# Author Intent\n\nThe keeper follows all four phases.',
+    onReceive: (body) => {
+      const messages = body.messages as Array<{ role: string; content?: string }>;
+      intentPrompt = String(messages.at(-1)?.content ?? '');
+    },
+  });
+  mock.enqueueChat(2, { content: 'Bootstrap complete.' });
+
+  await sessionZero.igniteStory(repoDir, {
+    premise: 'A lighthouse mystery.',
+    seedArchive: { sourceName: 'opening_bible', type: 'md' },
+  });
+
+  const digestStart = intentPrompt.indexOf('# On-Disk Canon Digest');
+  const digest = intentPrompt.slice(digestStart);
+  expect(digestStart).toBeGreaterThanOrEqual(0);
+  expect(digest.length).toBeLessThanOrEqual(16_000);
+  expect(digest).toContain('SECTION_PREMISE_FACT');
+  expect(digest).toContain('TIMELINE_PHASE_1_');
+  expect(digest).toContain('TIMELINE_PHASE_2_');
+  expect(digest).toContain('TIMELINE_PHASE_3_');
+  expect(digest).toContain('TIMELINE_PHASE_4_');
+  expect(digest).toContain('SECTION_THEME_FACT');
+  expect(digest).not.toContain('ROOT_ARCHIVE_COPY_SHOULD_BE_SKIPPED');
+  expect(digest.indexOf('SECTION_PREMISE_FACT')).toBeLessThan(digest.indexOf('TIMELINE_PHASE_1_'));
+  expect(digest.indexOf('TIMELINE_PHASE_4_')).toBeLessThan(digest.indexOf('SECTION_THEME_FACT'));
 }, 20000);
 
 it.each([
