@@ -182,6 +182,7 @@ export class FreehandEngine {
       onToken?: (token: string) => void;
       onProgress?: (ev: Slot2ProgressEvent) => void;
       onStatus?: (message: string) => void;
+      phase?: 'freehand_genesis' | 'freehand_turn';
     } = {}
   ): Promise<{ content: string; stepsUsed: number; timings?: LlamaTimings }> {
     const budgets = await this.resolveBudgets(opts.signal);
@@ -208,6 +209,13 @@ export class FreehandEngine {
             tools,
             messages,
             signal: slotSignal,
+            traceMeta: opts.phase
+              ? {
+                  storyId: this.opts.storyId,
+                  phase: opts.phase,
+                  step,
+                }
+              : undefined,
             onToken: (token, kind) => {
               if (kind === 'content') opts.onToken?.(token);
             },
@@ -287,6 +295,7 @@ export class FreehandEngine {
       signal: input.signal,
       onToken: input.onToken,
       onProgress: input.onProgress,
+      phase: 'freehand_genesis',
     });
     input.onCheckpoint?.('entities', 'done');
     input.onCheckpoint?.('intent', 'done');
@@ -339,6 +348,7 @@ export class FreehandEngine {
       onToken: input.onToken,
       onProgress: input.onProgress,
       onStatus: input.onStatus,
+      phase: 'freehand_turn',
     });
 
     if (!fs.existsSync(unitAbsPath) && res.content.trim().length > 0) {

@@ -9,9 +9,12 @@ reasoning:
   slot1_tool_budget_tokens: 128
   slot1_non_tool_enable_thinking: false
   slot2_tool_budget_tokens: 128
-  budget_message: "\n\nI have enough to act now.\n"
+  budget_message: |
+    
+
+    I have enough to act now.
 samplers:
-  dry_multiplier: 0
+  dry_multiplier: 0.6
   min_p: 0.05
   repeat_penalty: 1.05
 ratios:

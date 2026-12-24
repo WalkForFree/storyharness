@@ -90,6 +90,11 @@ export interface Slot2RunRequest {
   /** Keep tool edits when this run hits its step or duration fuse. */
   preserveChangesOnLimit?: boolean;
   reasoningBudget?: number;
+  traceMeta?: {
+    storyId?: string;
+    phase?: string;
+    unitId?: string;
+  };
   signal?: AbortSignal;
   onToken?: (token: string, kind: 'content' | 'reasoning_content') => void;
   onProgress?: (ev: Slot2ProgressEvent) => void;
@@ -265,6 +270,9 @@ export class Slot2AgentRunner {
               tools,
               messages,
               signal: slotSignal,
+              traceMeta: req.traceMeta
+                ? { ...req.traceMeta, step }
+                : undefined,
               onToken: req.onToken,
             })
         );

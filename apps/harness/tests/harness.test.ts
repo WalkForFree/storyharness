@@ -217,7 +217,7 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
       const planned = await slot1.draftArcBeats(undefined, 'Continue the story');
       expect(planned.queue.beats).toHaveLength(1);
       expect(slot1.getMessages()[0]?.content).toBe(systemBytes);
-      expect(requestSystem).toBe(systemBytes);
+      expect(requestSystem).toBe(systemBytes ?? '');
       expect(userTurn).toContain('[meter: ctx=');
       expect(slot1.getMessages().at(-1)?.content).not.toContain('[[ACT_BREAK_READY]]');
 
@@ -274,6 +274,58 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     expect(jsonStringOut.plainEnglish).toContain('Sealed gate: Locked from inside');
     expect(jsonStringOut.plainEnglish).toContain('Signal strength: 0');
     expect(jsonStringOut.plainEnglish).not.toContain('signal_strength');
+  });
+
+  test('inboundFormatter omits below when strict authority has no external constraints', () => {
+    const dir = makeTempDir();
+    initStoryRepo(dir, {
+      profile: {
+        delivery_scope: 'scene',
+        agency_lock: true,
+        strict_engine_authority: true,
+        preferred_cycle: 'A',
+      },
+    });
+
+    const formatted = formatInboundContext({ repoDir: dir, world_constraints: undefined });
+    expect(formatted.profileGuidance).toContain('absolute canon');
+    expect(formatted.profileGuidance).not.toContain('below');
+  });
+
+  test('Slot 1 expands Showrunner desk canon into initial and audit payloads', async () => {
+    const dir = setupIgnitedRepo();
+    const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
+    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const slot1 = new Slot1Session({
+      client,
+      scheduler,
+      slot2Service: new Slot2Service({ client, scheduler }),
+      repoDir: dir,
+    });
+
+    const initialContext = slot1.getMessages()[1]?.content ?? '';
+    expect(initialContext).toContain('Hazel eyes; left-handed.');
+    expect(initialContext).toContain('Carrying forged harbor seal.');
+
+    mockServer.enqueueChat(2, {
+      content: JSON.stringify({
+        verdict: 'CLEAN',
+        patches: [],
+        completed_beats: [],
+        hooks_kept: [],
+      }),
+      finish_reason: 'stop',
+    });
+    await slot1.auditAndHarvest('unit_01', 'Elena waited.', []);
+
+    const auditRequest = mockServer.requests
+      .filter((request) => request.slotId === 2 && request.pathname === '/v1/chat/completions')
+      .at(-1);
+    const auditMessages = auditRequest?.body?.messages as
+      | Array<{ role: string; content?: string }>
+      | undefined;
+    expect(auditMessages?.[1]?.content).toContain('Hazel eyes; left-handed.');
+    expect(auditMessages?.[1]?.content).toContain('Carrying forged harbor seal.');
   });
 
   test('Slot 0 keeps the streamed result pure text if thinking markup arrives in split chunks', async () => {
@@ -656,6 +708,129 @@ Elena stepped onto Pier 09.
       eventOrder.indexOf('slot2_unit02_done')
     );
   }, 15000);
+
+  test('Cycle A clears pending desk delta before runtime persistence', async () => {
+    const dir = setupIgnitedRepo();
+    const stateDir = makeTempDir('cycle-a-clear-state-');
+    const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
+    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const slot2 = new Slot2Service({ client, scheduler, stateDir });
+    const slot1 = new Slot1Session({ client, scheduler, slot2Service: slot2, repoDir: dir });
+    const slot0 = new Slot0Writer({ client, scheduler });
+    const engine = new CycleAEngine({ repoDir: dir, slot0, slot1, slot2, stateDir });
+    const runtime = engine as unknown as {
+      pendingDeskDelta?: string;
+      persistRuntime(): void;
+    };
+    runtime.pendingDeskDelta = 'old desk delta';
+    const persistedPending: Array<string | undefined> = [];
+    runtime.persistRuntime = () => persistedPending.push(runtime.pendingDeskDelta);
+
+    Object.assign(slot1, {
+      draftArcBeats: async () => ({
+        queue: {
+          ordering: 'linear',
+          beats: [{ beat_id: 'beat_01', summary: 'A first beat.' }],
+          canon_locks: [],
+        },
+        consultCount: 0,
+      }),
+      auditAndHarvest: async () => ({
+        verdict: {
+          verdict: 'CLEAN',
+          patches: [],
+          completed_beats: [],
+          hooks_kept: [],
+        },
+      }),
+      consolidateAct: async () => ({ consolidated: false, tokensBefore: 0 }),
+      checkpoint: () => {},
+    });
+    Object.assign(slot0, {
+      generateUnit: async () => ({ text: 'Elena waited.', prompt: '' }),
+    });
+    Object.assign(slot2, {
+      reconcileAndCurate: async () => ({
+        unitId: 'unit_01',
+        commitHash: 'test',
+        tag: 'unit_01',
+        deskDelta: 'new desk delta',
+        stepsUsed: 0,
+        cacheHits: 0,
+      }),
+    });
+
+    await engine.runLiveEdgeTurn();
+    expect(persistedPending[0]).toBeUndefined();
+  });
+
+  test('Cycle A persists runtime state after stage and advance mutations', async () => {
+    const dir = setupIgnitedRepo();
+    const stateDir = makeTempDir('cycle-a-persist-state-');
+    const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
+    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const slot2 = new Slot2Service({ client, scheduler, stateDir });
+    const slot1 = new Slot1Session({ client, scheduler, slot2Service: slot2, repoDir: dir });
+    const slot0 = new Slot0Writer({ client, scheduler });
+    const engine = new CycleAEngine({ repoDir: dir, slot0, slot1, slot2, stateDir });
+
+    Object.assign(slot1, {
+      draftArcBeats: async () => ({
+        queue: {
+          ordering: 'linear',
+          beats: [
+            { beat_id: 'beat_01', summary: 'A first beat.' },
+            { beat_id: 'beat_02', summary: 'A second beat.' },
+          ],
+          canon_locks: [],
+        },
+        consultCount: 0,
+      }),
+      auditAndHarvest: async () => ({
+        verdict: {
+          verdict: 'CLEAN',
+          patches: [],
+          completed_beats: ['beat_01'],
+          hooks_kept: [],
+        },
+      }),
+      consolidateAct: async () => ({ consolidated: false, tokensBefore: 0 }),
+      checkpoint: () => {},
+    });
+    Object.assign(slot0, {
+      generateUnit: async () => ({ text: 'Elena waited.', prompt: '' }),
+    });
+    Object.assign(slot2, {
+      reconcileAndCurate: async () => ({
+        unitId: 'unit_01',
+        commitHash: 'test',
+        tag: 'unit_01',
+        deskDelta: 'persisted desk delta',
+        stepsUsed: 0,
+        cacheHits: 0,
+      }),
+    });
+
+    await engine.stageNextUnit();
+    const runtimePath = path.join(stateDir, `${path.basename(dir)}.json`);
+    const stagedState = JSON.parse(readTextNormalized(runtimePath)) as {
+      cycleA: { activeBeatQueue: { beats: Array<{ beat_id: string }> }; pendingDeskDelta?: string };
+    };
+    expect(stagedState.cycleA.activeBeatQueue.beats.map((beat) => beat.beat_id)).toEqual([
+      'beat_01',
+      'beat_02',
+    ]);
+    expect(stagedState.cycleA.pendingDeskDelta).toBeUndefined();
+
+    await engine.advanceUnit();
+    const advancedState = JSON.parse(readTextNormalized(runtimePath)) as {
+      cycleA: { activeBeatQueue: { beats: Array<{ beat_id: string }> }; pendingDeskDelta?: string };
+    };
+    expect(advancedState.cycleA.activeBeatQueue.beats.map((beat) => beat.beat_id)).toEqual([
+      'beat_02',
+    ]);
+    expect(advancedState.cycleA.pendingDeskDelta).toBe('persisted desk delta');
+  });
 
   test('5. Act consolidation triggers on low threshold, updates author_intent.md, resets messages[], and erases slot 1', async () => {
     const dir = setupIgnitedRepo();

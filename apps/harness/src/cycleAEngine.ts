@@ -227,8 +227,8 @@ export class CycleAEngine {
         opts.signal
       );
       this.activeBeatQueue = drafted.queue;
-      this.persistRuntime();
       this.pendingDeskDelta = undefined;
+      this.persistRuntime();
     }
 
     opts.onStatus?.('Slot 0 writing the scene…');
@@ -349,6 +349,7 @@ export class CycleAEngine {
         );
         this.activeBeatQueue = drafted.queue;
         this.pendingDeskDelta = undefined;
+        this.persistRuntime();
       }
       const auditRes = await slot1.auditAndHarvest(
         parsed.unitId,
@@ -396,6 +397,7 @@ export class CycleAEngine {
       );
       this.activeBeatQueue = drafted.queue;
       this.pendingDeskDelta = undefined;
+      this.persistRuntime();
     }
 
     const gen = await slot0.generateUnit({
@@ -488,6 +490,7 @@ export class CycleAEngine {
     const promo = promoteStaged(repoDir, filename, { skipIndexRebuild: true });
     this.stagedUnit = null;
     this.consumeCompletedBeats(audit.completed_beats);
+    this.persistRuntime();
 
     const commitPromise = (async () => {
       const res = await slot2.reconcileAndCurate(repoDir, {
@@ -500,6 +503,7 @@ export class CycleAEngine {
         signal: opts.signal,
       });
       this.pendingDeskDelta = res.deskDelta;
+      this.persistRuntime();
       await slot1.consolidateAct(repoDir, opts.signal);
       slot1.checkpoint(unitId);
       return res;

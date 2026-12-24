@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import { ZodError } from 'zod';
-import { LlamaClient, LlamaError, Slot2LimitError, SlotScheduler, type LlamaTelemetryEvent } from '@story-harness/llm';
+import { LlamaClient, LlamaError, runtimeContextLimit, Slot2LimitError, SlotScheduler, type LlamaTelemetryEvent } from '@story-harness/llm';
 import { expandDesk, listMarkdownFiles, loadDebts, loadEntities, loadUnits, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
-import { NarrativeProfileSchema, TurnRequestSchema, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
+import { deriveContextBudgets, NarrativeProfileSchema, TurnRequestSchema, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
 import { CycleAEngine } from './cycleAEngine.ts';
 import { CycleBEngine } from './cycleBEngine.ts';
 import { FreehandEngine } from './freehandEngine.ts';
@@ -15,6 +15,7 @@ import { Slot1Session } from './slot1Session.ts';
 import { Slot2Service } from './slot2Service.ts';
 import { SteeringService } from './steeringService.ts';
 import { StoryManager } from './storyManager.ts';
+import { createTraceLogger } from './traceLogger.ts';
 import type { ModelProfile } from '@story-harness/shared';
 
 const SSE_KEEPALIVE_MS = 5_000;
@@ -161,6 +162,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
   const manager = new StoryManager(opts.storiesRoot ?? process.env.STORIES_ROOT ?? './stories');
   const storiesRoot = manager.storiesRoot;
   const stateDir = path.resolve(opts.stateDir ?? path.join(import.meta.dir, '..', '.state'));
+  const traceLogger = createTraceLogger(stateDir);
   fs.mkdirSync(storiesRoot, { recursive: true });
   const resolvedBaseUrl = opts.baseUrl ?? process.env.LLAMA_SERVER_URL ?? process.env.LLAMA_BASE_URL ?? 'http://127.0.0.1:8080';
   const keepaliveMs = opts.sseKeepaliveMs ?? SSE_KEEPALIVE_MS;
@@ -169,6 +171,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     apiKey: process.env.LLAMA_API_KEY,
     skipZrokInterstitial: opts.skipZrokInterstitial ?? (process.env.LLAMA_SKIP_ZROK_INTERSTITIAL === '1'),
     onTelemetry: opts.onTelemetry,
+    onTrace: traceLogger.record,
   });
   let modelProfile = opts.modelProfile ?? loadModelProfile();
   const defaultProfilePath = process.env.MODEL_PROFILE ? path.resolve(process.cwd(), process.env.MODEL_PROFILE) : path.resolve(import.meta.dir, '../../../profiles/gemma4_26b.yaml');
@@ -182,6 +185,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps }),
     includeLayoutExamples: profile.include_layout_examples,
     stateDir,
+    onTrace: traceLogger.record,
     fallbackNCtx: profile.safety.fallback_n_ctx,
   });
   let sessionZero = createSessionZero(modelProfile);
@@ -194,7 +198,20 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     const repoDir = manager.storyDir(id);
     if (!manager.exists(id)) throw new HarnessHttpError(404, 'NOT_FOUND', `Story ${id} was not found.`);
     const slot0 = new Slot0Writer({ client, scheduler });
-    const slot1 = new Slot1Session({ client, scheduler, slot2Service: slot2, repoDir, stateDir });
+    const contextBudgets = deriveContextBudgets(
+      modelProfile,
+      runtimeContextLimit(),
+      modelProfile.execution_mode === 'freehand_single' ? 1 : 3
+    );
+    const slot1 = new Slot1Session({
+      client,
+      scheduler,
+      slot2Service: slot2,
+      repoDir,
+      stateDir,
+      ctxLimit: contextBudgets.slotCtx,
+      deskShowrunnerBudget: contextBudgets.deskShowrunnerTokens,
+    });
     const cycleA = new CycleAEngine({ repoDir, slot0, slot1, slot2, stateDir });
     const cycleB = new CycleBEngine({ repoDir, slot0, slot1, slot2, stateDir, waitForSlot2: () => cycleA.waitForCommit() });
     const freehand =

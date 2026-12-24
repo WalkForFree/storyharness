@@ -18,6 +18,7 @@ import {
   formatRuntimeMeter,
   LlamaClient,
   LlamaError,
+  type LlmTraceEvent,
   PreemptedError,
   Slot2AgentRunner,
   Slot2LimitError,
@@ -152,6 +153,118 @@ describe('packages/llm', () => {
     expect(eraseRes.ok).toBe(true);
     const eraseReq = mockServer.requests.find((r) => r.pathname === '/slots/2')!;
     expect(eraseReq.search).toBe('?action=erase');
+  });
+
+  test('trace hook captures raw chat fields, strips traceMeta, and gates full prompts', async () => {
+    const previousFullPrompts = process.env.TRACE_FULL_PROMPTS;
+    const previousTraceLogs = process.env.TRACE_LOGS;
+    delete process.env.TRACE_FULL_PROMPTS;
+    delete process.env.TRACE_LOGS;
+    const traces: LlmTraceEvent[] = [];
+    const client = new LlamaClient({
+      baseUrl: mockServer.baseUrl,
+      onTrace: (event) => traces.push(event),
+    });
+
+    try {
+      mockServer.enqueueChatStep({
+        reasoning_content: 'Reasoning raw.',
+        content: 'Content raw.',
+        tool_calls: [{
+          id: 'trace_call',
+          type: 'function',
+          function: { name: 'bash', arguments: '{"command":"pwd"}' },
+        }],
+        finish_reason: 'tool_calls',
+        cache_n: 444,
+      });
+      await client.chatCompletions({
+        id_slot: 2,
+        temperature: 0.2,
+        reasoning_budget_tokens: 128,
+        chat_template_kwargs: { enable_thinking: true },
+        messages: [
+          { role: 'system', content: 'System prompt' },
+          { role: 'user', content: 'User prompt' },
+        ],
+        traceMeta: {
+          storyId: 'story_01',
+          phase: 'slot2_research',
+          unitId: 'unit_01',
+          step: 2,
+        },
+      });
+
+      const request = mockServer.requests.find((r) => r.pathname === '/v1/chat/completions')!;
+      expect(request.body?.traceMeta).toBeUndefined();
+      const trace = traces[0]!;
+      expect(trace.content).toBe('Content raw.');
+      expect(trace.reasoningContent).toBe('Reasoning raw.');
+      expect(trace.toolCalls?.[0]?.function.name).toBe('bash');
+      expect(trace.finishReason).toBe('tool_calls');
+      expect(trace.timings?.cache_n).toBe(444);
+      expect(trace.storyId).toBe('story_01');
+      expect(trace.phase).toBe('slot2_research');
+      expect(trace.unitId).toBe('unit_01');
+      expect(trace.step).toBe(2);
+      expect(trace.temperature).toBe(0.2);
+      expect(trace.reasoningBudgetTokens).toBe(128);
+      expect(trace.enableThinking).toBe(true);
+      expect(trace.messages).toBeUndefined();
+      expect(trace.promptSummary.messageCount).toBe(2);
+      expect(trace.promptSummary.systemChars).toBe(13);
+      expect(trace.promptSummary.totalChars).toBe(24);
+      expect(trace.promptSummary.lastUserPreview).toBe('User prompt');
+
+      process.env.TRACE_FULL_PROMPTS = '1';
+      mockServer.enqueueChatStep({ content: 'Full prompt call.', finish_reason: 'stop' });
+      await client.chatCompletions({
+        id_slot: 1,
+        messages: [{ role: 'user', content: 'Full prompt' }],
+      });
+      expect(traces[1]?.messages?.[0]?.content).toBe('Full prompt');
+
+      process.env.TRACE_LOGS = '0';
+      mockServer.enqueueChatStep({ content: 'Disabled call.', finish_reason: 'stop' });
+      await client.chatCompletions({
+        id_slot: 0,
+        messages: [{ role: 'user', content: 'Disabled' }],
+      });
+      expect(traces).toHaveLength(2);
+    } finally {
+      if (previousFullPrompts === undefined) delete process.env.TRACE_FULL_PROMPTS;
+      else process.env.TRACE_FULL_PROMPTS = previousFullPrompts;
+      if (previousTraceLogs === undefined) delete process.env.TRACE_LOGS;
+      else process.env.TRACE_LOGS = previousTraceLogs;
+    }
+  });
+
+  test('trace hook records failed chat calls with an error', async () => {
+    const failingServer = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      fetch() {
+        return new Response('upstream failed', { status: 500 });
+      },
+    });
+    const traces: LlmTraceEvent[] = [];
+    const client = new LlamaClient({
+      baseUrl: `http://127.0.0.1:${failingServer.port}`,
+      onTrace: (event) => traces.push(event),
+    });
+
+    try {
+      await expect(client.chatCompletions({
+        id_slot: 2,
+        messages: [{ role: 'user', content: 'Fail this call' }],
+      })).rejects.toThrow(/failed/i);
+      expect(traces).toHaveLength(1);
+      expect(traces[0]?.error).toMatch(/failed/i);
+      expect(traces[0]?.content).toBe('');
+      expect(traces[0]?.slot).toBe(2);
+    } finally {
+      failingServer.stop();
+    }
   });
 
   test('2. SlotScheduler enforces maxConcurrentActive = 2 and preempts LOW tasks for HIGH priority', async () => {

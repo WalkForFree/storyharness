@@ -163,7 +163,7 @@ export class Slot0Writer {
     };
   }
 
-  async polishText(_repoDir: string, text: string, instruction: string, signal?: AbortSignal): Promise<string> {
+  async polishText(repoDir: string, text: string, instruction: string, signal?: AbortSignal): Promise<string> {
     const res = await this.options.scheduler.run({ slotId: 0, priority: 'HIGH', signal }, (slotSignal) =>
       this.options.client.applyTemplateAndComplete({
         id_slot: 0,
@@ -171,6 +171,7 @@ export class Slot0Writer {
           { role: 'system', content: loadPrompt('slot0_taste_polish', this.options.promptsDir) },
           { role: 'user', content: `Reader taste instruction:\n${instruction}\n\nExisting staged passage:\n${text}` },
         ], suppressThinking: true, cache_prompt: true, temperature: 0.45, signal: slotSignal,
+        traceMeta: { storyId: path.basename(repoDir), phase: 'slot0_taste_polish' },
       }));
     return res.content.trim();
   }
@@ -281,6 +282,10 @@ export class Slot0Writer {
           ...samplers,
           signal: slotSignal,
           onToken: (token) => textFilter.push(token),
+          traceMeta: {
+            storyId: path.basename(input.repoDir),
+            phase: 'slot0_generate',
+          },
         })
     );
     const text = textFilter.finish().trim();

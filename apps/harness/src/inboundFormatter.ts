@@ -137,11 +137,6 @@ export function formatInboundContext(input: InboundFormatInput): FormattedInboun
       : 'You may portray protagonist actions and decisions directly as the story demands.',
   ];
 
-  if (profile.strict_engine_authority) {
-    ruleLines.push(
-      'Treat all stated world facts and physical outcomes below as absolute canon; never alter or contradict them.'
-    );
-  }
   if (profile.style_notes && profile.style_notes.trim().length > 0) {
     ruleLines.push(`Stylistic guidance: ${profile.style_notes.trim()}`);
   }
@@ -154,6 +149,13 @@ export function formatInboundContext(input: InboundFormatInput): FormattedInboun
     if (fallbackState) {
       constraintLines = formatStructuredValue(fallbackState);
     }
+  }
+
+  if (profile.strict_engine_authority) {
+    const factReference = constraintLines.length > 0 ? ' below' : '';
+    ruleLines.push(
+      `Treat all stated world facts and physical outcomes${factReference} as absolute canon; never alter or contradict them.`
+    );
   }
 
   const profileGuidance = ['Delivery and Agency Guidance:', ...ruleLines.map((l) => `- ${l}`)].join(

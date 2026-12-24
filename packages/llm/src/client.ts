@@ -47,6 +47,34 @@ export interface LlamaTelemetryEvent {
   timings?: LlamaTimings;
 }
 
+export interface LlmTraceEvent {
+  ts: string;
+  slot: number;
+  phase?: string;
+  storyId?: string;
+  unitId?: string;
+  step?: number;
+  temperature?: number;
+  reasoningBudgetTokens?: number;
+  enableThinking?: boolean;
+  elapsedMs: number;
+  finishReason?: string | null;
+  usage?: unknown;
+  timings?: LlamaTimings;
+  content: string;
+  reasoningContent?: string;
+  toolCalls?: ToolCall[];
+  error?: string;
+  promptSummary: {
+    messageCount: number;
+    systemChars: number;
+    totalChars: number;
+    toolCount: number;
+    lastUserPreview: string;
+  };
+  messages?: ChatMessage[];
+}
+
 export interface LlamaClientOptions {
   baseUrl?: string;
   apiKey?: string;
@@ -56,6 +84,7 @@ export interface LlamaClientOptions {
   slot2Url?: string;
   defaultThinkingPrefill?: string;
   onTelemetry?: (event: LlamaTelemetryEvent) => void;
+  onTrace?: (event: LlmTraceEvent) => void;
   traceLogger?: (entry: Record<string, unknown>) => void;
   traceFile?: string;
 }
@@ -75,6 +104,12 @@ export interface ChatCompletionsOptions {
   onToken?: (token: string, kind: 'content' | 'reasoning_content') => void;
   reasoning_budget_tokens?: number;
   reasoning_budget_message?: string;
+  traceMeta?: {
+    storyId?: string;
+    phase?: string;
+    unitId?: string;
+    step?: number;
+  };
 }
 
 export interface ChatCompletionResult {
@@ -82,6 +117,7 @@ export interface ChatCompletionResult {
   reasoning_content: string;
   tool_calls: ToolCall[];
   finish_reason: string | null;
+  usage?: unknown;
   timings?: LlamaTimings;
 }
 
@@ -105,11 +141,18 @@ export interface ApplyTemplateAndCompleteOptions {
   stop?: string[];
   signal?: AbortSignal;
   onToken?: (token: string) => void;
+  traceMeta?: {
+    storyId?: string;
+    phase?: string;
+    unitId?: string;
+    step?: number;
+  };
 }
 
 export interface CompletionResult {
   prompt: string;
   content: string;
+  usage?: unknown;
   timings?: LlamaTimings;
   stop_type?: string;
   stopping_word?: string;
@@ -255,6 +298,7 @@ export class LlamaClient {
   private readonly slotUrls: Record<number, string | undefined>;
   private readonly defaultThinkingPrefill: string;
   private readonly onTelemetry?: (event: LlamaTelemetryEvent) => void;
+  private readonly onTrace?: (event: LlmTraceEvent) => void;
   private readonly traceLogger?: (entry: Record<string, unknown>) => void;
   private readonly traceFile?: string;
   private cachedProps?: ServerPropsResult;
@@ -270,6 +314,7 @@ export class LlamaClient {
     };
     this.defaultThinkingPrefill = options.defaultThinkingPrefill ?? DEFAULT_THINKING_PREFILL;
     this.onTelemetry = options.onTelemetry;
+    this.onTrace = options.onTrace;
     this.traceLogger = options.traceLogger;
     this.traceFile = options.traceFile ?? process.env.LLAMA_TRACE_FILE;
   }
@@ -278,6 +323,121 @@ export class LlamaClient {
     const record = { at: new Date().toISOString(), ...entry };
     this.traceLogger?.(record);
     if (this.traceFile) fs.appendFileSync(this.traceFile, `${JSON.stringify(record)}\n`, 'utf8');
+  }
+
+  private emitTrace(event: LlmTraceEvent): void {
+    if (process.env.TRACE_LOGS === '0' || !this.onTrace) return;
+    try {
+      this.onTrace(event);
+    } catch {
+      // Trace logging is deliberately best-effort and must never fail an LLM call.
+    }
+  }
+
+  private promptSummary(messages: ChatMessage[]): LlmTraceEvent['promptSummary'] {
+    let systemChars = 0;
+    let totalChars = 0;
+    let toolCount = 0;
+    let lastUserPreview = '';
+    for (const message of messages) {
+      const chars = message.content?.length ?? 0;
+      totalChars += chars;
+      if (message.role === 'system') systemChars += chars;
+      if (message.role === 'tool') toolCount += 1;
+      if (message.role === 'user') lastUserPreview = (message.content ?? '').slice(0, 240);
+    }
+    return {
+      messageCount: messages.length,
+      systemChars,
+      totalChars,
+      toolCount,
+      lastUserPreview,
+    };
+  }
+
+  private emitChatTrace(
+    opts: ChatCompletionsOptions,
+    startedAt: number,
+    state: {
+      content: string;
+      reasoningContent: string;
+      finishReason: string | null;
+      usage?: unknown;
+      timings?: LlamaTimings;
+      toolCallMap: Map<number, ToolCall>;
+    },
+    error?: unknown
+  ): void {
+    const toolCalls = Array.from(state.toolCallMap.entries())
+      .sort(([a], [b]) => a - b)
+      .map(([, tc]) => tc);
+    const enableThinking =
+      typeof opts.chat_template_kwargs?.enable_thinking === 'boolean'
+        ? opts.chat_template_kwargs.enable_thinking
+        : undefined;
+    const event: LlmTraceEvent = {
+      ts: new Date().toISOString(),
+      slot: opts.id_slot,
+      ...(opts.traceMeta?.phase !== undefined ? { phase: opts.traceMeta.phase } : {}),
+      ...(opts.traceMeta?.storyId !== undefined ? { storyId: opts.traceMeta.storyId } : {}),
+      ...(opts.traceMeta?.unitId !== undefined ? { unitId: opts.traceMeta.unitId } : {}),
+      ...(opts.traceMeta?.step !== undefined ? { step: opts.traceMeta.step } : {}),
+      ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+      ...(opts.reasoning_budget_tokens !== undefined
+        ? { reasoningBudgetTokens: opts.reasoning_budget_tokens }
+        : {}),
+      ...(enableThinking !== undefined ? { enableThinking } : {}),
+      elapsedMs: Math.round(performance.now() - startedAt),
+      ...(state.finishReason !== null ? { finishReason: state.finishReason } : {}),
+      ...(state.usage !== undefined ? { usage: state.usage } : {}),
+      ...(state.timings !== undefined ? { timings: state.timings } : {}),
+      content: state.content,
+      ...(state.reasoningContent.length > 0
+        ? { reasoningContent: state.reasoningContent }
+        : {}),
+      ...(toolCalls.length > 0 ? { toolCalls } : {}),
+      ...(error !== undefined
+        ? { error: error instanceof Error ? error.message : String(error) }
+        : {}),
+      promptSummary: this.promptSummary(opts.messages),
+      ...(process.env.TRACE_FULL_PROMPTS === '1' ? { messages: opts.messages } : {}),
+    };
+    this.emitTrace(event);
+  }
+
+  private emitCompletionTrace(
+    opts: ApplyTemplateAndCompleteOptions,
+    startedAt: number,
+    state: {
+      content: string;
+      usage?: unknown;
+      timings?: LlamaTimings;
+      stopType?: string;
+    },
+    error?: unknown
+  ): void {
+    const enableThinking = opts.suppressThinking === true ? false : undefined;
+    const event: LlmTraceEvent = {
+      ts: new Date().toISOString(),
+      slot: opts.id_slot ?? 0,
+      ...(opts.traceMeta?.phase !== undefined ? { phase: opts.traceMeta.phase } : {}),
+      ...(opts.traceMeta?.storyId !== undefined ? { storyId: opts.traceMeta.storyId } : {}),
+      ...(opts.traceMeta?.unitId !== undefined ? { unitId: opts.traceMeta.unitId } : {}),
+      ...(opts.traceMeta?.step !== undefined ? { step: opts.traceMeta.step } : {}),
+      ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
+      ...(enableThinking !== undefined ? { enableThinking } : {}),
+      elapsedMs: Math.round(performance.now() - startedAt),
+      ...(state.stopType !== undefined ? { finishReason: state.stopType } : {}),
+      ...(state.usage !== undefined ? { usage: state.usage } : {}),
+      ...(state.timings !== undefined ? { timings: state.timings } : {}),
+      content: state.content,
+      ...(error !== undefined
+        ? { error: error instanceof Error ? error.message : String(error) }
+        : {}),
+      promptSummary: this.promptSummary(opts.messages),
+      ...(process.env.TRACE_FULL_PROMPTS === '1' ? { messages: opts.messages } : {}),
+    };
+    this.emitTrace(event);
   }
 
   getSlotBaseUrl(slotId?: number): string {
@@ -338,6 +498,36 @@ export class LlamaClient {
 
   async chatCompletions(opts: ChatCompletionsOptions): Promise<ChatCompletionResult> {
     const t0 = performance.now();
+    const state = {
+      content: '',
+      reasoningContent: '',
+      finishReason: null as string | null,
+      usage: undefined as unknown,
+      timings: undefined as LlamaTimings | undefined,
+      toolCallMap: new Map<number, ToolCall>(),
+    };
+    try {
+      const result = await this.chatCompletionsInternal(opts, t0, state);
+      this.emitChatTrace(opts, t0, state);
+      return result;
+    } catch (error) {
+      this.emitChatTrace(opts, t0, state, error);
+      throw error;
+    }
+  }
+
+  private async chatCompletionsInternal(
+    opts: ChatCompletionsOptions,
+    t0: number,
+    state: {
+      content: string;
+      reasoningContent: string;
+      finishReason: string | null;
+      usage?: unknown;
+      timings?: LlamaTimings;
+      toolCallMap: Map<number, ToolCall>;
+    }
+  ): Promise<ChatCompletionResult> {
     const endpoint = '/v1/chat/completions';
     const url = `${this.getSlotBaseUrl(opts.id_slot)}${endpoint}`;
     const payload: Record<string, unknown> = {
@@ -381,12 +571,6 @@ export class LlamaClient {
       throw new LlamaError(message, { slotId: opts.id_slot, endpoint, url, status: response.status });
     }
 
-    let content = '';
-    let reasoningContent = '';
-    let finishReason: string | null = null;
-    let timings: LlamaTimings | undefined;
-    const toolCallMap = new Map<number, ToolCall>();
-
     for await (const chunk of parseSseJsonStream(response.body, opts.signal)) {
       if (chunk.error !== undefined && chunk.error !== null) {
         const { message: errMsg, code } = extractChunkError(chunk.error);
@@ -403,7 +587,10 @@ export class LlamaClient {
       }
 
       if (chunk.timings && typeof chunk.timings === 'object') {
-        timings = chunk.timings as LlamaTimings;
+        state.timings = chunk.timings as LlamaTimings;
+      }
+      if (chunk.usage !== undefined) {
+        state.usage = chunk.usage;
       }
 
       const choices = chunk.choices as Array<Record<string, unknown>> | undefined;
@@ -411,33 +598,33 @@ export class LlamaClient {
       if (!choice) continue;
 
       if (typeof choice.finish_reason === 'string') {
-        finishReason = choice.finish_reason;
+        state.finishReason = choice.finish_reason;
       }
 
       const delta = (choice.delta ?? choice.message) as Record<string, unknown> | undefined;
       if (!delta) continue;
 
       if (typeof delta.content === 'string' && delta.content.length > 0) {
-        content += delta.content;
+        state.content += delta.content;
         opts.onToken?.(delta.content, 'content');
       }
 
       if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-        reasoningContent += delta.reasoning_content;
+        state.reasoningContent += delta.reasoning_content;
         opts.onToken?.(delta.reasoning_content, 'reasoning_content');
       }
 
       if (Array.isArray(delta.tool_calls)) {
         for (const tcRaw of delta.tool_calls as Array<Record<string, unknown>>) {
           const idx = typeof tcRaw.index === 'number' ? tcRaw.index : 0;
-          let existing = toolCallMap.get(idx);
+          let existing = state.toolCallMap.get(idx);
           if (!existing) {
             existing = {
               id: typeof tcRaw.id === 'string' ? tcRaw.id : `call_${idx}`,
               type: 'function',
               function: { name: '', arguments: '' },
             };
-            toolCallMap.set(idx, existing);
+            state.toolCallMap.set(idx, existing);
           } else if (typeof tcRaw.id === 'string' && tcRaw.id.length > 0) {
             existing.id = tcRaw.id;
           }
@@ -455,25 +642,26 @@ export class LlamaClient {
       }
     }
 
-    const toolCalls = Array.from(toolCallMap.entries())
+    const toolCalls = Array.from(state.toolCallMap.entries())
       .sort(([a], [b]) => a - b)
       .map(([, tc]) => tc);
 
-    this.writeTrace({ slot: opts.id_slot, endpoint: '/v1/chat/completions', options: { reasoning_budget_tokens: opts.reasoning_budget_tokens, reasoning_budget_message: opts.reasoning_budget_message, chat_template_kwargs: opts.chat_template_kwargs }, timings, reasoning_content: reasoningContent, content, tool_calls: toolCalls });
+    this.writeTrace({ slot: opts.id_slot, endpoint: '/v1/chat/completions', options: { reasoning_budget_tokens: opts.reasoning_budget_tokens, reasoning_budget_message: opts.reasoning_budget_message, chat_template_kwargs: opts.chat_template_kwargs }, timings: state.timings, reasoning_content: state.reasoningContent, content: state.content, tool_calls: toolCalls });
 
     this.onTelemetry?.({
       endpoint: '/v1/chat/completions',
       slotId: opts.id_slot,
       latencyMs: Math.round(performance.now() - t0),
-      timings,
+      timings: state.timings,
     });
 
     return {
-      content,
-      reasoning_content: reasoningContent,
+      content: state.content,
+      reasoning_content: state.reasoningContent,
       tool_calls: toolCalls,
-      finish_reason: finishReason,
-      timings,
+      finish_reason: state.finishReason,
+      usage: state.usage,
+      timings: state.timings,
     };
   }
 
@@ -481,6 +669,32 @@ export class LlamaClient {
     opts: ApplyTemplateAndCompleteOptions
   ): Promise<CompletionResult> {
     const t0 = performance.now();
+    const state = {
+      content: '',
+      usage: undefined as unknown,
+      timings: undefined as LlamaTimings | undefined,
+      stopType: undefined as string | undefined,
+    };
+    try {
+      const result = await this.applyTemplateAndCompleteInternal(opts, t0, state);
+      this.emitCompletionTrace(opts, t0, state);
+      return result;
+    } catch (error) {
+      this.emitCompletionTrace(opts, t0, state, error);
+      throw error;
+    }
+  }
+
+  private async applyTemplateAndCompleteInternal(
+    opts: ApplyTemplateAndCompleteOptions,
+    t0: number,
+    state: {
+      content: string;
+      usage?: unknown;
+      timings?: LlamaTimings;
+      stopType?: string;
+    }
+  ): Promise<CompletionResult> {
     const slotId = opts.id_slot ?? 0;
     const base = this.getSlotBaseUrl(slotId);
 
@@ -596,9 +810,6 @@ export class LlamaClient {
       throw new LlamaError(message, { slotId, endpoint: completionEndpoint, url: completionUrl, status: completionRes.status });
     }
 
-    let content = '';
-    let timings: LlamaTimings | undefined;
-    let stopType: string | undefined;
     let stoppingWord: string | undefined;
 
     for await (const chunk of parseSseJsonStream(completionRes.body, opts.signal)) {
@@ -616,33 +827,35 @@ export class LlamaClient {
         });
       }
       if (typeof chunk.content === 'string' && chunk.content.length > 0) {
-        content += chunk.content;
+        state.content += chunk.content;
         opts.onToken?.(chunk.content);
       }
       if (chunk.timings && typeof chunk.timings === 'object') {
-        timings = chunk.timings as LlamaTimings;
+        state.timings = chunk.timings as LlamaTimings;
       }
       if (typeof chunk.stop_type === 'string') {
-        stopType = chunk.stop_type;
+        state.stopType = chunk.stop_type;
       }
+      if (chunk.usage !== undefined) state.usage = chunk.usage;
       if (typeof chunk.stopping_word === 'string') {
         stoppingWord = chunk.stopping_word;
       }
     }
 
-    this.writeTrace({ slot: slotId, endpoint: '/completion', options: { reasoning_budget_tokens: undefined }, timings, reasoning_content: '', content, tool_calls: [] });
+    this.writeTrace({ slot: slotId, endpoint: '/completion', options: { reasoning_budget_tokens: undefined }, timings: state.timings, reasoning_content: '', content: state.content, tool_calls: [] });
     this.onTelemetry?.({
       endpoint: '/completion',
       slotId,
       latencyMs: Math.round(performance.now() - t0),
-      timings,
+      timings: state.timings,
     });
 
     return {
       prompt,
-      content,
-      timings,
-      stop_type: stopType,
+      content: state.content,
+      usage: state.usage,
+      timings: state.timings,
+      stop_type: state.stopType,
       stopping_word: stoppingWord,
     };
   }

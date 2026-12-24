@@ -389,6 +389,10 @@ export class Slot2Service {
       freshSnapshot: snapshot,
       task,
       signal: input.signal,
+      traceMeta: {
+        storyId: path.basename(repoDir),
+        phase: 'slot2_research',
+      },
     });
 
     return {
@@ -454,6 +458,11 @@ export class Slot2Service {
       freshSnapshot: this.buildFreshSnapshot(repoDir),
       task,
       signal: input.signal,
+      traceMeta: {
+        storyId: path.basename(repoDir),
+        phase: 'slot2_reconcile',
+        unitId: input.unitId,
+      },
     });
 
     let totalSteps = res.stepsUsed;
@@ -681,6 +690,10 @@ export class Slot2Service {
         preserveChangesOnLimit: true,
         signal: input.signal,
         onProgress: input.onProgress,
+        traceMeta: {
+          storyId: path.basename(repoDir),
+          phase: 'slot2_ingest',
+        },
       });
     } finally {
       try {

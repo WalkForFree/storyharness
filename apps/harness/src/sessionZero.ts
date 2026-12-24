@@ -5,6 +5,7 @@ import {
   Slot2AgentRunner,
   SlotScheduler,
   type ChatMessage,
+  type LlmTraceEvent,
   type Slot2ProgressEvent,
 } from '@story-harness/llm';
 import {
@@ -31,6 +32,7 @@ export interface SessionZeroOptions {
   includeLayoutExamples?: boolean;
   stateDir?: string;
   fallbackNCtx?: number;
+  onTrace?: (event: LlmTraceEvent) => void;
 }
 
 export interface IgniteStoryInput {
@@ -78,6 +80,28 @@ export class SessionZeroService {
     this.genesisPrompt = `${loadPrompt('genesis', options.promptsDir)}${layoutBlock}`;
     this.slot1AuthorPrompt = loadPrompt('slot1_author', options.promptsDir);
     this.slot2AssistantPrompt = loadPrompt('slot2_assistant', options.promptsDir);
+  }
+
+  private cleanAndTraceAuthorIntent(content: string, storyId: string): string {
+    const cleaned = cleanAuthorIntent(content);
+    if (cleaned === content) return cleaned;
+    this.options.onTrace?.({
+      ts: new Date().toISOString(),
+      slot: 2,
+      storyId,
+      phase: 'postprocess',
+      elapsedMs: 0,
+      content,
+      reasoningContent: cleaned,
+      promptSummary: {
+        messageCount: 0,
+        systemChars: 0,
+        totalChars: 0,
+        toolCount: 0,
+        lastUserPreview: '',
+      },
+    });
+    return cleaned;
   }
 
   /**
@@ -131,6 +155,7 @@ export class SessionZeroService {
   private async igniteStoryInternal(repoDir: string, input: IgniteStoryInput): Promise<IgniteStoryResult> {
     type IgnitionPhase = 'splitting_bible' | 'ingesting_canon' | 'refreshing_indexes' | 'synthesizing_intent' | 'committing_genesis';
     let currentPhase: IgnitionPhase | undefined;
+    const storyId = path.basename(repoDir);
     const setPhase = (phase: IgnitionPhase) => {
       currentPhase = phase;
       input.onPhase?.(phase);
@@ -249,7 +274,7 @@ export class SessionZeroService {
       if (ignition.intent_done === true) {
         const intentPath = path.join(repoDir, 'author_intent.md');
         const cachedIntent = fs.existsSync(intentPath) ? readTextNormalized(intentPath) : authorIntent;
-        authorIntent = cleanAuthorIntent(cachedIntent);
+        authorIntent = this.cleanAndTraceAuthorIntent(cachedIntent, storyId);
         if (cachedIntent !== authorIntent && fs.existsSync(intentPath)) {
           writeTextNormalized(intentPath, authorIntent + '\n');
         }
@@ -299,7 +324,7 @@ export class SessionZeroService {
             canonDigest,
           ] : []),
         ].join('\n');
-        const requestIntent = async (content: string) => this.options.scheduler.run(
+        const requestIntent = async (content: string, phase: 'genesis_intent' | 'genesis_intent_retry') => this.options.scheduler.run(
           { slotId: 2, priority: 'HIGH', signal: input.signal },
           (slotSignal) => this.options.client.chatCompletions({
             id_slot: 2,
@@ -312,10 +337,11 @@ export class SessionZeroService {
             ],
             signal: slotSignal,
             onToken: (token) => input.onToken?.(token),
+            traceMeta: { storyId, phase },
           })
         );
-        let generatedIntent = await requestIntent(baseIntentRequest);
-        authorIntent = cleanAuthorIntent(generatedIntent.content);
+        let generatedIntent = await requestIntent(baseIntentRequest, 'genesis_intent');
+        authorIntent = this.cleanAndTraceAuthorIntent(generatedIntent.content, storyId);
         if (!isValidAuthorIntent(authorIntent)) {
           console.warn('[SessionZero] author intent retry', {
             rawLength: generatedIntent.content.length,
@@ -326,8 +352,8 @@ export class SessionZeroService {
             baseIntentRequest,
             '',
             'Correction: return a non-empty, concrete author_intent.md with no [PENDING: placeholders and no Runtime Meter footer. Use the premise and supplied canon digest. Output only the Markdown document.',
-          ].join('\n'));
-          authorIntent = cleanAuthorIntent(generatedIntent.content);
+          ].join('\n'), 'genesis_intent_retry');
+          authorIntent = this.cleanAndTraceAuthorIntent(generatedIntent.content, storyId);
         }
         if (!isValidAuthorIntent(authorIntent)) {
           console.warn('[SessionZero] author intent rejected', {
@@ -375,6 +401,10 @@ export class SessionZeroService {
           ].join('\n'),
           signal: input.signal,
           onProgress: input.onProgress,
+          traceMeta: {
+            storyId,
+            phase: 'slot2_bootstrap',
+          },
         });
         ignition = { ...ignition, bootstrap_done: true };
         saveIgnition();

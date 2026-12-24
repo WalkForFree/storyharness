@@ -12,6 +12,7 @@ import {
 } from '@story-harness/llm';
 import {
   countTokens,
+  expandDesk,
   listMarkdownFiles,
   parseUnitMarkdown,
   readTextNormalized,
@@ -150,6 +151,7 @@ export interface Slot1SessionOptions {
   actConsolidateThreshold?: number;
   compactionWarnTokens?: number;
   ctxLimit?: number;
+  deskShowrunnerBudget?: number;
   temperature?: number;
   stateDir?: string;
 }
@@ -205,13 +207,27 @@ export class Slot1Session {
 
     const initContextParts = ['## Author Intent', authorIntent];
     const showrunnerPath = path.join(this.options.repoDir, 'desk_showrunner.md');
-    if (fs.existsSync(showrunnerPath)) initContextParts.push('', '## Showrunner Desk', readTextNormalized(showrunnerPath).trim());
+    if (fs.existsSync(showrunnerPath)) {
+      const showrunner = expandDesk(
+        this.options.repoDir,
+        'desk_showrunner.md',
+        this.options.deskShowrunnerBudget
+      );
+      initContextParts.push('', '## Showrunner Desk', showrunner.expandedText.trim());
+      if (!showrunner.ok) {
+        initContextParts.push(
+          '',
+          '### Showrunner Desk Expansion Warnings',
+          showrunner.errors.map((error) => `- ${error}`).join('\n')
+        );
+      }
+    }
     const recentUnits = sortUnitFilesByNumber(listMarkdownFiles(path.join(this.options.repoDir, 'units'), new Set(['TIMELINE.md']))).slice(-2);
     if (recentUnits.length) initContextParts.push('', '## Recent Published Units', recentUnits.map((file) => parseUnitMarkdown(path.basename(file), readTextNormalized(path.join(this.options.repoDir, 'units', file))).body).join('\n\n'));
     if (extraRecap && extraRecap.trim().length > 0) {
       initContextParts.push('', '## Recent Published Units', extraRecap.trim());
     }
-    initContextParts.push(formatRuntimeMeter({ ctxTokens: countTokens(initContextParts.join('\n')), ctxLimit: runtimeContextLimit(), cacheHitPct: 0, elapsedMs: 0 }));
+    initContextParts.push(formatRuntimeMeter({ ctxTokens: countTokens(initContextParts.join('\n')), ctxLimit: this.ctxLimit, cacheHitPct: 0, elapsedMs: 0 }));
 
     return [
       { role: 'system', content: this.authorPrompt },
@@ -351,6 +367,10 @@ export class Slot1Session {
             tools: [CONSULT_ASSISTANT_TOOL],
             messages: this.messages,
             signal: slotSignal,
+            traceMeta: {
+              storyId: path.basename(this.options.repoDir),
+              phase: 'slot1_macro_evolve',
+            },
           }));
         if (!res.tool_calls.length) break;
         this.pushMessage({ role: 'assistant', content: res.content || null, tool_calls: res.tool_calls });
@@ -395,6 +415,10 @@ export class Slot1Session {
         { role: 'system', content: loadPrompt('slot2_turn_gate') },
         { role: 'user', content: `World facts:\n${worldFacts}\n\nLive passage:\n${text}` },
       ], signal: slotSignal,
+      traceMeta: {
+        storyId: path.basename(this.options.repoDir),
+        phase: 'slot1_turn_gate',
+      },
     }));
     return TurnGateSchema.parse(extractJsonPayload(res.content));
   }
@@ -484,6 +508,10 @@ export class Slot1Session {
             // The prompt requests JSON and BeatQueueSchema validates it locally.
             messages: this.messages,
             signal: slotSignal,
+            traceMeta: {
+              storyId: path.basename(this.options.repoDir),
+              phase: 'slot1_draft_beats',
+            },
           })
       );
 
@@ -562,6 +590,10 @@ export class Slot1Session {
             tools: [CONSULT_ASSISTANT_TOOL],
             messages: this.messages,
             signal: slotSignal,
+            traceMeta: {
+              storyId: path.basename(this.options.repoDir),
+              phase: 'slot1_draft_beats',
+            },
           })
       );
       lastTimings = finalRes.timings;
@@ -597,7 +629,7 @@ export class Slot1Session {
         '',
         `### Unit "${unitId}" Prose`,
         stagedOrLiveText,
-      ].join('\n') + `\n${formatRuntimeMeter({ ctxTokens: this.estimateMessageTokens(), ctxLimit: runtimeContextLimit(), cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
+      ].join('\n') + `\n${formatRuntimeMeter({ ctxTokens: this.estimateMessageTokens(), ctxLimit: this.ctxLimit, cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
     };
 
     const res = await this.options.scheduler.run(
@@ -612,6 +644,11 @@ export class Slot1Session {
           response_format: AUDIT_RESPONSE_FORMAT,
           messages: [...this.messages, ephemeralTurn],
           signal: slotSignal,
+          traceMeta: {
+            storyId: path.basename(this.options.repoDir),
+            phase: 'slot1_audit',
+            unitId,
+          },
         })
     );
 
@@ -645,7 +682,7 @@ export class Slot1Session {
 
     const consolidateReq: ChatMessage = {
       role: 'user',
-      content: `${loadPrompt('slot1_act_consolidate', this.options.promptsDir)}\n${formatRuntimeMeter({ ctxTokens: tokensBefore, ctxLimit: runtimeContextLimit(), cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
+      content: `${loadPrompt('slot1_act_consolidate', this.options.promptsDir)}\n${formatRuntimeMeter({ ctxTokens: tokensBefore, ctxLimit: this.ctxLimit, cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
     };
 
     const res = await this.options.scheduler.run(
@@ -657,6 +694,10 @@ export class Slot1Session {
           temperature: 0.3,
           messages: [...this.messages, consolidateReq],
           signal: slotSignal,
+          traceMeta: {
+            storyId: path.basename(this.options.repoDir),
+            phase: 'slot1_consolidate',
+          },
         })
     );
 
