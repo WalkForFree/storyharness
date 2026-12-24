@@ -206,7 +206,7 @@ it('streams structured Skip progress, keeps existing entities, commits unit_00, 
   initStoryRepo(repoDir);
   fs.mkdirSync(draftDir, { recursive: true });
   fs.writeFileSync(path.join(repoDir, 'entities', 'partial.md'), '---\nkind: person\nstatus: active\n---\n## Invariants\n- Kept on skip.\n\n## Epoch: main\n### Showrunner\n- Waiting at the lighthouse.\n### Stage\n- Salt on the coat.\n');
-  fs.writeFileSync(path.join(repoDir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#main/Stage]]\n');
+  fs.writeFileSync(path.join(repoDir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#Invariants]]\n- [[entities/partial.md#main/Stage]]\n');
   fs.writeFileSync(biblePath, '# Canon\n\nA lighthouse keeper waits.\n');
   fs.writeFileSync(path.join(stateDir, `${storyId}.json`), JSON.stringify({ ignition: {} }));
   fs.writeFileSync(path.join(draftDir, 'genesis_state.json'), JSON.stringify({ premise: 'Proceed with partial canon.', bibleTempPath: biblePath, ingestCompleted: false }));

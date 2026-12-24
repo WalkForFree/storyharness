@@ -6,7 +6,7 @@ import {
   TurnOutcomeSignalsSchema,
   type DebtEntry,
 } from '@story-harness/shared';
-import { parseDebtsYaml, parseEntityMarkdown, type ParsedEntity } from './parsers.ts';
+import { parseDebtsYaml, parseEntityMarkdown, parseFrontmatter, type ParsedEntity } from './parsers.ts';
 import { DESK_BUDGETS, expandDesk, resolvePointerTarget } from './pointerExpander.ts';
 import { loadDebts, loadEntities, loadUnits, resolveEntityChain } from './repoLoader.ts';
 import { toposortDag } from './topo.ts';
@@ -354,6 +354,42 @@ export function lintRepo(repoDir: string, options: LintRepoOptions = {}): LintRe
   const { entities, errors: entityLoadErrors } = loadEntities(repoDir);
   for (const err of entityLoadErrors) {
     addError('INVALID_ENTITY', err);
+  }
+
+  if (fs.existsSync(entitiesDir)) {
+    for (const entry of fs.readdirSync(entitiesDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.md') || entry.name === 'INDEX.md') continue;
+      const rel = `entities/${entry.name}`;
+      const raw = readTextNormalized(path.join(entitiesDir, entry.name));
+      const lines = raw.split('\n');
+      for (let index = 0; index < lines.length; index++) {
+        const match = lines[index]!.match(/^#{1,6}\s+(Invariants|Epoch:)(?:\s|$)/i);
+        if (!match) continue;
+        const exact = lines[index]!.match(/^##\s+(Invariants|Epoch:)(?:\s|$)/i);
+        if (exact) continue;
+        addWarning(
+          'INVALID_ENTITY_HEADING',
+          `${rel}:${index + 1}: Wrong entity heading "${lines[index]!.trim()}". The parser requires H2 "## Invariants" and "## Epoch: <id>"; H1 and other heading levels are ignored.`,
+          rel,
+          index + 1
+        );
+      }
+
+      try {
+        const parsed = parseFrontmatter(raw);
+        if (parsed.hasFrontmatter && parsed.data && typeof parsed.data === 'object' && 'meaning' in parsed.data) {
+          const line = lines.findIndex((line) => /^\s*meaning\s*:/i.test(line));
+          addWarning(
+            'ENTITY_UNKNOWN_FRONTMATTER',
+            `${rel}: Entity frontmatter includes unit-only "meaning:". Use "kind", "status", and "aliases" on entities; put causal meaning: on units/*.md.`,
+            rel,
+            line >= 0 ? line + 1 : undefined
+          );
+        }
+      } catch {
+        // Existing entity parser/linter errors cover malformed frontmatter.
+      }
+    }
   }
 
   for (const [slug, entity] of entities) {

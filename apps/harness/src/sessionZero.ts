@@ -272,10 +272,10 @@ export class SessionZeroService {
         );
         const intentPrompt = loadPrompt('slot1_author_intent', this.options.promptsDir);
         const fixedInputText = [
-          `${this.slot1AuthorPrompt}\n\n${this.genesisPrompt}`,
           intentPrompt,
           `Premise:\n${input.premise}`,
           archiveSummary ? `Concise Seed Archive Summary:\n${archiveSummary}` : '',
+          'On-Disk Canon Digest:',
         ].filter(Boolean).join('\n');
         const outputHeadroom = Math.min(2048, Math.max(512, Math.floor(slotCtx * 0.15)));
         const canonDigestBudget = Math.max(
@@ -307,7 +307,7 @@ export class SessionZeroService {
             temperature: 0.5,
             chat_template_kwargs: { enable_thinking: false },
             messages: [
-              { role: 'system', content: `${this.slot1AuthorPrompt}\n\n${this.genesisPrompt}` },
+              { role: 'system', content: intentPrompt },
               { role: 'user', content },
             ],
             signal: slotSignal,
@@ -317,6 +317,11 @@ export class SessionZeroService {
         let generatedIntent = await requestIntent(baseIntentRequest);
         authorIntent = cleanAuthorIntent(generatedIntent.content);
         if (!isValidAuthorIntent(authorIntent)) {
+          console.warn('[SessionZero] author intent retry', {
+            rawLength: generatedIntent.content.length,
+            cleanedLength: authorIntent.length,
+            reason: authorIntent.length === 0 ? 'empty_after_cleaning' : /\[PENDING\b/i.test(authorIntent) ? 'pending_placeholder' : /Runtime Meter:/i.test(authorIntent) ? 'runtime_meter' : 'bare_markdown_heading',
+          });
           generatedIntent = await requestIntent([
             baseIntentRequest,
             '',
@@ -325,6 +330,11 @@ export class SessionZeroService {
           authorIntent = cleanAuthorIntent(generatedIntent.content);
         }
         if (!isValidAuthorIntent(authorIntent)) {
+          console.warn('[SessionZero] author intent rejected', {
+            rawLength: generatedIntent.content.length,
+            cleanedLength: authorIntent.length,
+            reason: authorIntent.length === 0 ? 'empty_after_cleaning' : /\[PENDING\b/i.test(authorIntent) ? 'pending_placeholder' : /Runtime Meter:/i.test(authorIntent) ? 'runtime_meter' : 'bare_markdown_heading',
+          });
           throw new Error('Author Intent synthesis returned empty content or [PENDING: placeholders after one retry.');
         }
         writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
@@ -353,9 +363,9 @@ export class SessionZeroService {
             'Bootstrap starter entities/*.md and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
             'Respect each existing opening Epoch name from ingestion (for example ## Epoch: Opening or ## Epoch: main). Do not add a mismatched ## Epoch: main; use an existing opening epoch, and use main only for a new entity with no established epoch.',
             'Every active core entity must have a concrete ### Stage subsection in its opening epoch covering visible appearance, voice/speech habits, current phase stance, and immediate boundaries. Keep secrets and non-visible facts in ### Showrunner.',
-            'desk_stage.md must link the active opening cast, not only world/setting entities, with [[entities/<slug>.md#<epoch>/Stage]] pointers wherever that epoch has a Stage section.',
-            'Every debts.yaml entry must populate entities: [...] with valid entity slugs that exist in entities/.',
-            'If reader_taste.md is missing or empty, seed concise tone, POV, and anti-cliché guidance grounded in the premise or Story Bible.',
+            'desk_stage.md must link the active opening cast, not only world/setting entities, with both [[entities/<slug>.md#Invariants]] and [[entities/<slug>.md#<epoch>/Stage]] pointers.',
+            'Preserve existing valid canon and populate each standing debts.yaml debt/bargain already in force at the starting phase with entities: [...] using valid entity slugs.',
+            'If reader_taste.md is missing or empty, extract explicit tone, POV, tense, or prose-style rules stated in the premise or Story Bible; do not invent preferences if none are stated.',
             ...(starterArchiveIndexPath ? [
               `Include a relevant Story Bible archive pointer in desk_showrunner.md, such as [[${starterArchiveIndexPath}]] and a timeline section pointer when one exists. Actual archive directory: ${starterArchiveDir}.`,
             ] : []),
@@ -430,26 +440,34 @@ export class SessionZeroService {
   }
 }
 
-function cleanAuthorIntent(content: string): string {
+export function cleanAuthorIntent(content: string): string {
   return content
     .replace(/^\uFEFF/, '')
     .replace(/(?:^|\n)[ \t]*(?:(?:\*\*\*|---)[ \t]*\n[ \t]*)?(?:\*\*)?Runtime Meter:(?:\*\*)?[\s\S]*$/i, '')
     .trim();
 }
 
-function isValidAuthorIntent(content: string): boolean {
-  return content.trim().length > 0 && !/\[PENDING\b/i.test(content);
+export function isValidAuthorIntent(content: string): boolean {
+  const text = cleanAuthorIntent(content);
+  if (!text || /\[PENDING\b/i.test(text)) return false;
+  if (/Runtime Meter:/i.test(text)) return false;
+  const prose = text
+    .replace(/^#{1,6}\s.*$/gm, '')
+    .replace(/^\s*(?:\*\*\*|---)\s*$/gm, '')
+    .replace(/\s+/g, '')
+    .trim();
+  return prose.length > 0;
 }
 
-function validateGenesisBootstrap(repoDir: string): string[] {
+export function validateGenesisBootstrap(repoDir: string): string[] {
   const issues: string[] = [];
   const intentPath = path.join(repoDir, 'author_intent.md');
-  if (!fs.existsSync(intentPath) || readTextNormalized(intentPath).includes('[PENDING:')) {
-    issues.push('author_intent.md must exist and must not contain [PENDING: placeholders.');
+  if (!fs.existsSync(intentPath) || !isValidAuthorIntent(readTextNormalized(intentPath))) {
+    issues.push('author_intent.md must exist and contain a non-empty concrete body without [PENDING: placeholders or only a heading/footer.');
   }
 
   const entityDir = path.join(repoDir, 'entities');
-  const entities: Array<{ slug: string; kind: string; status: string; isRedirect: boolean; text: string }> = [];
+  const entities: Array<{ slug: string; kind: string; status: string; isRedirect: boolean; text: string; invariantsRaw: string; epochs: import('@story-harness/repo').ParsedEntity['epochs'] }> = [];
   if (fs.existsSync(entityDir)) {
     for (const name of fs.readdirSync(entityDir).filter((entry) => /\.md$/i.test(entry) && entry.toLowerCase() !== 'index.md')) {
       const slug = name.replace(/\.md$/i, '');
@@ -462,6 +480,8 @@ function validateGenesisBootstrap(repoDir: string): string[] {
           status: parsed.frontmatter.status.toLowerCase(),
           isRedirect: parsed.isRedirect,
           text,
+          invariantsRaw: parsed.invariantsRaw,
+          epochs: parsed.epochs,
         });
       } catch (error) {
         issues.push(`entities/${name} could not be inspected: ${error instanceof Error ? error.message : String(error)}`);
@@ -483,8 +503,17 @@ function validateGenesisBootstrap(repoDir: string): string[] {
   }
 
   for (const entity of coreEntities.filter((candidate) => candidate.status === 'active' && linkedSlugs.has(candidate.slug))) {
-    if (!/^###\s+Stage\s*$/im.test(entity.text)) {
-      issues.push(`Active core entity entities/${entity.slug}.md linked from desk_stage.md must contain a ### Stage subsection.`);
+    if (countTokens(entity.invariantsRaw) <= 0) {
+      issues.push(`Active core entity entities/${entity.slug}.md must have non-empty H2 ## Invariants; H1 # Invariants is ignored by the parser.`);
+    }
+    const stageContent = entity.epochs
+      .map((epoch) => epoch.sections.Stage?.trim() ?? '')
+      .find((content) => content.length > 0);
+    if (!stageContent) {
+      issues.push(`Active core entity entities/${entity.slug}.md linked from desk_stage.md must contain non-empty ### Stage content.`);
+    }
+    if (!deskLinks.some((link) => link.slug === entity.slug && link.fragment === 'Invariants')) {
+      issues.push(`desk_stage.md must include [[entities/${entity.slug}.md#Invariants]] for the active cast.`);
     }
     if (!deskLinks.some((link) => link.slug === entity.slug && /(?:^|\/)Stage$/.test(link.fragment))) {
       issues.push(`desk_stage.md must point to entities/${entity.slug}.md#<epoch>/Stage.`);

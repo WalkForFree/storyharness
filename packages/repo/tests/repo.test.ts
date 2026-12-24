@@ -43,6 +43,29 @@ afterEach(() => {
 });
 
 describe('Story Archive Core (packages/repo)', () => {
+  test('linter warns loudly for wrong entity headings and unit-only meaning frontmatter', () => {
+    const dir = createTempStoryRepo();
+    writeTextNormalized(
+      path.join(dir, 'entities', 'bad_contract.md'),
+      `---
+kind: person
+meaning: This belongs on a unit.
+---
+# Invariants
+- Incorrect heading.
+# Epoch: main
+### Stage
+- No parser Epoch.
+`
+    );
+
+    const lint = lintRepo(dir);
+    expect(lint.warnings.some((warning) => warning.code === 'INVALID_ENTITY_HEADING')).toBe(true);
+    expect(lint.warnings.some((warning) => warning.code === 'ENTITY_UNKNOWN_FRONTMATTER')).toBe(true);
+    expect(lint.warnings.find((warning) => warning.code === 'INVALID_ENTITY_HEADING')?.message).toContain('requires H2');
+    expect(lint.warnings.find((warning) => warning.code === 'ENTITY_UNKNOWN_FRONTMATTER')?.message).toContain('units/*.md');
+  });
+
   test('1. Repo init + commitUnit failure/success gating', () => {
     const dir = createTempStoryRepo();
 

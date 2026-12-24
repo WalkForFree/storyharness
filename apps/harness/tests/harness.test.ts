@@ -72,7 +72,7 @@ aliases: [El]
   );
   writeTextNormalized(
     path.join(dir, 'desk_stage.md'),
-    '# Desk: Stage\n- [[entities/elena.md#main/Stage]]\n'
+    '# Desk: Stage\n- [[entities/elena.md#Invariants]]\n- [[entities/elena.md#main/Stage]]\n'
   );
   runGit(dir, ['add', '-A']);
   runGit(dir, ['commit', '-m', 'genesis']);
@@ -144,7 +144,7 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     initStoryRepo(dir);
     const partialPath = path.join(dir, 'entities', 'partial.md');
     writeTextNormalized(partialPath, '---\nkind: person\nstatus: active\n---\n## Invariants\n- Existing partial canon.\n## Epoch: main\n### Showrunner\n- Existing partial canon remains.\n### Stage\n- Alert and guarded; keeps existing boundaries while awaiting the next clue.\n');
-    writeTextNormalized(path.join(dir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#main/Stage]]\n');
+    writeTextNormalized(path.join(dir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#Invariants]]\n- [[entities/partial.md#main/Stage]]\n');
     writeTextNormalized(path.join(dir, 'author_intent.md'), '# Author Intent\n\nA continuing story.\n');
     const runtimePath = path.join(stateDir, `${path.basename(dir)}.json`);
     writeTextNormalized(runtimePath, JSON.stringify({ ignition: { ingest_done: true, ingestCompleted: false, indexes_done: true, intent_done: true, authorIntent: '# Author Intent\n\nA continuing story.\n', bootstrap_done: true } }));
@@ -172,7 +172,7 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     initStoryRepo(dir);
     const partialPath = path.join(dir, 'entities', 'partial.md');
     writeTextNormalized(partialPath, '---\nkind: person\nstatus: active\n---\n## Invariants\n- Keep this partial canon.\n## Epoch: main\n### Showrunner\n- The story continues from partial canon.\n### Stage\n- Present, alert, and quietly resolute; will not abandon established boundaries.\n');
-    writeTextNormalized(path.join(dir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#main/Stage]]\n');
+    writeTextNormalized(path.join(dir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#Invariants]]\n- [[entities/partial.md#main/Stage]]\n');
     const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
     const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
     const slot2 = new Slot2Service({ client, scheduler, stateDir });
@@ -366,7 +366,7 @@ status: active
 ### Stage
 - Grey trench coat.
 EOF
-printf "# Desk: Stage\\n- [[entities/elena.md#main/Stage]]\\n" > desk_stage.md
+printf "# Desk: Stage\\n- [[entities/elena.md#Invariants]]\\n- [[entities/elena.md#main/Stage]]\\n" > desk_stage.md
 printf "# Desk: Showrunner\\n- [[entities/elena.md#main/Showrunner]]\\n" > desk_showrunner.md`,
             }),
           },

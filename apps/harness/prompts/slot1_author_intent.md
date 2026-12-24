@@ -1,4 +1,7 @@
-Write a concrete, usable `author_intent.md` from the premise and supplied on-disk canon digest. Preserve established facts and use them to define the central conflict, opening direction, and durable story intent; do not invent unsupported canon.
-If a timeline is provided, state the exact starting phase and opening situation.
-Never output `[PENDING:...]` placeholders or copy/emit a `Runtime Meter:` block.
-Output only the Markdown content for `author_intent.md`.
+You synthesize `author_intent.md` for Slot 1, which will read it to plan opening units.
+
+Use pure text synthesis from the premise and supplied canon digest. There are no tools and no JSON output.
+
+Write the core premise, exact starting phase and active situation when a timeline exists, primary conflicts, starting character stances and relationships, non-negotiable canon boundaries, and what remains deferred to later phases.
+
+Output a non-empty Markdown body only. Never output a bare heading or `[PENDING...]` placeholder.

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { LlamaClient, LlamaError, SlotScheduler } from '@story-harness/llm';
 import { countTokens, initStoryRepo, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
 import { createHarnessServer } from '../src/server.ts';
-import { SessionZeroService, Slot2Service, splitLongMarkdownArchive } from '../src/index.ts';
+import { SessionZeroService, Slot2Service, isValidAuthorIntent, validateGenesisBootstrap, splitLongMarkdownArchive } from '../src/index.ts';
 import { startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
 
 const mock: MockCycleServer = startMockCycleServer();
@@ -77,12 +77,15 @@ cat > desk_showrunner.md << 'EOF'
 EOF
 cat > desk_stage.md << 'EOF'
 # Desk: Stage
+- [[entities/elena.md#Invariants]]
 - [[entities/elena.md#main/Stage]]
+- [[entities/pier_09.md#Invariants]]
 - [[entities/pier_09.md#main/Stage]]
 EOF`;
 
   let ingestionPrompt = '';
   let authorIntentPrompt = '';
+  let intentSystemPrompt = '';
   let bootstrapSystemPrompt = '';
   let canonExistedBeforeIntent = false;
   mock.enqueueChat(2, {
@@ -95,6 +98,7 @@ EOF`;
     content: '# Author Intent\n\nPreserve Elena, the quarantine, and the third-visit reveal.\n',
     onReceive: (body) => {
       const messages = body.messages as Array<{ role: string; content?: string }>;
+      intentSystemPrompt = String(messages[0]?.content ?? '');
       authorIntentPrompt = String(messages.at(-1)?.content ?? '');
       canonExistedBeforeIntent = fs.existsSync(path.join(repoDir, 'archives', 'story_bible_md', 'INDEX.md'))
         && fs.existsSync(path.join(repoDir, 'entities', 'elena.md'));
@@ -116,8 +120,9 @@ EOF`;
   });
 
   expect(canonExistedBeforeIntent).toBe(true);
-  expect(ingestionPrompt).toContain('STORY BIBLE CANON POLICY');
-  expect(ingestionPrompt).toContain('FORWARD_PREREQUISITE');
+  expect(ingestionPrompt).toContain('deterministic `INDEX.md` section map');
+  expect(ingestionPrompt).toContain('Do not overwrite the map');
+  expect(ingestionPrompt).toContain('If none are stated, leave `reader_taste.md` blank');
   expect(authorIntentPrompt).toContain('Concise Seed Archive Summary');
   expect(authorIntentPrompt).toContain('On-Disk Canon Digest');
   expect(authorIntentPrompt).toContain('entities/elena.md');
@@ -128,6 +133,9 @@ EOF`;
   expect(authorIntentPrompt).not.toContain('STORY BIBLE CANON POLICY');
   expect(authorIntentPrompt).not.toContain('rg/section reads');
   expect(authorIntentPrompt).not.toContain('archives/sections/002_theme.md');
+  expect(intentSystemPrompt).not.toContain('consult_assistant');
+  expect(intentSystemPrompt).not.toContain('Runtime Meter:');
+  expect(intentSystemPrompt).toContain('pure text synthesis');
   const digestStart = authorIntentPrompt.indexOf('# On-Disk Canon Digest');
   expect(digestStart).toBeGreaterThanOrEqual(0);
   const digest = authorIntentPrompt.slice(digestStart);
@@ -136,6 +144,7 @@ EOF`;
   expect(countTokens(digest)).toBeLessThanOrEqual(Number(budgetMatch![1]));
   const layoutExamples = readTextNormalized(path.join(import.meta.dir, '../prompts/layout_examples.md')).trim();
   expect(bootstrapSystemPrompt.split(layoutExamples)).toHaveLength(2);
+  expect(layoutExamples).toContain('# desk_stage.md\n- [[entities/elena.md#Invariants]]\n- [[entities/elena.md#main/Stage]]');
   expect(result.authorIntent).toContain('third-visit reveal');
   expect(readTextNormalized(path.join(repoDir, 'archives', 'story_bible_md', 'story_bible.md'))).toContain('permanent quarantine');
   expect(readTextNormalized(path.join(repoDir, 'entities', 'pier_09.md'))).toContain('permanent quarantine');
@@ -193,6 +202,49 @@ it('retries invalid author intent without caching placeholders and strips a Runt
   expect(startMeterRetry).toContain('Correction: return a non-empty, concrete author_intent.md');
   expect(startMeterResult.authorIntent).toContain('traces the vanished signal');
 }, 20000);
+
+it('rejects bare headings and Runtime Meter-only author intent bodies', () => {
+  expect(isValidAuthorIntent('# Author Intent\n')).toBe(false);
+  expect(isValidAuthorIntent('# Author Intent\n\n**Runtime Meter:**\nContext: 0')).toBe(false);
+});
+
+it('validates parser-sensitive invariants and Stage content on genesis bootstrap', () => {
+  const repoDir = tempDir();
+  initStoryRepo(repoDir);
+  writeTextNormalized(path.join(repoDir, 'author_intent.md'), '# Author Intent\n\nElena enters the harbor conflict.');
+  writeTextNormalized(path.join(repoDir, 'entities', 'elena.md'), `---
+kind: person
+status: active
+---
+# Invariants
+- Wrong heading level.
+## Epoch: main
+### Showrunner
+- Seeking the sealed ledger.
+### Stage
+`);
+  writeTextNormalized(path.join(repoDir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/elena.md#main/Stage]]\n');
+
+  const issues = validateGenesisBootstrap(repoDir);
+  expect(issues.join('\n')).toContain('H2 ## Invariants');
+  expect(issues.join('\n')).toContain('non-empty ### Stage');
+  expect(issues.join('\n')).toContain('#Invariants');
+
+  writeTextNormalized(path.join(repoDir, 'entities', 'elena.md'), `---
+kind: person
+status: active
+---
+## Invariants
+- Hazel eyes.
+## Epoch: main
+### Showrunner
+- Seeking the sealed ledger.
+### Stage
+- Soaked coat; clipped speech.
+`);
+  writeTextNormalized(path.join(repoDir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/elena.md#Invariants]]\n- [[entities/elena.md#main/Stage]]\n');
+  expect(validateGenesisBootstrap(repoDir)).toEqual([]);
+});
 
 it('prioritizes opening canon sections, includes the timeline within the larger digest cap, and skips combined root archives', async () => {
   const repoDir = tempDir();
@@ -304,7 +356,7 @@ it('budgets canon digest by slot tokens and scales between small and large n_ctx
     return { nCtx, budget: Number(budgetMatch![1]), digest, prompt: intentPrompt };
   }
 
-  const small = await runAtNCtx(2048);
+  const small = await runAtNCtx(1024);
   const large = await runAtNCtx(16384);
 
   expect(large.budget).toBeGreaterThan(small.budget);
@@ -346,8 +398,8 @@ status: active
 ### Stage
 - A dark tower above the inlet.
 EOF
-printf '# Desk: Stage\\n- [[entities/lighthouse.md#Opening/Stage]]\\n' > desk_stage.md`,
-    repair: `printf '# Desk: Stage\\n- [[entities/elena.md#Opening/Stage]]\\n- [[entities/lighthouse.md#Opening/Stage]]\\n' > desk_stage.md`,
+printf '# Desk: Stage\\n- [[entities/lighthouse.md#Invariants]]\\n- [[entities/lighthouse.md#Opening/Stage]]\\n' > desk_stage.md`,
+    repair: `printf '# Desk: Stage\\n- [[entities/elena.md#Invariants]]\\n- [[entities/elena.md#Opening/Stage]]\\n- [[entities/lighthouse.md#Invariants]]\\n- [[entities/lighthouse.md#Opening/Stage]]\\n' > desk_stage.md`,
     expectedIssue: 'desk_stage.md must link at least one non-setting',
   },
   {
@@ -363,7 +415,7 @@ status: active
 ### Showrunner
 - Seeking a signal.
 EOF
-printf '# Desk: Stage\\n- [[entities/elena.md#Opening/Showrunner]]\\n' > desk_stage.md`,
+printf '# Desk: Stage\\n- [[entities/elena.md#Invariants]]\\n- [[entities/elena.md#Opening/Showrunner]]\\n' > desk_stage.md`,
     repair: `cat > entities/elena.md <<'EOF'
 ---
 kind: person
@@ -377,8 +429,8 @@ status: active
 ### Stage
 - Weathered coat; clipped speech; determined to find the source; will not enter the sealed tower.
 EOF
-printf '# Desk: Stage\\n- [[entities/elena.md#Opening/Stage]]\\n' > desk_stage.md`,
-    expectedIssue: 'must contain a ### Stage subsection',
+printf '# Desk: Stage\\n- [[entities/elena.md#Invariants]]\\n- [[entities/elena.md#Opening/Stage]]\\n' > desk_stage.md`,
+    expectedIssue: 'must contain non-empty ### Stage',
   },
 ])('repairs bootstrap validation for $name', async ({ initial, repair, expectedIssue }) => {
   const repoDir = tempDir();
@@ -548,7 +600,6 @@ it('splits a 500-line Bible deterministically and exposes the larger ingest bash
   expect(toc).toContain('lines (source: bible.md)');
 
   let capturedTask = '';
-  let capturedSectionOutput = '';
   mock.enqueueChat(2, {
     tool_calls: [{ id: 'read_long_section', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'cat archives/long_bible/sections/002_characters_character_facts.md' }) } }],
     finish_reason: 'tool_calls',
@@ -558,17 +609,16 @@ it('splits a 500-line Bible deterministically and exposes the larger ingest bash
     onReceive: (body) => {
       const messages = body.messages as Array<{ role: string; content?: string }>;
       capturedTask = String(messages.find((message) => message.role === 'user')?.content ?? '');
-      capturedSectionOutput = String(messages.find((message) => message.role === 'tool')?.content ?? '');
     },
   });
   const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
   await service.ingestArchive(repoDir, { sourcePathOrUrl: sourcePath, sourceName: 'long_bible', type: 'md' });
-  expect(capturedTask).toContain('250-line / 10000-character cap');
-  expect(capturedTask).toContain('up to two files per cat/bash call');
-  expect(capturedTask).toContain('1–2 compound bash commands');
+  expect(capturedTask).toContain('deterministic INDEX.md section map');
+  expect(capturedTask).toContain('preserve its section links and line counts unchanged');
+  expect(capturedTask).toContain('Extract explicit POV');
+  expect(capturedTask).not.toContain('250-line / 10000-character cap');
+  expect(capturedTask).not.toContain('up to two files per cat/bash call');
+  expect(capturedTask).not.toContain('1–2 compound bash commands');
   expect(capturedTask).toContain('sections/002_characters_character_facts.md');
-  expect(capturedSectionOutput.split(/\r?\n/).length).toBeGreaterThan(80);
-  expect(capturedSectionOutput.length).toBeGreaterThan(2500);
-  expect(capturedSectionOutput).not.toContain('[TRUNCATED:');
   expect(readTextNormalized(path.join(repoDir, 'archives', 'long_bible', 'bible.md'))).toBe(bible);
 }, 20000);

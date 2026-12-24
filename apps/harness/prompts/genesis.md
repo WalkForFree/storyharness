@@ -10,4 +10,8 @@ You are facilitating **Session Zero (Story Genesis)** for a plain Markdown + YAM
 
 Use POSIX forward slashes in paths and `[[wikilinks]]`. The harness refreshes `entities/INDEX.md` and `units/TIMELINE.md`, runs `lintRepo()`, and commits `unit_00`.
 
-Genesis is minimum-viable seeding for the opening units, not a complete archive extraction. Keep the full source in `archives/`; seed only opening-active cast, immediately relevant setting/rules, explicit opening debts, and desk pointers. Defer later lore until it enters play.
+**Consumer boundary:** `desk_stage.md` is the only entity context Slot 0 (the prose writer) sees; anything not linked there does not exist during drafting.
+
+**Exact entity format:** Entity frontmatter uses `kind`, `status`, and `aliases` (never unit-only `meaning:`). Sections must be exact H2 `## Invariants`, exact H2 `## Epoch: <id>`, exact H3 `### Showrunner`, and exact H3 `### Stage`. H1 `# Invariants` and H1 `# Epoch:` are not parsed.
+
+**Seeding boundary:** Seed facts, cast, rules, and debts/bargains already in force at the starting phase; leave future-phase events and reveals in `archives/`.

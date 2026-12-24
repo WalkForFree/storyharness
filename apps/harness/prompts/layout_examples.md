@@ -21,5 +21,6 @@ aliases: [Elena, the courier]
 - [[entities/elena.md#Invariants]]
 
 # desk_stage.md
+- [[entities/elena.md#Invariants]]
 - [[entities/elena.md#main/Stage]]
 ```

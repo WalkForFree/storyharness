@@ -1,1 +1,7 @@
-The Story Bible is authoritative canon and remains preserved under archives/ as searchable reference; use targeted rg/section reads on demand. Do not transcribe or summarize the whole Bible into entities/ during genesis. Seed only what opening units need: active core cast directly involved, the primary opening setting and any immediately relevant premise-critical rule, explicit opening hooks in debts.yaml, and desk_showrunner.md / desk_stage.md pointers. Aim for roughly 3–6 core entities; leave secondary cast, distant factions, history, and later-act lore in archives/ until they enter play. Batch related reads and writes. Leave POV, tense, tone, and prose-style extraction to Slot 2 in reader_taste.md (and narrative_profile.yaml style_notes when appropriate); do not claim ownership of those files.
+The Story Bible is authoritative canon and remains preserved under `archives/`.
+
+When a deterministic `INDEX.md` section map already exists under `archives/<name>/`, preserve its section links and line counts unchanged. Do not overwrite the map with a whole-bible summary.
+
+Extract explicit POV, grammatical tense, tone, or prose-style rules stated in the Story Bible into `reader_taste.md`. If none are stated, leave `reader_taste.md` blank; do not invent preferences.
+
+Seed entities, exact H2 `## Invariants`, exact H2 `## Epoch: <id>` with exact H3 `### Showrunner` and `### Stage`, and `debts.yaml` entries with `entities: [...]` populated for facts and obligations already in force at the starting phase. Keep later-phase events and reveals in `archives/`.
