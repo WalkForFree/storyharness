@@ -666,6 +666,7 @@ export class Slot2Service {
           ...(markdownSections.length > 0 ? [
             'A deterministic INDEX.md section map has already been generated. Preserve its section links and line counts; do not replace the TOC with a whole-bible summary.',
             `Section TOC:\n${deterministicIndex}`,
+            'Use a 250-line / 10000-character cap for each section read. Read up to two files per cat/bash call, preferably in 1–2 compound bash commands.',
             'Keep the full source bible preserved under archives/ as searchable canon. Do not transcribe or summarize it all into entities/; use targeted rg and section reads for opening-unit facts only.',
             'Seed only active core cast directly involved in the opening, the primary opening setting and any immediately relevant premise-critical rule, explicit opening hooks in debts.yaml, and initial desk_showrunner.md / desk_stage.md pointers. Aim for roughly 3–6 core entities; leave later cast, factions, history, and lore in archives/ until they enter play.',
             'Inspect targeted sections in small batches and batch related starter-file writes (for example, multiple heredocs in one bash call) instead of one tiny tool call per entity.',

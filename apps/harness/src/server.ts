@@ -176,7 +176,14 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
   let activeProfileFile = opts.activeProfileFile ?? (opts.profilesDir ? `${modelProfile.name ?? 'gemma4_26b'}.yaml` : path.basename(defaultProfilePath));
   const scheduler = opts.scheduler ?? new SlotScheduler({ maxConcurrentActive: 2 });
   const slot2 = new Slot2Service({ client, scheduler, stateDir });
-  const createSessionZero = (profile: ModelProfile) => new SessionZeroService({ client, scheduler, slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps }), includeLayoutExamples: profile.include_layout_examples, stateDir });
+  const createSessionZero = (profile: ModelProfile) => new SessionZeroService({
+    client,
+    scheduler,
+    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps }),
+    includeLayoutExamples: profile.include_layout_examples,
+    stateDir,
+    fallbackNCtx: profile.safety.fallback_n_ctx,
+  });
   let sessionZero = createSessionZero(modelProfile);
   const stories = new Map<string, StoryRuntime>();
   const brainstorms = new Map<string, import('@story-harness/llm').ChatMessage[]>();

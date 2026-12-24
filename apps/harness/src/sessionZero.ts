@@ -16,6 +16,7 @@ import {
   writeTextNormalized,
   runGit,
   parseEntityMarkdown,
+  countTokens,
 } from '@story-harness/repo';
 import type { NarrativeProfile } from '@story-harness/shared';
 import type { GenesisStep, GenesisStepStatus } from '@story-harness/shared';
@@ -29,6 +30,7 @@ export interface SessionZeroOptions {
   promptsDir?: string;
   includeLayoutExamples?: boolean;
   stateDir?: string;
+  fallbackNCtx?: number;
 }
 
 export interface IgniteStoryInput {
@@ -55,8 +57,6 @@ export interface IgniteStoryResult {
   commitHash: string;
   authorIntent: string;
 }
-
-const CANON_DIGEST_MAX_CHARS = 16_000;
 
 /**
  * Handles Session Zero (Story Genesis):
@@ -262,15 +262,40 @@ export class SessionZeroService {
         }
       }
       if (ignition.intent_done !== true) {
-        const canonDigest = buildCanonDigest(repoDir, starterArchiveDir, starterArchiveIndexPath);
+        const props = await this.options.client.fetchProps(
+          this.options.fallbackNCtx ?? 24576,
+          input.signal
+        );
+        const slotCtx = Math.max(
+          1024,
+          Math.floor(props.nCtx / Math.max(1, Math.floor(props.totalSlots)))
+        );
+        const intentPrompt = loadPrompt('slot1_author_intent', this.options.promptsDir);
+        const fixedInputText = [
+          `${this.slot1AuthorPrompt}\n\n${this.genesisPrompt}`,
+          intentPrompt,
+          `Premise:\n${input.premise}`,
+          archiveSummary ? `Concise Seed Archive Summary:\n${archiveSummary}` : '',
+        ].filter(Boolean).join('\n');
+        const outputHeadroom = Math.min(2048, Math.max(512, Math.floor(slotCtx * 0.15)));
+        const canonDigestBudget = Math.max(
+          256,
+          slotCtx - countTokens(fixedInputText) - outputHeadroom
+        );
+        const canonDigest = buildCanonDigest(
+          repoDir,
+          starterArchiveDir,
+          starterArchiveIndexPath,
+          canonDigestBudget
+        );
         const baseIntentRequest = [
-          loadPrompt('slot1_author_intent', this.options.promptsDir),
+          intentPrompt,
           '',
           `Premise:\n${input.premise}`,
           ...(archiveSummary ? ['', `Concise Seed Archive Summary:\n${archiveSummary}`] : []),
           ...(canonDigest ? [
             '',
-            `On-Disk Canon Digest (maximum ${CANON_DIGEST_MAX_CHARS} characters):`,
+            `On-Disk Canon Digest (token budget: ${canonDigestBudget}):`,
             canonDigest,
           ] : []),
         ].join('\n');
@@ -468,7 +493,12 @@ function validateGenesisBootstrap(repoDir: string): string[] {
   return issues;
 }
 
-function buildCanonDigest(repoDir: string, archiveDir: string, archiveIndexPath: string): string {
+function buildCanonDigest(
+  repoDir: string,
+  archiveDir: string,
+  archiveIndexPath: string,
+  budgetTokens: number
+): string {
   const entityDir = path.join(repoDir, 'entities');
   const entityFiles = fs.existsSync(entityDir)
     ? fs.readdirSync(entityDir)
@@ -490,33 +520,64 @@ function buildCanonDigest(repoDir: string, archiveDir: string, archiveIndexPath:
 
   if (entityFiles.length === 0 && !debts && archiveIndexes.length === 0 && openingSections.length === 0) return '';
 
-  const sections = [
-    '# On-Disk Canon Digest',
-    '## Existing entities',
-    boundedFileContents(entityFiles, 4_500) || '(none)',
-    '## Opening hooks: debts.yaml',
-    debts ? debts.slice(0, 1_500) : '(none)',
-    '## Story Bible archive',
-    archiveDirs.length > 0 ? `${archiveDirs.length === 1 ? 'Archive directory' : 'Archive directories'}: ${archiveDirs.join(', ')}` : '(no archive directory found)',
-    archiveIndexes.length > 0
-      ? `Actual archive index path${archiveIndexes.length === 1 ? '' : 's'}: ${archiveIndexes.map((entry) => entry.label).join(', ')}`
-      : '(no archive INDEX.md found)',
-    boundedFileContents(archiveIndexes, 1_800),
-    '### Relevant opening source text (introduction, premise, theme, timeline, or opening sections)',
-    boundedFileContents(openingSections, 6_000) || '(no matching opening section found)',
-  ].filter(Boolean);
-  return sections.join('\n\n').slice(0, CANON_DIGEST_MAX_CHARS).trim();
-}
+  const blocks: string[] = ['# On-Disk Canon Digest'];
+  const addFullBlock = (heading: string, fileBlocks: Array<{ label: string; content: string }>) => {
+    const headingBlock = `## ${heading}`;
+    if (countTokens([blocks.join('\n\n'), headingBlock].filter(Boolean).join('\n\n')) > budgetTokens) return;
+    blocks.push(headingBlock);
+    for (const file of fileBlocks) {
+      const fileBlock = `#### ${file.label}\n${file.content.trim()}`;
+      const candidate = [...blocks, fileBlock].join('\n\n');
+      if (countTokens(candidate) <= budgetTokens) {
+        blocks.push(fileBlock);
+      } else {
+        const omission = `Omitted: ${file.label} — full content does not fit the remaining canon-digest token budget.`;
+        if (countTokens([...blocks, omission].join('\n\n')) <= budgetTokens) blocks.push(omission);
+      }
+    }
+  };
 
-function boundedFileContents(files: Array<{ label: string; content: string }>, cap: number): string {
-  let result = '';
-  for (const file of files) {
-    const entry = `#### ${file.label}\n${file.content.trim()}\n\n`;
-    const remaining = cap - result.length;
-    if (remaining <= 0) break;
-    result += entry.slice(0, remaining);
+  addFullBlock('Existing entities', entityFiles);
+
+  blocks.push('## Opening hooks: debts.yaml');
+  if (debts) {
+    const candidate = [...blocks, debts.trim()].join('\n\n');
+    if (countTokens(candidate) <= budgetTokens) blocks.push(debts.trim());
+    else {
+      const omission = 'Omitted: debts.yaml — full content does not fit the remaining canon-digest token budget.';
+      if (countTokens([...blocks, omission].join('\n\n')) <= budgetTokens) blocks.push(omission);
+    }
+  } else {
+    blocks.push('(none)');
   }
-  return result.trim();
+
+  blocks.push('## Story Bible archive');
+  if (archiveDirs.length > 0) {
+    blocks.push(`${archiveDirs.length === 1 ? 'Archive directory' : 'Archive directories'}: ${archiveDirs.join(', ')}`);
+  } else {
+    blocks.push('(no archive directory found)');
+  }
+  if (archiveIndexes.length > 0) {
+    blocks.push(`Actual archive index path${archiveIndexes.length === 1 ? '' : 's'}: ${archiveIndexes.map((entry) => entry.label).join(', ')}`);
+  } else {
+    blocks.push('(no archive INDEX.md found)');
+  }
+  addFullBlock('Archive indexes', archiveIndexes);
+
+  blocks.push('### Relevant opening source text');
+  for (const section of openingSections) {
+    const sectionBlock = `#### ${section.label}\n${section.content.trim()}`;
+    const candidate = [...blocks, sectionBlock].join('\n\n');
+    if (countTokens(candidate) <= budgetTokens) {
+      blocks.push(sectionBlock);
+    } else {
+      const omission = `Omitted: ${section.label} — full section does not fit the remaining canon-digest token budget.`;
+      if (countTokens([...blocks, omission].join('\n\n')) <= budgetTokens) blocks.push(omission);
+    }
+  }
+  if (openingSections.length === 0) blocks.push('(no matching opening section found)');
+
+  return blocks.join('\n\n').trim();
 }
 
 function listArchiveDirs(repoDir: string, preferredDir: string): string[] {
@@ -562,6 +623,12 @@ function collectOpeningArchiveSections(repoDir: string, files: string[]): Array<
         if (nextHeading && nextHeading[1]!.length <= level) break;
         end++;
       }
+      const sectionTitle = heading[2]!;
+      const sectionText = lines.slice(index, end).join('\n');
+      if (/^\s*(opening|overview)\s*$/i.test(sectionTitle)
+        && /^#{2,6}\s+(?:intro(?:duction)?|premise|timeline|theme)\b/im.test(sectionText)) {
+        continue;
+      }
       matches.push({
         label: path.relative(repoDir, file).replace(/\\/g, '/'),
         content: lines.slice(index, end).join('\n'),
@@ -572,7 +639,7 @@ function collectOpeningArchiveSections(repoDir: string, files: string[]): Array<
   if (matches.length > 0) return matches;
   const firstSource = files[0];
   return firstSource
-    ? [{ label: path.relative(repoDir, firstSource).replace(/\\/g, '/'), content: readTextNormalized(firstSource).slice(0, 2_800) }]
+    ? [{ label: path.relative(repoDir, firstSource).replace(/\\/g, '/'), content: readTextNormalized(firstSource) }]
     : [];
 }
 

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LlamaClient, LlamaError, SlotScheduler } from '@story-harness/llm';
-import { initStoryRepo, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
+import { countTokens, initStoryRepo, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
 import { createHarnessServer } from '../src/server.ts';
 import { SessionZeroService, Slot2Service, splitLongMarkdownArchive } from '../src/index.ts';
 import { startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
@@ -130,7 +130,10 @@ EOF`;
   expect(authorIntentPrompt).not.toContain('archives/sections/002_theme.md');
   const digestStart = authorIntentPrompt.indexOf('# On-Disk Canon Digest');
   expect(digestStart).toBeGreaterThanOrEqual(0);
-  expect(authorIntentPrompt.slice(digestStart).length).toBeLessThanOrEqual(12_000);
+  const digest = authorIntentPrompt.slice(digestStart);
+  const budgetMatch = authorIntentPrompt.match(/On-Disk Canon Digest \(token budget: (\d+)\)/);
+  expect(budgetMatch).not.toBeNull();
+  expect(countTokens(digest)).toBeLessThanOrEqual(Number(budgetMatch![1]));
   const layoutExamples = readTextNormalized(path.join(import.meta.dir, '../prompts/layout_examples.md')).trim();
   expect(bootstrapSystemPrompt.split(layoutExamples)).toHaveLength(2);
   expect(result.authorIntent).toContain('third-visit reveal');
@@ -237,7 +240,9 @@ it('prioritizes opening canon sections, includes the timeline within the larger 
   const digestStart = intentPrompt.indexOf('# On-Disk Canon Digest');
   const digest = intentPrompt.slice(digestStart);
   expect(digestStart).toBeGreaterThanOrEqual(0);
-  expect(digest.length).toBeLessThanOrEqual(16_000);
+  const budgetMatch = intentPrompt.match(/On-Disk Canon Digest \(token budget: (\d+)\)/);
+  expect(budgetMatch).not.toBeNull();
+  expect(countTokens(digest)).toBeLessThanOrEqual(Number(budgetMatch![1]));
   expect(digest).toContain('SECTION_PREMISE_FACT');
   expect(digest).toContain('TIMELINE_PHASE_1_');
   expect(digest).toContain('TIMELINE_PHASE_2_');
@@ -247,6 +252,69 @@ it('prioritizes opening canon sections, includes the timeline within the larger 
   expect(digest).not.toContain('ROOT_ARCHIVE_COPY_SHOULD_BE_SKIPPED');
   expect(digest.indexOf('SECTION_PREMISE_FACT')).toBeLessThan(digest.indexOf('TIMELINE_PHASE_1_'));
   expect(digest.indexOf('TIMELINE_PHASE_4_')).toBeLessThan(digest.indexOf('SECTION_THEME_FACT'));
+}, 20000);
+
+it('budgets canon digest by slot tokens and scales between small and large n_ctx', async () => {
+  async function runAtNCtx(nCtx: number) {
+    mock.reset();
+    const repoDir = tempDir();
+    const client = new LlamaClient({ baseUrl: mock.baseUrl });
+    client.fetchProps = async () => ({ nCtx, totalSlots: 1, source: 'props' });
+    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const slot2Service = new Slot2Service({ client, scheduler });
+    slot2Service.ingestArchive = async (targetDir) => {
+      const archiveDir = path.join(targetDir, 'archives', 'dynamic_bible');
+      fs.mkdirSync(path.join(archiveDir, 'sections'), { recursive: true });
+      writeTextNormalized(path.join(archiveDir, 'INDEX.md'), '# Story Bible');
+      writeTextNormalized(path.join(archiveDir, 'bible.md'), [
+        '# Combined Bible',
+        '## Theme',
+        'ROOT_DUPLICATE_TEXT',
+      ].join('\n'));
+      writeTextNormalized(path.join(archiveDir, 'sections', '001_opening.md'), [
+        '# Opening',
+        '## Premise',
+        'PREMISE_FULL_FACT',
+        '## Timeline',
+        ...Array.from({ length: 6 }, (_, index) => `### [P${index + 1}] TIMELINE_FULL_PHASE_${index + 1} ${'phase fact '.repeat(80)}`),
+        '## Theme',
+        'THEME_FULL_FACT',
+      ].join('\n'));
+      return { archiveDir: 'archives/dynamic_bible', indexPath: 'archives/dynamic_bible/INDEX.md', stepsUsed: 1, erasedSlot: null };
+    };
+    const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
+    let intentPrompt = '';
+    mock.enqueueChat(2, {
+      content: '# Author Intent\n\nThe opening phases remain concrete.',
+      onReceive: (body) => {
+        const messages = body.messages as Array<{ role: string; content?: string }>;
+        intentPrompt = String(messages.at(-1)?.content ?? '');
+      },
+    });
+    mock.enqueueChat(2, { content: 'Bootstrap complete.' });
+    await sessionZero.igniteStory(repoDir, {
+      premise: 'A dynamic-size lighthouse story.',
+      seedArchive: { sourceName: 'dynamic_bible', type: 'md' },
+    });
+    const digestStart = intentPrompt.indexOf('# On-Disk Canon Digest');
+    const budgetMatch = intentPrompt.match(/On-Disk Canon Digest \(token budget: (\d+)\)/);
+    expect(digestStart).toBeGreaterThanOrEqual(0);
+    expect(budgetMatch).not.toBeNull();
+    const digest = intentPrompt.slice(digestStart);
+    return { nCtx, budget: Number(budgetMatch![1]), digest, prompt: intentPrompt };
+  }
+
+  const small = await runAtNCtx(2048);
+  const large = await runAtNCtx(16384);
+
+  expect(large.budget).toBeGreaterThan(small.budget);
+  expect(countTokens(small.digest)).toBeLessThanOrEqual(small.budget);
+  expect(countTokens(large.digest)).toBeLessThanOrEqual(large.budget);
+  expect(small.digest).toContain('Omitted:');
+  expect(small.digest).toContain('archives/dynamic_bible/sections/001_opening.md');
+  expect(small.digest).not.toContain('ROOT_DUPLICATE_TEXT');
+  expect(large.digest).toContain('TIMELINE_FULL_PHASE');
+  expect(large.digest).not.toContain('ROOT_DUPLICATE_TEXT');
 }, 20000);
 
 it.each([
