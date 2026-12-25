@@ -5,3 +5,17 @@ When a deterministic `INDEX.md` section map already exists under `archives/<name
 Extract explicit POV, grammatical tense, tone, or prose-style rules stated in the Story Bible into `reader_taste.md`. If none are stated, leave `reader_taste.md` blank; do not invent preferences.
 
 Seed entities, exact H2 `## Invariants`, exact H2 `## Epoch: <id>` with exact H3 `### Showrunner` and `### Stage`, and `debts.yaml` entries with `entities: [...]` populated for facts and obligations already in force at the starting phase. Keep later-phase events and reveals in `archives/`.
+
+When `archives/<name>/sections/` exists, read the split section files listed in `INDEX.md` (including cast, setting/world, and the starting timeline phase) rather than `cat`ing the combined source file, which may truncate before later sections.
+
+`debts.yaml` uses this shape (an empty file is `debts: []`):
+```yaml
+debts:
+  - debt_id: example_debt_id
+    type: UNEXPLAINED_DEBT # or DEFERRED | FORWARD_PREREQUISITE
+    summary: Short factual description
+    entities:
+      - "[[entities/example.md]]"
+    status: OPEN # or DEFERRED | RESOLVED
+    created_unit: unit_00
+```

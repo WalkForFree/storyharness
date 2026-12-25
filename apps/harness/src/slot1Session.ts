@@ -19,6 +19,7 @@ import {
   runGit,
   writeTextNormalized,
 } from '@story-harness/repo';
+import { createPreload, derivePreloadBudget, fetchSlotCtx } from './preloadBudget.ts';
 import { loadPrompt } from './prompts.ts';
 import type { Slot2Service } from './slot2Service.ts';
 
@@ -119,7 +120,23 @@ function extractJsonPayload(raw: string): unknown {
   const trimmed = raw.trim();
   const fenced = trimmed.match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/i);
   const candidate = fenced ? fenced[1]!.trim() : trimmed;
-  return JSON.parse(candidate);
+  return JSON.parse(stripEchoedFooters(candidate));
+}
+
+/**
+ * Drops echoed `[meter: ...]` / `[Unit ... Approved ...]` footers that follow a complete
+ * JSON value. The cut is only made where the text before it parses, so the same markers
+ * inside JSON strings are left alone.
+ */
+function stripEchoedFooters(text: string): string {
+  for (const match of text.matchAll(/\[(?:meter:|Unit [^\]\n|]*Approved\b)/g)) {
+    const head = text.slice(0, match.index).trimEnd();
+    try {
+      JSON.parse(head);
+      return head;
+    } catch { /* marker is inside the JSON, or the prefix is not JSON */ }
+  }
+  return text;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -140,6 +157,11 @@ function parseBeatQueue(raw: string): BeatQueue {
       : payload.beats,
   };
   return BeatQueueSchema.parse(normalized);
+}
+
+export interface AuditRules {
+  world_constraints?: unknown;
+  narrative_profile?: unknown;
 }
 
 export interface Slot1SessionOptions {
@@ -610,6 +632,52 @@ export class Slot1Session {
   }
 
   /**
+   * Builds the audit's user message from disk, independent of this.messages. The beats,
+   * rules, and draft are always sent; canon files are added while they fit the slot.
+   */
+  private async buildAuditRequest(
+    unitId: string,
+    draft: string,
+    activeBeats: Beat[],
+    rules?: AuditRules
+  ): Promise<string> {
+    const { repoDir } = this.options;
+    const task = [
+      '### Active Beats',
+      JSON.stringify(activeBeats, null, 2),
+      ...(rules?.world_constraints !== undefined
+        ? ['', '### World Constraints', JSON.stringify(rules.world_constraints, null, 2)]
+        : []),
+      ...(rules?.narrative_profile !== undefined
+        ? ['', '### Narrative Profile', JSON.stringify(rules.narrative_profile, null, 2)]
+        : []),
+      '',
+      `### Unit "${unitId}" Prose`,
+      draft,
+    ].join('\n');
+
+    const slotCtx = Math.min(this.ctxLimit, await fetchSlotCtx(this.options.client));
+    const canon = createPreload(derivePreloadBudget(slotCtx, `${this.auditPrompt}\n${task}`));
+
+    const stage = expandDesk(repoDir, 'desk_stage.md');
+    if (stage.expandedText.trim()) {
+      canon.add(`### Stage Desk\n${stage.expandedText.trim()}`, 'Omitted: Stage Desk (exceeds token budget).');
+    }
+    const intentPath = path.join(repoDir, 'author_intent.md');
+    if (fs.existsSync(intentPath)) {
+      canon.add(`### Author Intent\n${readTextNormalized(intentPath).trim()}`, 'Omitted: author_intent.md (exceeds token budget).');
+    }
+    const staged = new Set(stage.items.map((item) => item.resolvedPointer));
+    for (const item of expandDesk(repoDir, 'desk_showrunner.md', this.options.deskShowrunnerBudget).items) {
+      if (item.pointer !== '(note)' && staged.has(item.resolvedPointer)) continue;
+      const label = item.pointer === '(note)' ? 'note' : item.resolvedPointer;
+      canon.add(`### Showrunner Canon ${label}\n${item.content}`, `Omitted: ${label} (exceeds token budget).`);
+    }
+
+    return [canon.text(), task].filter(Boolean).join('\n\n');
+  }
+
+  /**
    * Executes a single-pass ephemeral unit audit + Story Hook harvest without leaving
    * the raw audit prompt or patch diffs inside Slot 1's persistent messages[].
    */
@@ -617,20 +685,13 @@ export class Slot1Session {
     unitId: string,
     stagedOrLiveText: string,
     activeBeats: Beat[],
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    rules?: AuditRules
   ): Promise<{ verdict: AuditVerdict; timings?: LlamaTimings }> {
-    const ephemeralTurn: ChatMessage = {
-      role: 'user',
-      content: [
-        this.auditPrompt,
-        '',
-        '### Active Beats',
-        JSON.stringify(activeBeats, null, 2),
-        '',
-        `### Unit "${unitId}" Prose`,
-        stagedOrLiveText,
-      ].join('\n') + `\n${formatRuntimeMeter({ ctxTokens: this.estimateMessageTokens(), ctxLimit: this.ctxLimit, cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
-    };
+    const auditMessages: ChatMessage[] = [
+      { role: 'system', content: this.auditPrompt },
+      { role: 'user', content: await this.buildAuditRequest(unitId, stagedOrLiveText, activeBeats, rules) },
+    ];
 
     const res = await this.options.scheduler.run(
       { slotId: 2, priority: 'HIGH', signal },
@@ -642,7 +703,7 @@ export class Slot1Session {
           chat_template_kwargs: { enable_thinking: false },
           reasoning_budget_tokens: Number(process.env.SLOT1_AUDIT_REASONING_BUDGET_TOKENS ?? process.env.SLOT1_AUDIT_REASONING_BUDGET ?? 0),
           response_format: AUDIT_RESPONSE_FORMAT,
-          messages: [...this.messages, ephemeralTurn],
+          messages: auditMessages,
           signal: slotSignal,
           traceMeta: {
             storyId: path.basename(this.options.repoDir),

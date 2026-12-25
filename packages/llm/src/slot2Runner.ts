@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { gitHasHead, runGit, toPosixPath } from '@story-harness/repo';
 import {
   LlamaClient,
   type ChatMessage,
@@ -116,11 +115,6 @@ export interface Slot2RunResult {
   stepTimings: LlamaTimings[];
 }
 
-function isWorkingTreeDirty(repoDir: string): boolean {
-  const status = runGit(repoDir, ['status', '--porcelain', '-uall']);
-  return status.exitCode === 0 && status.stdout.trim().length > 0;
-}
-
 function normalizeToolArguments(argumentsText: string): string {
   try {
     const normalize = (value: unknown): unknown => {
@@ -147,55 +141,51 @@ function toolCallSignature(toolCall: ToolCall): string {
 const REPEAT_CALL_ERROR =
   'ERR [REPEAT_CALL]: You already ran this exact command and saw its output above. Proceed to edit files (or create missing entities like new characters) or finish now.';
 
+/** Archive paths a Slot 2 run owns; Slot 0 prose (units/, staged/) is never rolled back. */
+function listOwnedPaths(repoDir: string): string[] {
+  const found: string[] = [];
+  const visit = (rel: string) => {
+    let stat: fs.Stats;
+    try { stat = fs.lstatSync(path.join(repoDir, rel)); } catch { return; }
+    if (!stat.isDirectory()) found.push(rel);
+    else for (const name of fs.readdirSync(path.join(repoDir, rel))) visit(`${rel}/${name}`);
+  };
+  visit('entities');
+  for (const name of fs.readdirSync(repoDir)) {
+    if (name === 'debts.yaml' || name === 'turn_events.json' || /^desk_.*\.md$/.test(name)) visit(name);
+  }
+  return found;
+}
+
+type ArchiveSnapshot = Map<string, Buffer>;
+
+function snapshotArchive(repoDir: string): ArchiveSnapshot {
+  const snapshot: ArchiveSnapshot = new Map();
+  for (const rel of listOwnedPaths(repoDir)) {
+    const full = path.join(repoDir, rel);
+    if (fs.lstatSync(full).isFile()) snapshot.set(rel, fs.readFileSync(full));
+  }
+  return snapshot;
+}
+
 /**
- * Safely reverts reconciliation-owned changes while preserving Slot 0 prose in units/ and staged/.
+ * Puts owned files back to their state at the start of the run, including uncommitted
+ * work left by earlier phases, and removes files the run created.
  */
-export function revertDirtyArchiveChanges(repoDir: string): void {
-  const status = runGit(repoDir, ['status', '--porcelain', '-uall']);
-  if (status.exitCode !== 0 || status.stdout.trim().length === 0) {
-    return;
+function restoreArchive(repoDir: string, snapshot: ArchiveSnapshot): void {
+  // Remove additions (and symlinks) first so no restore writes through a new link.
+  for (const rel of listOwnedPaths(repoDir)) {
+    const full = path.join(repoDir, rel);
+    if (!snapshot.has(rel) || !fs.lstatSync(full).isFile()) fs.rmSync(full, { force: true });
   }
-
-  const untrackedToClean: string[] = [];
-  const ownedTracked: string[] = [];
-  for (const line of status.stdout.split('\n')) {
-    if (line.length < 4) continue;
-    const code = line.slice(0, 2);
-    let filePart = line.slice(3).trim();
-    if (filePart.startsWith('"') && filePart.endsWith('"')) {
-      filePart = filePart.slice(1, -1);
-    }
-    const renameIdx = filePart.indexOf(' -> ');
-    if (renameIdx >= 0) filePart = filePart.slice(renameIdx + 4);
-    const posix = toPosixPath(filePart);
-    if (code !== '??' && (posix.startsWith('entities/') || posix === 'debts.yaml' || /^desk_.*\.md$/.test(posix) || posix === 'turn_events.json')) ownedTracked.push(posix);
-
-    if (code === '??') {
-      if (
-        (posix.startsWith('entities/') && posix !== 'entities/INDEX.md') ||
-        posix === 'debts.yaml' || /^desk_.*\.md$/.test(posix) || posix === 'turn_events.json'
-      ) {
-        untrackedToClean.push(posix);
-      }
-    }
-  }
-
-  if (gitHasHead(repoDir)) {
-    const tracked = runGit(repoDir, ['ls-files', '--', 'entities/', 'debts.yaml', 'desk_showrunner.md', 'desk_stage.md', 'turn_events.json']);
-    const rollbackPaths = tracked.exitCode === 0
-      ? [...new Set([...ownedTracked, ...tracked.stdout.split('\n').map((item) => item.trim()).filter((item) => item && (item.startsWith('entities/') || item === 'debts.yaml' || /^desk_.*\.md$/.test(item) || item === 'turn_events.json'))])]
-      : ownedTracked;
-    if (rollbackPaths.length) {
-      const restored = runGit(repoDir, ['restore', '--source=HEAD', '--staged', '--worktree', '--', ...rollbackPaths]);
-      if (restored.exitCode !== 0) runGit(repoDir, ['checkout', '--', ...rollbackPaths]);
-    }
-  }
-
-  for (const rel of untrackedToClean) {
+  for (const [rel, content] of snapshot) {
     const full = path.join(repoDir, rel);
     if (fs.existsSync(full)) {
+      if (fs.statSync(full).isFile() && fs.readFileSync(full).equals(content)) continue;
       fs.rmSync(full, { recursive: true, force: true });
     }
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, content);
   }
 }
 
@@ -246,6 +236,7 @@ export class Slot2AgentRunner {
     let cachedTokens = 0;
     let lastTimings: LlamaTimings | undefined;
     let previousStepToolCalls = new Set<string>();
+    const snapshot = revertOnFailure ? snapshotArchive(this.options.repoDir) : undefined;
 
     try {
       for (let step = 1; step <= maxSteps; step++) {
@@ -361,9 +352,7 @@ export class Slot2AgentRunner {
       throw new Slot2LimitError({ reason: 'max_steps', stepsUsed: maxSteps, maxSteps, elapsedMs: performance.now() - startedAt, maxDurationMs });
     } catch (err) {
       const preserveLimitedEdits = err instanceof Slot2LimitError && (req.preserveChangesOnLimit ?? this.options.preserveChangesOnLimit) === true;
-      if (revertOnFailure && !preserveLimitedEdits && isWorkingTreeDirty(this.options.repoDir)) {
-        revertDirtyArchiveChanges(this.options.repoDir);
-      }
+      if (snapshot && !preserveLimitedEdits) restoreArchive(this.options.repoDir, snapshot);
       throw err;
     }
   }

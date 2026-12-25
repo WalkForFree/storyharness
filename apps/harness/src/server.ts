@@ -178,15 +178,16 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
   const profilesDir = path.resolve(opts.profilesDir ?? path.dirname(defaultProfilePath));
   let activeProfileFile = opts.activeProfileFile ?? (opts.profilesDir ? `${modelProfile.name ?? 'gemma4_26b'}.yaml` : path.basename(defaultProfilePath));
   const scheduler = opts.scheduler ?? new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2 = new Slot2Service({ client, scheduler, stateDir });
+  const slot2 = new Slot2Service({ client, scheduler, stateDir, compactionWarnRatio: modelProfile.ratios.compaction_warn_ratio });
   const createSessionZero = (profile: ModelProfile) => new SessionZeroService({
     client,
     scheduler,
-    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps }),
+    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio }),
     includeLayoutExamples: profile.include_layout_examples,
     stateDir,
     onTrace: traceLogger.record,
     fallbackNCtx: profile.safety.fallback_n_ctx,
+    compactionWarnRatio: profile.ratios.compaction_warn_ratio,
   });
   let sessionZero = createSessionZero(modelProfile);
   const stories = new Map<string, StoryRuntime>();

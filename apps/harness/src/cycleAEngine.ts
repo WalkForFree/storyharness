@@ -183,8 +183,9 @@ export class CycleAEngine {
 
   private consumeCompletedBeats(completedIds: string[]): void {
     if (!this.activeBeatQueue) return;
-    if (completedIds.length === 0) {
-      // At minimum advance the first beat if the unit delivered prose
+    const queued = new Set(this.activeBeatQueue.beats.map((b) => b.beat_id));
+    if (!completedIds.some((id) => queued.has(id))) {
+      // At minimum advance the first beat (the one Slot 0 wrote) if the unit delivered prose
       this.activeBeatQueue.beats.shift();
       return;
     }
@@ -234,7 +235,7 @@ export class CycleAEngine {
     opts.onStatus?.('Slot 0 writing the scene…');
     const gen = await slot0.generateUnit({
       repoDir,
-      activeBeats: this.activeBeatQueue.beats,
+      activeBeats: this.activeBeatQueue.beats.slice(0, 1),
       canonLocks: this.activeBeatQueue.canon_locks,
       strand,
       externalInput: opts.externalInput,
@@ -249,8 +250,9 @@ export class CycleAEngine {
     const auditRes = await slot1.auditAndHarvest(
       unitId,
       gen.text,
-      this.activeBeatQueue.beats,
-      opts.signal
+      this.activeBeatQueue.beats.slice(0, 1),
+      opts.signal,
+      { world_constraints: opts.worldConstraints }
     );
     const finalProse = applyAuditPatches(gen.text, auditRes.verdict);
     this.consumeCompletedBeats(auditRes.verdict.completed_beats);
@@ -354,8 +356,9 @@ export class CycleAEngine {
       const auditRes = await slot1.auditAndHarvest(
         parsed.unitId,
         parsed.body,
-        this.activeBeatQueue.beats,
-        opts.signal
+        this.activeBeatQueue.beats.slice(0, 1),
+        opts.signal,
+        { world_constraints: opts.worldConstraints }
       );
       const recoveredText = applyAuditPatches(parsed.body, auditRes.verdict).trim();
       if (recoveredText !== parsed.body.trim()) {
@@ -402,7 +405,7 @@ export class CycleAEngine {
 
     const gen = await slot0.generateUnit({
       repoDir,
-      activeBeats: this.activeBeatQueue.beats,
+      activeBeats: this.activeBeatQueue.beats.slice(0, 1),
       canonLocks: this.activeBeatQueue.canon_locks,
       strand,
       externalInput: opts.externalInput,
@@ -426,8 +429,9 @@ export class CycleAEngine {
     const auditRes = await slot1.auditAndHarvest(
       unitId,
       gen.text,
-      this.activeBeatQueue.beats,
-      opts.signal
+      this.activeBeatQueue.beats.slice(0, 1),
+      opts.signal,
+      { world_constraints: opts.worldConstraints }
     );
 
     let finalProse = gen.text;

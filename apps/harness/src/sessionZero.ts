@@ -21,6 +21,14 @@ import {
 } from '@story-harness/repo';
 import type { NarrativeProfile } from '@story-harness/shared';
 import type { GenesisStep, GenesisStepStatus } from '@story-harness/shared';
+import {
+  createPreload,
+  DEFAULT_COMPACTION_WARN_RATIO,
+  derivePreloadBudget,
+  fetchSlotCtx,
+  preloadFileBlock,
+  preloadOmission,
+} from './preloadBudget.ts';
 import { loadPrompt } from './prompts.ts';
 import type { IngestArchiveInput, Slot2Service } from './slot2Service.ts';
 
@@ -32,6 +40,7 @@ export interface SessionZeroOptions {
   includeLayoutExamples?: boolean;
   stateDir?: string;
   fallbackNCtx?: number;
+  compactionWarnRatio?: number;
   onTrace?: (event: LlmTraceEvent) => void;
 }
 
@@ -287,14 +296,7 @@ export class SessionZeroService {
         }
       }
       if (ignition.intent_done !== true) {
-        const props = await this.options.client.fetchProps(
-          this.options.fallbackNCtx ?? 24576,
-          input.signal
-        );
-        const slotCtx = Math.max(
-          1024,
-          Math.floor(props.nCtx / Math.max(1, Math.floor(props.totalSlots)))
-        );
+        const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, input.signal);
         const intentPrompt = loadPrompt('slot1_author_intent', this.options.promptsDir);
         const fixedInputText = [
           intentPrompt,
@@ -302,11 +304,7 @@ export class SessionZeroService {
           archiveSummary ? `Concise Seed Archive Summary:\n${archiveSummary}` : '',
           'On-Disk Canon Digest:',
         ].filter(Boolean).join('\n');
-        const outputHeadroom = Math.min(2048, Math.max(512, Math.floor(slotCtx * 0.15)));
-        const canonDigestBudget = Math.max(
-          256,
-          slotCtx - countTokens(fixedInputText) - outputHeadroom
-        );
+        const canonDigestBudget = Math.max(256, derivePreloadBudget(slotCtx, fixedInputText));
         const canonDigest = buildCanonDigest(
           repoDir,
           starterArchiveDir,
@@ -372,33 +370,48 @@ export class SessionZeroService {
       }
 
       // 2. Slot 2 creates starter entities/*.md and populates desk_showrunner.md & desk_stage.md
+      const runnerSystemPrompt = `${this.slot2AssistantPrompt}\n\n${this.genesisPrompt}`;
       const runner = new Slot2AgentRunner({
         client: this.options.client,
         scheduler: this.options.scheduler,
         repoDir,
-        systemPrompt: `${this.slot2AssistantPrompt}\n\n${this.genesisPrompt}`,
+        systemPrompt: runnerSystemPrompt,
         priority: 'NORMAL',
         revertOnFailure: true,
       });
 
       if (ignition.bootstrap_done !== true) {
         input.onCheckpoint?.('entities', 'running');
+        const snapshot = this.options.slot2Service.buildFreshSnapshot(repoDir);
+        const taskLines = [
+          'Bootstrap starter entities/*.md and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
+          'Respect each existing opening Epoch name from ingestion (for example ## Epoch: Opening or ## Epoch: main). Do not add a mismatched ## Epoch: main; use an existing opening epoch, and use main only for a new entity with no established epoch.',
+          'Every active core entity must have a concrete ### Stage subsection in its opening epoch covering visible appearance, voice/speech habits, current phase stance, and immediate boundaries. Keep secrets and non-visible facts in ### Showrunner.',
+          'desk_stage.md must link the active opening cast, not only world/setting entities, with both [[entities/<slug>.md#Invariants]] and [[entities/<slug>.md#<epoch>/Stage]] pointers.',
+          'Preserve existing valid canon and populate each standing debts.yaml debt/bargain already in force at the starting phase with entities: [...] using valid entity slugs.',
+          'If reader_taste.md is missing or empty, extract explicit tone, POV, tense, or prose-style rules stated in the premise or Story Bible; do not invent preferences if none are stated.',
+          ...(starterArchiveIndexPath ? [
+            `Include a relevant Story Bible archive pointer in desk_showrunner.md, such as [[${starterArchiveIndexPath}]] and a timeline section pointer when one exists. Actual archive directory: ${starterArchiveDir}.`,
+          ] : []),
+          'When entities/*.md already exist on disk, inspect them and patch them in place with str_replace, preserving existing invariants, epochs, aliases, and traits. Do NOT overwrite an existing entity file with `cat >`.',
+          'Only create files or sections that are actually missing (such as ### Stage, desk_showrunner.md or desk_stage.md pointers, or a missing core entity like the setting/world).',
+          'Never `touch` or overwrite existing files under archives/; check the Archives listing in the snapshot first.',
+          'Do NOT run git commit.',
+          '',
+          authorIntent,
+        ];
+        const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx);
+        const preload = buildBootstrapPreload(
+          repoDir,
+          derivePreloadBudget(
+            slotCtx,
+            [runnerSystemPrompt, snapshot, ...taskLines].join('\n'),
+            this.options.compactionWarnRatio ?? DEFAULT_COMPACTION_WARN_RATIO
+          )
+        );
         await runner.run({
-          freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
-          task: [
-            'Bootstrap starter entities/*.md and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
-            'Respect each existing opening Epoch name from ingestion (for example ## Epoch: Opening or ## Epoch: main). Do not add a mismatched ## Epoch: main; use an existing opening epoch, and use main only for a new entity with no established epoch.',
-            'Every active core entity must have a concrete ### Stage subsection in its opening epoch covering visible appearance, voice/speech habits, current phase stance, and immediate boundaries. Keep secrets and non-visible facts in ### Showrunner.',
-            'desk_stage.md must link the active opening cast, not only world/setting entities, with both [[entities/<slug>.md#Invariants]] and [[entities/<slug>.md#<epoch>/Stage]] pointers.',
-            'Preserve existing valid canon and populate each standing debts.yaml debt/bargain already in force at the starting phase with entities: [...] using valid entity slugs.',
-            'If reader_taste.md is missing or empty, extract explicit tone, POV, tense, or prose-style rules stated in the premise or Story Bible; do not invent preferences if none are stated.',
-            ...(starterArchiveIndexPath ? [
-              `Include a relevant Story Bible archive pointer in desk_showrunner.md, such as [[${starterArchiveIndexPath}]] and a timeline section pointer when one exists. Actual archive directory: ${starterArchiveDir}.`,
-            ] : []),
-            'Do NOT run git commit.',
-            '',
-            authorIntent,
-          ].join('\n'),
+          freshSnapshot: snapshot,
+          task: [...taskLines, ...(preload ? ['', preload] : [])].join('\n'),
           signal: input.signal,
           onProgress: input.onProgress,
           traceMeta: {
@@ -637,6 +650,31 @@ function buildCanonDigest(
   if (openingSections.length === 0) blocks.push('(no matching opening section found)');
 
   return blocks.join('\n\n').trim();
+}
+
+/** Existing entities (so bootstrap patches rather than overwrites) and archive indexes. */
+function buildBootstrapPreload(repoDir: string, budgetTokens: number): string {
+  const entityDir = path.join(repoDir, 'entities');
+  const entityFiles = fs.existsSync(entityDir)
+    ? fs.readdirSync(entityDir)
+      .filter((name) => /\.md$/i.test(name) && name.toLowerCase() !== 'index.md')
+      .sort((a, b) => a.localeCompare(b))
+      .map((name) => `entities/${name}`)
+    : [];
+  const indexFiles = listArchiveDirs(repoDir, '')
+    .map((dir) => `${dir}/INDEX.md`)
+    .filter((file) => fs.existsSync(path.join(repoDir, file)));
+  const files = [...entityFiles, ...indexFiles];
+  if (files.length === 0) return '';
+
+  const preload = createPreload(budgetTokens);
+  for (const file of files) {
+    preload.add(
+      preloadFileBlock(file, readTextNormalized(path.join(repoDir, file))),
+      entityFiles.includes(file) ? `${preloadOmission(file)} Do so before editing it.` : preloadOmission(file)
+    );
+  }
+  return ['### Preloaded Files (current on-disk contents)', preload.text()].join('\n\n');
 }
 
 function listArchiveDirs(repoDir: string, preferredDir: string): string[] {

@@ -19,6 +19,14 @@ import {
   toPosixPath,
   writeTextNormalized,
 } from '@story-harness/repo';
+import {
+  createPreload,
+  DEFAULT_COMPACTION_WARN_RATIO,
+  derivePreloadBudget,
+  fetchSlotCtx,
+  preloadFileBlock,
+  preloadOmission,
+} from './preloadBudget.ts';
 import { loadPrompt } from './prompts.ts';
 
 export interface Slot2ServiceOptions {
@@ -30,6 +38,8 @@ export interface Slot2ServiceOptions {
   toolTimeoutMs?: number;
   reasoningBudget?: number;
   stateDir?: string;
+  /** Profile compaction_warn_ratio; bounds how much is preloaded into tool loops. */
+  compactionWarnRatio?: number;
 }
 
 export interface ConsultAssistantInput {
@@ -217,6 +227,36 @@ function getLatestNumericUnit(repoDir: string): number {
   return maxNum;
 }
 
+/** Deterministic path-only listing of archives/; never reads archive prose. */
+function formatArchiveListing(repoDir: string): string[] {
+  const root = path.join(repoDir, 'archives');
+  const entriesOf = (dir: string) => fs.readdirSync(dir, { withFileTypes: true })
+    .filter((entry) => !entry.name.startsWith('.'))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  if (!fs.existsSync(root)) return ['(none)'];
+
+  const lines: string[] = [];
+  for (const entry of entriesOf(root)) {
+    const rel = `archives/${entry.name}`;
+    if (!entry.isDirectory()) {
+      lines.push(`- ${rel}`);
+      continue;
+    }
+    lines.push(`- ${rel}/`);
+    const children = entriesOf(path.join(root, entry.name));
+    for (const child of children) {
+      if (!child.isDirectory() && /\.(md|txt)$/i.test(child.name)) lines.push(`  - ${rel}/${child.name}`);
+      else if (child.isDirectory() && child.name !== 'sections') lines.push(`  - ${rel}/${child.name}/`);
+    }
+    const hasSections = children.some((child) => child.isDirectory() && child.name === 'sections');
+    const sectionCount = hasSections
+      ? entriesOf(path.join(root, entry.name, 'sections')).filter((file) => file.isFile() && /\.md$/i.test(file.name)).length
+      : 0;
+    lines.push(hasSections ? `  - ${rel}/sections/ (${sectionCount} .md files)` : '  - sections/: none');
+  }
+  return lines.length > 0 ? lines : ['(none)'];
+}
+
 function capBriefWords(text: string, maxWords = 150): string {
   const trimmed = text.trim();
   if (!trimmed) return 'Unestablished in canon';
@@ -292,7 +332,7 @@ export class Slot2Service {
 
   /**
    * Builds the fresh per-request archive snapshot for Slot 2:
-   * entities/INDEX.md + expanded desk sizes + active debts (with [STALE >8u] flags).
+   * entities/INDEX.md + archives/ path listing + expanded desk sizes + active debts (with [STALE >8u] flags).
    */
   buildFreshSnapshot(repoDir: string): string {
     const indexPath = path.join(repoDir, 'entities', 'INDEX.md');
@@ -345,6 +385,9 @@ export class Slot2Service {
       '## Archive Snapshot',
       '### Entity Index',
       indexContent,
+      '',
+      '### Archives',
+      ...formatArchiveListing(repoDir),
       '',
       '### Desk Budgets',
       formatDeskBlock('desk_showrunner.md', showrunnerRaw, showrunner),
@@ -404,6 +447,46 @@ export class Slot2Service {
   }
 
   /**
+   * Preloads the files reconciliation always needs, in priority order: the unit,
+   * debts.yaml, then entities linked from the desks while they fit the slot budget.
+   */
+  private async buildReconcilePreload(
+    repoDir: string,
+    input: ReconcileAndCurateInput,
+    fixedText: string
+  ): Promise<string> {
+    const slotCtx = await fetchSlotCtx(this.options.client);
+    const preload = createPreload(derivePreloadBudget(slotCtx, fixedText, this.options.compactionWarnRatio ?? DEFAULT_COMPACTION_WARN_RATIO));
+    const addFile = (rel: string) => {
+      const full = path.join(repoDir, rel);
+      if (!fs.existsSync(full)) return false;
+      preload.add(preloadFileBlock(rel, readTextNormalized(full)), preloadOmission(rel));
+      return true;
+    };
+
+    // The unit is the subject of the run: leaving it out would only cost a `cat` step.
+    const unitRel = toPosixPath(input.unitPath);
+    const unitFile = path.join(repoDir, unitRel);
+    preload.require(fs.existsSync(unitFile)
+      ? preloadFileBlock(unitRel, readTextNormalized(unitFile))
+      : `Unit Prose Reference:\n${input.unitText}`);
+    addFile('debts.yaml');
+
+    const linkedEntities = new Set(
+      ['desk_stage.md', 'desk_showrunner.md'].flatMap((desk) =>
+        expandDesk(repoDir, desk).items.flatMap((item) => {
+          const match = item.resolvedPointer.match(/\[\[(entities\/[^#\]|]+)/);
+          if (!match) return [];
+          return [match[1]!.endsWith('.md') ? match[1]! : `${match[1]!}.md`];
+        })
+      )
+    );
+    for (const rel of linkedEntities) addFile(rel);
+
+    return ['### Preloaded Files (current on-disk contents)', preload.text()].join('\n\n');
+  }
+
+  /**
    * Reconciles unit frontmatter, material-delta entity/debt updates, and desk pointers via Slot 2,
    * then deterministically runs commitUnit(repoDir, unitId) with a 1-step lint repair retry.
    */
@@ -441,7 +524,7 @@ export class Slot2Service {
       ? `Qualitative external signals for turn_events.json:\n${JSON.stringify(input.externalSignals, null, 2)}`
       : 'No external engine signals were supplied; do not create or update turn_events.json for this unit.';
 
-    const task = [
+    const taskLines = [
       `Reconcile committed-ready unit "${input.unitId}" at "${toPosixPath(input.unitPath)}".`,
       'The harness has already written the complete Slot 0 prose body to this unit file. Preserve the body exactly; replace only the YAML frontmatter meaning: PENDING with a concise causal meaning.',
       materialGuidance,
@@ -449,13 +532,17 @@ export class Slot2Service {
       hookSection,
       'Ensure the unit file has valid YAML frontmatter (strand, optional relation/time_label, causal meaning) and NO manual tags/entities arrays.',
       'Do NOT run git commit or git tag; leave clean edited files in the working tree.',
+    ];
+
+    const snapshot = this.buildFreshSnapshot(repoDir);
+    const task = [
+      ...taskLines,
       '',
-      'Unit Prose Reference:',
-      input.unitText,
+      await this.buildReconcilePreload(repoDir, input, [this.systemPrompt, snapshot, ...taskLines].join('\n')),
     ].join('\n');
 
     const res = await runner.run({
-      freshSnapshot: this.buildFreshSnapshot(repoDir),
+      freshSnapshot: snapshot,
       task,
       signal: input.signal,
       traceMeta: {
@@ -639,9 +726,6 @@ export class Slot2Service {
     input.signal?.throwIfAborted();
     input.onPhase?.('splitting_bible');
     const markdownSections = splitLongMarkdownArchive(archiveDir);
-    const deterministicIndex = markdownSections.length > 0
-      ? readTextNormalized(path.join(archiveDir, 'INDEX.md')).trim()
-      : '';
     const runner = new Slot2AgentRunner({
       client: this.options.client,
       scheduler: this.options.scheduler,
@@ -665,26 +749,41 @@ export class Slot2Service {
       const entityDir = path.join(repoDir, 'entities');
       const hasExistingEntities = fs.existsSync(entityDir)
         && fs.readdirSync(entityDir).some((name) => name.toLowerCase().endsWith('.md') && name.toLowerCase() !== 'index.md');
+      const snapshot = this.buildFreshSnapshot(repoDir);
+      const taskLines = [
+        ...(input.resumePartial && hasExistingEntities ? [
+          'This ingestion was previously paused before completion. Inspect existing files in entities/ and finish only what is still missing or incomplete; preserve completed work and do not redo it.',
+        ] : []),
+        `An external archive was placed in "${archiveRelDir}/".`,
+        ...(markdownSections.length > 0 ? [
+          'A deterministic INDEX.md section map has already been generated. Preserve its section links and line counts; do not replace the TOC with a whole-bible summary.',
+          'Keep the full source bible preserved under archives/ as searchable canon. Do not transcribe or summarize it all into entities/; use targeted rg and section reads for opening-unit facts only.',
+          'Seed active cast and facts directly involved in the starting phase, the primary opening setting and immediately relevant rule, and explicit standing hooks in debts.yaml. Leave later cast, factions, history, and lore in archives/ until they enter play.',
+        ] : [
+          `Create "${archiveRelDir}/INDEX.md" as a concise navigation aid, not a whole-archive synopsis; bootstrap only opening-unit seed entities in "entities/" if appropriate.`,
+        ]),
+        ...(input.type === 'md' ? [
+          loadPrompt('genesis_bible_policy', this.options.promptsDir),
+        ] : []),
+        'Do NOT run git commit.',
+      ];
+
+      const indexRel = `${archiveRelDir}/INDEX.md`;
+      const indexFile = path.join(archiveDir, 'INDEX.md');
+      if (fs.existsSync(indexFile)) {
+        const slotCtx = await fetchSlotCtx(this.options.client);
+        const preload = createPreload(derivePreloadBudget(
+          slotCtx,
+          [this.systemPrompt, snapshot, ...taskLines].join('\n'),
+          this.options.compactionWarnRatio ?? DEFAULT_COMPACTION_WARN_RATIO
+        ));
+        preload.add(preloadFileBlock(indexRel, readTextNormalized(indexFile)), preloadOmission(indexRel));
+        taskLines.push('', preload.text());
+      }
+
       res = await runner.run({
-        freshSnapshot: this.buildFreshSnapshot(repoDir),
-        task: [
-          ...(input.resumePartial && hasExistingEntities ? [
-            'This ingestion was previously paused before completion. Inspect existing files in entities/ and finish only what is still missing or incomplete; preserve completed work and do not redo it.',
-          ] : []),
-          `An external archive was placed in "${archiveRelDir}/".`,
-          ...(markdownSections.length > 0 ? [
-            'A deterministic INDEX.md section map has already been generated. Preserve its section links and line counts; do not replace the TOC with a whole-bible summary.',
-            `Section TOC:\n${deterministicIndex}`,
-            'Keep the full source bible preserved under archives/ as searchable canon. Do not transcribe or summarize it all into entities/; use targeted rg and section reads for opening-unit facts only.',
-            'Seed active cast and facts directly involved in the starting phase, the primary opening setting and immediately relevant rule, and explicit standing hooks in debts.yaml. Leave later cast, factions, history, and lore in archives/ until they enter play.',
-          ] : [
-            `Create "${archiveRelDir}/INDEX.md" as a concise navigation aid, not a whole-archive synopsis; bootstrap only opening-unit seed entities in "entities/" if appropriate.`,
-          ]),
-          ...(input.type === 'md' ? [
-            loadPrompt('genesis_bible_policy', this.options.promptsDir),
-          ] : []),
-          'Do NOT run git commit.',
-        ].join('\n'),
+        freshSnapshot: snapshot,
+        task: taskLines.join('\n'),
         ...(markdownSections.length > 0 ? { maxOutputLines: 250, maxOutputChars: 10_000 } : {}),
         ...(input.ingestMaxSteps !== undefined ? { maxSteps: input.ingestMaxSteps } : {}),
         preserveChangesOnLimit: true,
