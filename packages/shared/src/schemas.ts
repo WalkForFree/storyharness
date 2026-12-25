@@ -41,6 +41,8 @@ export const EntityFrontmatterSchema = z
     links: z.array(z.string().min(1)).optional(),
     distinct_from: z.array(z.string().min(1)).optional(),
     merged_into: z.string().min(1).optional(),
+    /** Backlink to the authoritative archive section, e.g. "[[archives/bible/sections/cast.md]]". */
+    source: z.string().optional(),
   })
   .superRefine((val, ctx) => {
     if (!val.merged_into && !val.kind) {
@@ -101,9 +103,12 @@ export const ModelProfileSchema = z.object({
   reasoning: z
     .object({
       slot0_enable_thinking: z.boolean().default(false),
-      slot1_tool_budget_tokens: z.number().int().nonnegative().default(128),
+      // Budgets: -1 = unrestricted, 0 = off, > 0 = capped.
+      slot0_thinking_budget_tokens: z.number().int().min(-1).optional(),
+      slot1_tool_budget_tokens: z.number().int().min(-1).default(128),
       slot1_non_tool_enable_thinking: z.boolean().default(false),
-      slot2_tool_budget_tokens: z.number().int().nonnegative().default(128),
+      slot1_non_tool_thinking_budget_tokens: z.number().int().min(-1).optional(),
+      slot2_tool_budget_tokens: z.number().int().min(-1).default(128),
       budget_message: z.string().default('\n\nI have enough to act now.\n'),
     })
     .default({}),
@@ -134,6 +139,14 @@ export const ModelProfileSchema = z.object({
     .default({}),
 });
 export type ModelProfile = z.infer<typeof ModelProfileSchema>;
+
+/**
+ * Effective budget for a slot with an on/off switch: the switch wins when off; when on,
+ * an unset budget means unrestricted (-1).
+ */
+export function resolveThinkingBudget(enabled: boolean, budget?: number): number {
+  return enabled ? budget ?? -1 : 0;
+}
 
 export interface DerivedContextBudgets {
   nCtx: number;

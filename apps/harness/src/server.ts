@@ -4,7 +4,7 @@ import YAML from 'yaml';
 import { ZodError } from 'zod';
 import { LlamaClient, LlamaError, runtimeContextLimit, Slot2LimitError, SlotScheduler, type LlamaTelemetryEvent } from '@story-harness/llm';
 import { expandDesk, listMarkdownFiles, loadDebts, loadEntities, loadUnits, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
-import { deriveContextBudgets, NarrativeProfileSchema, TurnRequestSchema, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
+import { deriveContextBudgets, NarrativeProfileSchema, resolveThinkingBudget, TurnRequestSchema, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
 import { CycleAEngine } from './cycleAEngine.ts';
 import { CycleBEngine } from './cycleBEngine.ts';
 import { FreehandEngine } from './freehandEngine.ts';
@@ -32,12 +32,20 @@ export function deriveStoryEngineOptions(profile: ModelProfile) {
       samplers: profile.samplers,
       compactionWarnTokens: budgets.compactionWarnTokens,
       enableThinking: profile.reasoning.slot0_enable_thinking,
+      thinkingBudgetTokens: resolveThinkingBudget(profile.reasoning.slot0_enable_thinking, profile.reasoning.slot0_thinking_budget_tokens),
+      budgetMessage: profile.reasoning.budget_message,
     },
     slot1: {
       ctxLimit: budgets.slotCtx,
       deskShowrunnerBudget: budgets.deskShowrunnerTokens,
       toolBudgetTokens: profile.reasoning.slot1_tool_budget_tokens,
+      nonToolBudgetTokens: resolveThinkingBudget(profile.reasoning.slot1_non_tool_enable_thinking, profile.reasoning.slot1_non_tool_thinking_budget_tokens),
+      budgetMessage: profile.reasoning.budget_message,
       compactionWarnTokens: budgets.compactionWarnTokens,
+    },
+    slot2: {
+      reasoningBudget: profile.reasoning.slot2_tool_budget_tokens,
+      reasoningBudgetMessage: profile.reasoning.budget_message,
     },
   };
 }
@@ -200,18 +208,17 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
   const profilesDir = path.resolve(opts.profilesDir ?? path.dirname(defaultProfilePath));
   let activeProfileFile = opts.activeProfileFile ?? (opts.profilesDir ? `${modelProfile.name ?? 'gemma4_26b'}.yaml` : path.basename(defaultProfilePath));
   const scheduler = opts.scheduler ?? new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2 = new Slot2Service({ client, scheduler, stateDir, compactionWarnRatio: modelProfile.ratios.compaction_warn_ratio, fallbackNCtx: modelProfile.safety.fallback_n_ctx });
   const createSessionZero = (profile: ModelProfile) => new SessionZeroService({
     client,
     scheduler,
-    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio, fallbackNCtx: profile.safety.fallback_n_ctx }),
+    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio, fallbackNCtx: profile.safety.fallback_n_ctx, ...deriveStoryEngineOptions(profile).slot2 }),
     includeLayoutExamples: profile.include_layout_examples,
     stateDir,
     onTrace: traceLogger.record,
     fallbackNCtx: profile.safety.fallback_n_ctx,
     compactionWarnRatio: profile.ratios.compaction_warn_ratio,
     maxSteps: profile.safety.safety_max_steps,
-    reasoningBudget: profile.reasoning.slot2_tool_budget_tokens,
+    ...deriveStoryEngineOptions(profile).slot2,
   });
   let sessionZero = createSessionZero(modelProfile);
   const stories = new Map<string, StoryRuntime>();
@@ -223,6 +230,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     const repoDir = manager.storyDir(id);
     if (!manager.exists(id)) throw new HarnessHttpError(404, 'NOT_FOUND', `Story ${id} was not found.`);
     const engineOptions = deriveStoryEngineOptions(modelProfile);
+    const slot2 = new Slot2Service({ client, scheduler, stateDir, compactionWarnRatio: modelProfile.ratios.compaction_warn_ratio, fallbackNCtx: modelProfile.safety.fallback_n_ctx, ...engineOptions.slot2 });
     const slot0 = new Slot0Writer({ client, scheduler, stateDir, storyId: id, ...engineOptions.slot0 });
     const slot1 = new Slot1Session({
       client,

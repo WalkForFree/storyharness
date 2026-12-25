@@ -37,8 +37,11 @@ describe('profile wiring', () => {
       samplers: { dry_multiplier: 0.6, min_p: 0.05, repeat_penalty: 1.05 },
       compactionWarnTokens: 6144,
       enableThinking: false,
+      thinkingBudgetTokens: 0,
+      budgetMessage: '\n\nI have enough to act now.\n',
     });
-    expect(options.slot1).toEqual({ ctxLimit: 8192, deskShowrunnerBudget: 1228, toolBudgetTokens: 640, compactionWarnTokens: 6144 });
+    expect(options.slot1).toEqual({ ctxLimit: 8192, deskShowrunnerBudget: 1228, toolBudgetTokens: 896, nonToolBudgetTokens: 0, budgetMessage: '\n\nI have enough to act now.\n', compactionWarnTokens: 6144 });
+    expect(options.slot2).toEqual({ reasoningBudget: 384, reasoningBudgetMessage: '\n\nI have enough to act now.\n' });
   });
 
   test('a turn through the server sends the profile sampler and tool budget', async () => {
@@ -52,7 +55,7 @@ describe('profile wiring', () => {
       server.stop(true);
     }
     const planning = mock.requests.find((r) => r.slotId === 1 && r.pathname === '/v1/chat/completions');
-    expect(planning?.body?.reasoning_budget_tokens).toBe(640);
+    expect(planning?.body?.reasoning_budget_tokens).toBe(896);
     const prose = mock.requests.find((r) => r.slotId === 0 && r.pathname === '/completion');
     expect(prose?.body?.dry_multiplier).toBe(0.6);
   });

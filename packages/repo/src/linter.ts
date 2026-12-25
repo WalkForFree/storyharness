@@ -579,6 +579,20 @@ export function lintRepo(repoDir: string, options: LintRepoOptions = {}): LintRe
     }
   }
 
+  // desk_stage.md is what Slot 0 sees, so Showrunner-only sections must not be linked there.
+  for (const file of mdFilesToScan.filter((f) => f.rel === 'desk_stage.md')) {
+    for (const link of extractAllWikilinks(file.content)) {
+      if (/#[^|]*\/showrunner\s*(?:\||$)/i.test(link.target)) {
+        addWarning(
+          'DESK_STAGE_SHOWRUNNER_LEAK',
+          `desk_stage.md:${link.line}: "[[${link.target}]]" exposes Showrunner-only notes to Slot 0; link #Invariants or #<epoch>/Stage instead.`,
+          'desk_stage.md',
+          link.line
+        );
+      }
+    }
+  }
+
   // Also validate entity frontmatter `links:` entries
   for (const [slug, entity] of entities) {
     for (const fmLink of entity.frontmatter.links ?? []) {

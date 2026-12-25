@@ -47,6 +47,7 @@ export interface SessionZeroOptions {
   maxSteps?: number;
   maxDurationMs?: number;
   reasoningBudget?: number;
+  reasoningBudgetMessage?: string;
   onTrace?: (event: LlmTraceEvent) => void;
 }
 
@@ -384,6 +385,7 @@ export class SessionZeroService {
         maxSteps: this.options.maxSteps,
         maxDurationMs: this.options.maxDurationMs,
         reasoningBudget: this.options.reasoningBudget,
+        reasoningBudgetMessage: this.options.reasoningBudgetMessage,
       });
 
       if (ignition.bootstrap_done !== true) {
@@ -393,6 +395,7 @@ export class SessionZeroService {
           'Bootstrap starter entities/*.md and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
           'Respect each existing opening Epoch name from ingestion (for example ## Epoch: Opening or ## Epoch: main). Do not add a mismatched ## Epoch: main; use an existing opening epoch, and use main only for a new entity with no established epoch.',
           'Every active core entity must have a concrete ### Stage subsection in its opening epoch covering visible appearance, voice/speech habits, current phase stance, and immediate boundaries. Keep secrets and non-visible facts in ### Showrunner.',
+          'Check that unmet or off-stage characters are not on desk_stage.md (or are labeled OFF-STAGE), and follow each entity\'s source: backlink when its summary lacks a detail you need.',
           'desk_stage.md must link the active opening cast, not only world/setting entities, with both [[entities/<slug>.md#Invariants]] and [[entities/<slug>.md#<epoch>/Stage]] pointers.',
           'Preserve existing valid canon and populate each standing debts.yaml debt/bargain already in force at the starting phase with entities: [...] using valid entity slugs.',
           'If reader_taste.md is missing or empty, extract explicit tone, POV, tense, or prose-style rules stated in the premise or Story Bible; do not invent preferences if none are stated.',

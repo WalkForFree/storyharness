@@ -8,6 +8,7 @@ import {
   type LlamaTimings,
   runtimeContextLimit,
 } from '@story-harness/llm';
+import { resolveThinkingBudget } from '@story-harness/shared';
 import {
   countTokens,
   diffDeskItems,
@@ -51,6 +52,9 @@ export interface Slot0WriterOptions {
   samplers?: Slot0Samplers;
   /** Leave thinking enabled on scene generation (default: suppressed). */
   enableThinking?: boolean;
+  /** Used when thinking is enabled: -1 (default) unrestricted, 0 off, > 0 capped. */
+  thinkingBudgetTokens?: number;
+  budgetMessage?: string;
 }
 
 export interface Slot0StandingSet {
@@ -389,13 +393,16 @@ export class Slot0Writer {
     ];
     const samplers = { ...this.defaultSamplers, ...(input.samplersOverride ?? {}) };
     const textFilter = new ThinkingMarkupFilter(input.onToken);
+    const thinkingBudget = resolveThinkingBudget(this.options.enableThinking ?? false, this.options.thinkingBudgetTokens);
     const completion = await this.options.scheduler.run(
       { slotId: 0, priority: input.priority ?? 'HIGH', signal: input.signal },
       (slotSignal) =>
         this.options.client.applyTemplateAndComplete({
           id_slot: 0,
           messages,
-          suppressThinking: !(this.options.enableThinking ?? false),
+          suppressThinking: thinkingBudget === 0,
+          ...(thinkingBudget !== 0 ? { reasoning_budget_tokens: thinkingBudget } : {}),
+          ...(thinkingBudget > 0 ? { reasoning_budget_message: this.options.budgetMessage } : {}),
           cache_prompt: true,
           ...samplers,
           signal: slotSignal,

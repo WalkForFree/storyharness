@@ -381,7 +381,8 @@ export function truncateToolOutput(
   const omittedLines = Math.max(0, lines.length - kept.length);
   const keptText = kept.join('\n');
   const omittedChars = Math.max(0, normalized.length - keptText.length);
-  return `${keptText}\n${stats}\n[TRUNCATED: ${omittedLines} more lines (${omittedChars} chars) omitted — use sed -n / rg to slice]`;
+  // Counts cover everything the command printed, which may span several files.
+  return `${keptText}\n[combined command output: ${lines.length} lines / ~${approxTok} tok]\n[TRUNCATED: ${omittedLines} more lines (${omittedChars} chars) omitted — read one file at a time; use sed -n / rg to slice]`;
 }
 
 export function formatLintSuffix(lint: LintResult): string {

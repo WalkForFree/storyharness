@@ -139,6 +139,9 @@ export interface ApplyTemplateAndCompleteOptions {
   xtc_threshold?: number;
   n_predict?: number;
   stop?: string[];
+  /** Thinking budget when not suppressed: -1 unrestricted, > 0 capped (<think>-tag models only). */
+  reasoning_budget_tokens?: number;
+  reasoning_budget_message?: string;
   signal?: AbortSignal;
   onToken?: (token: string) => void;
   traceMeta?: {
@@ -171,6 +174,30 @@ export interface ServerPropsResult {
 }
 
 const DEFAULT_THINKING_PREFILL = '';
+
+/**
+ * Maps a reasoning budget onto llama-server request fields.
+ * -1 (unrestricted): enable thinking and send no cap or message, so the server default applies.
+ *  0 (off): disable thinking.
+ * >0 (capped) or unset: pass the caller's values through unchanged.
+ */
+export function resolveReasoningParams(input: {
+  reasoning_budget_tokens?: number;
+  reasoning_budget_message?: string;
+  chat_template_kwargs?: Record<string, unknown>;
+}): typeof input {
+  const { reasoning_budget_tokens: budget, chat_template_kwargs: kwargs } = input;
+  if (budget === -1) return { chat_template_kwargs: { ...kwargs, enable_thinking: true } };
+  if (budget === 0) return { reasoning_budget_tokens: 0, chat_template_kwargs: { ...kwargs, enable_thinking: false } };
+  return {
+    reasoning_budget_tokens: budget,
+    reasoning_budget_message: input.reasoning_budget_message,
+    chat_template_kwargs: kwargs,
+  };
+}
+
+/** llama-server only caps raw /completion reasoning when the request names the thinking tags. */
+const RAW_THINKING_TAGS = { start: '<think>', end: '</think>' };
 
 export interface LlamaErrorInfo {
   slotId?: number;
@@ -371,10 +398,9 @@ export class LlamaClient {
     const toolCalls = Array.from(state.toolCallMap.entries())
       .sort(([a], [b]) => a - b)
       .map(([, tc]) => tc);
+    const kwargs = resolveReasoningParams(opts).chat_template_kwargs;
     const enableThinking =
-      typeof opts.chat_template_kwargs?.enable_thinking === 'boolean'
-        ? opts.chat_template_kwargs.enable_thinking
-        : undefined;
+      typeof kwargs?.enable_thinking === 'boolean' ? kwargs.enable_thinking : undefined;
     const event: LlmTraceEvent = {
       ts: new Date().toISOString(),
       slot: opts.id_slot,
@@ -416,7 +442,8 @@ export class LlamaClient {
     },
     error?: unknown
   ): void {
-    const enableThinking = opts.suppressThinking === true ? false : undefined;
+    const enableThinking =
+      opts.suppressThinking === true ? false : opts.reasoning_budget_tokens !== undefined ? true : undefined;
     const event: LlmTraceEvent = {
       ts: new Date().toISOString(),
       slot: opts.id_slot ?? 0,
@@ -542,12 +569,13 @@ export class LlamaClient {
     if (opts.tools !== undefined) payload.tools = opts.tools;
     if (opts.tool_choice !== undefined) payload.tool_choice = opts.tool_choice;
     if (opts.response_format !== undefined) payload.response_format = opts.response_format;
-    if (opts.chat_template_kwargs !== undefined) {
-      payload.chat_template_kwargs = opts.chat_template_kwargs;
+    const reasoning = resolveReasoningParams(opts);
+    if (reasoning.chat_template_kwargs !== undefined) {
+      payload.chat_template_kwargs = reasoning.chat_template_kwargs;
     }
     if (opts.stop !== undefined) payload.stop = opts.stop;
-    if (opts.reasoning_budget_tokens !== undefined) payload.reasoning_budget_tokens = opts.reasoning_budget_tokens;
-    if (opts.reasoning_budget_message !== undefined) payload.reasoning_budget_message = opts.reasoning_budget_message;
+    if (reasoning.reasoning_budget_tokens !== undefined) payload.reasoning_budget_tokens = reasoning.reasoning_budget_tokens;
+    if (reasoning.reasoning_budget_message !== undefined) payload.reasoning_budget_message = reasoning.reasoning_budget_message;
 
     const response = await this.fetchWithContext(
       url,
@@ -646,7 +674,7 @@ export class LlamaClient {
       .sort(([a], [b]) => a - b)
       .map(([, tc]) => tc);
 
-    this.writeTrace({ slot: opts.id_slot, endpoint: '/v1/chat/completions', options: { reasoning_budget_tokens: opts.reasoning_budget_tokens, reasoning_budget_message: opts.reasoning_budget_message, chat_template_kwargs: opts.chat_template_kwargs }, timings: state.timings, reasoning_content: state.reasoningContent, content: state.content, tool_calls: toolCalls });
+    this.writeTrace({ slot: opts.id_slot, endpoint: '/v1/chat/completions', options: reasoning, timings: state.timings, reasoning_content: state.reasoningContent, content: state.content, tool_calls: toolCalls });
 
     this.onTelemetry?.({
       endpoint: '/v1/chat/completions',
@@ -698,6 +726,11 @@ export class LlamaClient {
     const slotId = opts.id_slot ?? 0;
     const base = this.getSlotBaseUrl(slotId);
 
+    const thinkingBudget = opts.suppressThinking ? undefined : opts.reasoning_budget_tokens;
+    const templateKwargs = opts.suppressThinking
+      ? { enable_thinking: false }
+      : thinkingBudget !== undefined ? { enable_thinking: true } : undefined;
+
     // 1. Render prompt using /apply-template
     const templateEndpoint = '/apply-template';
     const templateUrl = `${base}${templateEndpoint}`;
@@ -706,7 +739,7 @@ export class LlamaClient {
       {
         method: 'POST',
         headers: this.buildHeaders(),
-        body: JSON.stringify({ messages: opts.messages, ...(opts.suppressThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}) }),
+        body: JSON.stringify({ messages: opts.messages, ...(templateKwargs ? { chat_template_kwargs: templateKwargs } : {}) }),
         signal: opts.signal,
         keepalive: false,
       },
@@ -748,7 +781,7 @@ export class LlamaClient {
       });
     }
 
-    this.writeTrace({ slot: slotId, endpoint: templateEndpoint, options: { chat_template_kwargs: opts.suppressThinking ? { enable_thinking: false } : undefined }, rendered_prompt_tail: templateJson.prompt.slice(-250) });
+    this.writeTrace({ slot: slotId, endpoint: templateEndpoint, options: { chat_template_kwargs: templateKwargs }, rendered_prompt_tail: templateJson.prompt.slice(-250) });
 
     let prompt = templateJson.prompt;
     if (opts.suppressThinking) {
@@ -783,6 +816,15 @@ export class LlamaClient {
     for (const key of optionalFields) {
       if (opts[key] !== undefined) {
         completionPayload[key] = opts[key];
+      }
+    }
+
+    if (thinkingBudget !== undefined && thinkingBudget > 0) {
+      completionPayload.reasoning_budget_tokens = thinkingBudget;
+      completionPayload.reasoning_budget_start_tag = RAW_THINKING_TAGS.start;
+      completionPayload.reasoning_budget_end_tags = [RAW_THINKING_TAGS.end];
+      if (opts.reasoning_budget_message !== undefined) {
+        completionPayload.reasoning_budget_message = opts.reasoning_budget_message;
       }
     }
 
@@ -842,7 +884,7 @@ export class LlamaClient {
       }
     }
 
-    this.writeTrace({ slot: slotId, endpoint: '/completion', options: { reasoning_budget_tokens: undefined }, timings: state.timings, reasoning_content: '', content: state.content, tool_calls: [] });
+    this.writeTrace({ slot: slotId, endpoint: '/completion', options: { reasoning_budget_tokens: thinkingBudget }, timings: state.timings, reasoning_content: '', content: state.content, tool_calls: [] });
     this.onTelemetry?.({
       endpoint: '/completion',
       slotId,

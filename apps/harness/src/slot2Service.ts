@@ -38,6 +38,8 @@ export interface Slot2ServiceOptions {
   maxDurationMs?: number;
   toolTimeoutMs?: number;
   reasoningBudget?: number;
+  /** Injected when a capped budget is hit. */
+  reasoningBudgetMessage?: string;
   stateDir?: string;
   /** Profile compaction_warn_ratio; bounds how much is preloaded into tool loops. */
   compactionWarnRatio?: number;
@@ -402,7 +404,7 @@ export class Slot2Service {
       priority: input.priority ?? 'HIGH',
       toolTimeoutMs: this.options.toolTimeoutMs,
       reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
-      reasoningBudgetMessage: '\n\nI have enough to act now.\n',
+      reasoningBudgetMessage: this.options.reasoningBudgetMessage,
       revertOnFailure: true,
     });
 
@@ -494,7 +496,7 @@ export class Slot2Service {
       priority: 'NORMAL',
       toolTimeoutMs: this.options.toolTimeoutMs,
       reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
-      reasoningBudgetMessage: '\n\nI have enough to act now.\n',
+      reasoningBudgetMessage: this.options.reasoningBudgetMessage,
       revertOnFailure: true,
     });
 
@@ -730,7 +732,7 @@ export class Slot2Service {
       maxOutputLines: markdownSections.length > 0 ? 250 : undefined,
       maxOutputChars: markdownSections.length > 0 ? 10_000 : undefined,
       reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
-      reasoningBudgetMessage: '\n\nI have enough to act now.\n',
+      reasoningBudgetMessage: this.options.reasoningBudgetMessage,
       revertOnFailure: true,
     });
 

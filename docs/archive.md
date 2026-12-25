@@ -137,5 +137,6 @@ links: [[marcus]], [[pier_09]]
     6. DAG cycle check across both `TIMELINE.md` and `entities/*.md` epochs.
 *   **External Sources (`archives/` & `$PATH` CLIs):**
     *   Static corpora (AO3/fanfic via `FanFicFare`, PDF/EPUB/HTML via `markitdown`/`crawl4ai`) live read-only under `archives/`, queried by `Slot 2` via `rg` alongside live `$PATH` scripts (`wiki-lookup`).
-    *   **Strict Canon Precedence:** `Tier 1 (units/ + entities/)` **always** overrides `Tier 2 (source wikis)` and `Tier 3 (reference fics)`.
+    *   **Canon Precedence, authoritative Story Bible** (`archives/` seeded by Bible ingestion): committed `units/` (events already enacted in prose) > Story Bible (`archives/`) > `entities/*.md` (living working summary + deltas) > external reference/fanfic archives. A short entity digest never overrides Bible canon it omits. Bible-seeded entities keep a `source: "[[archives/...]]"` frontmatter backlink.
+    *   **Canon Precedence, external reference archives:** `units/` + `entities/` **always** override source wikis and reference fics.
 

@@ -56,6 +56,16 @@ export const AuditVerdictSchema = z.object({
   hooks_kept: z.array(z.string()).default([]),
 });
 export type AuditVerdict = z.infer<typeof AuditVerdictSchema>;
+const DEFAULT_BUDGET_MESSAGE = '\n\nI have enough to act now.\n';
+const CLOSING_EXCERPT_WORDS = 200;
+
+/** The last ~200 words of a passage, keeping its line breaks. */
+function closingExcerpt(body: string): string {
+  const words = [...body.trim().matchAll(/\S+/g)];
+  if (words.length <= CLOSING_EXCERPT_WORDS) return body.trim();
+  return `…${body.trim().slice(words[words.length - CLOSING_EXCERPT_WORDS]!.index)}`;
+}
+
 const TurnGateSchema = z.object({ valid: z.boolean(), reason: z.string() });
 
 export const CONSULT_ASSISTANT_TOOL: OpenAIToolDefinition = {
@@ -186,6 +196,9 @@ export interface Slot1SessionOptions {
   stateDir?: string;
   /** reasoning_budget_tokens for tool-enabled planning turns (default 384). */
   toolBudgetTokens?: number;
+  /** Budget for tool-free calls (audit, consolidate, turn gate): 0 (default) off, -1 unrestricted. */
+  nonToolBudgetTokens?: number;
+  budgetMessage?: string;
 }
 
 interface Slot1Checkpoint {
@@ -216,6 +229,8 @@ export class Slot1Session {
   private readonly sessionStartedAt = performance.now();
   private pendingActBreak = false;
   private readonly toolBudgetTokens: number;
+  private readonly nonToolBudgetTokens: number;
+  private readonly budgetMessage: string;
   /** Harness notes awaiting the next user turn, so messages[] keeps alternating roles. */
   private pendingNotes: string[];
   private readonly checkpoints = new Map<string, Slot1Checkpoint>();
@@ -229,6 +244,8 @@ export class Slot1Session {
     this.compactionWarnTokens = options.compactionWarnTokens ?? Math.floor(this.ctxLimit * 0.75);
     this.actConsolidateThreshold = options.actConsolidateThreshold ?? Math.floor(this.ctxLimit * 0.92);
     this.toolBudgetTokens = options.toolBudgetTokens ?? 384;
+    this.nonToolBudgetTokens = options.nonToolBudgetTokens ?? 0;
+    this.budgetMessage = options.budgetMessage ?? DEFAULT_BUDGET_MESSAGE;
     this.pendingNotes = this.loadPendingNotes();
     this.messages = this.loadMessages() ?? this.buildInitialMessages();
     if (runGit(options.repoDir, ['rev-parse', '--verify', 'refs/tags/unit_00']).exitCode === 0 && !this.loadCheckpoint('unit_00')) {
@@ -461,7 +478,7 @@ export class Slot1Session {
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
             reasoning_budget_tokens: this.toolBudgetTokens,
-            reasoning_budget_message: '\n\nI have enough to act now.\n',
+            reasoning_budget_message: this.budgetMessage,
             tools: [CONSULT_ASSISTANT_TOOL],
             messages: this.messages,
             signal: slotSignal,
@@ -501,13 +518,21 @@ export class Slot1Session {
     return compass;
   }
 
+  private nonToolReasoning(override?: string) {
+    const budget = override === undefined ? this.nonToolBudgetTokens : Number(override);
+    return {
+      reasoning_budget_tokens: budget,
+      ...(budget > 0 ? { reasoning_budget_message: this.budgetMessage, chat_template_kwargs: { enable_thinking: true } } : {}),
+    };
+  }
+
   appendSteering(message: string): void { this.bufferNote(message); }
   preemptBackground(): number { return this.options.scheduler.preemptLow(1); }
 
   async verifyLiveTurn(text: string, worldFacts: string, signal?: AbortSignal): Promise<{ valid: boolean; reason: string }> {
     const res = await this.options.scheduler.run({ slotId: 2, priority: 'HIGH', signal }, (slotSignal) => this.options.client.chatCompletions({
       id_slot: 2, cache_prompt: true, temperature: 0,
-      chat_template_kwargs: { enable_thinking: false },
+      ...this.nonToolReasoning(),
       response_format: { type: 'json_schema', json_schema: { name: 'turn_gate', strict: true, schema: { type: 'object', properties: { valid: { type: 'boolean' }, reason: { type: 'string' } }, required: ['valid', 'reason'] } } },
       messages: [
         { role: 'system', content: loadPrompt('slot2_turn_gate', this.options.promptsDir) },
@@ -587,12 +612,34 @@ export class Slot1Session {
       promptParts.push('', '### Author/Reader Direction', direction.trim());
     }
 
-    const turn = this.appendTurnRequest(promptParts.join('\n'));
+    const latest = this.latestUnitBody();
+    const excerpt = latest
+      ? `\n\n### Closing Lines of the Latest Unit (continue from this live moment; do not skip past it)\n${closingExcerpt(latest)}`
+      : '';
+
+    const turn = this.appendTurnRequest(promptParts.join('\n') + excerpt);
     try {
-      return await this.completeBeatDraft(signal);
+      const drafted = await this.completeBeatDraft(signal);
+      // The excerpt is for this draft only: drop it so prose never piles up in the session.
+      if (excerpt) {
+        turn.message.content = turn.message.content!.replace(excerpt, () => '');
+        this.persistMessages();
+      }
+      return drafted;
     } catch (error) {
       this.rollbackTurn(turn);
       throw error;
+    }
+  }
+
+  private latestUnitBody(): string | undefined {
+    const dir = path.join(this.options.repoDir, 'units');
+    const file = sortUnitFilesByNumber(listMarkdownFiles(dir, new Set(['TIMELINE.md']))).at(-1);
+    if (!file) return undefined;
+    try {
+      return parseUnitMarkdown(file, readTextNormalized(path.join(dir, file))).body.trim();
+    } catch {
+      return undefined;
     }
   }
 
@@ -611,7 +658,7 @@ export class Slot1Session {
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
             reasoning_budget_tokens: this.toolBudgetTokens,
-            reasoning_budget_message: '\n\nI have enough to act now.\n',
+            reasoning_budget_message: this.budgetMessage,
             tools: [CONSULT_ASSISTANT_TOOL],
             // llama.cpp rejects combining json_schema response_format with tools.
             // The prompt requests JSON and BeatQueueSchema validates it locally.
@@ -693,7 +740,7 @@ export class Slot1Session {
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
             reasoning_budget_tokens: this.toolBudgetTokens,
-            reasoning_budget_message: '\n\nI have enough to act now.\n',
+            reasoning_budget_message: this.budgetMessage,
             // Keep the same tool definition as the first planning call so llama.cpp
             // can reuse Slot 1's exact prompt prefix. JSON is validated locally.
             tools: [CONSULT_ASSISTANT_TOOL],
@@ -787,8 +834,7 @@ export class Slot1Session {
           id_slot: 2,
           cache_prompt: true,
           temperature: 0.1,
-          chat_template_kwargs: { enable_thinking: false },
-          reasoning_budget_tokens: Number(process.env.SLOT1_AUDIT_REASONING_BUDGET_TOKENS ?? process.env.SLOT1_AUDIT_REASONING_BUDGET ?? 0),
+          ...this.nonToolReasoning(process.env.SLOT1_AUDIT_REASONING_BUDGET_TOKENS ?? process.env.SLOT1_AUDIT_REASONING_BUDGET),
           response_format: AUDIT_RESPONSE_FORMAT,
           messages: auditMessages,
           signal: slotSignal,
@@ -837,6 +883,7 @@ export class Slot1Session {
           id_slot: 1,
           cache_prompt: true,
           temperature: 0.3,
+          ...this.nonToolReasoning(),
           messages: [...this.messages, consolidateReq],
           signal: slotSignal,
           traceMeta: {
