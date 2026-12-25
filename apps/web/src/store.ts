@@ -1,7 +1,7 @@
 import { create } from 'zustand';
-import type { ModelProfile, NarrativeProfile } from '@story-harness/shared';
+import { NARRATIVE_PROFILE_PRESETS, type ModelProfile, type NarrativeProfile } from '@story-harness/shared';
 import { api } from './api/client';
-import type { IngestionResumeOptions, ModelProfileEntry, StoryRef, StoryState, StorySummary } from './api/client';
+import type { IngestionResumeOptions, ModelProfileEntry, NarrativePresetItem, StoryRef, StoryState, StorySummary } from './api/client';
 
 export interface GenesisModalState { open: boolean; mode: 'create' | 'resume'; resumeTarget?: StorySummary; recoveryOptions?: IngestionResumeOptions }
 
@@ -9,16 +9,21 @@ interface WorkspaceStore {
   stories: StoryRef[]; activeId: string | null; state: StoryState | null; selectedUnit: string | null;
   storySummaries: StorySummary[]; genesisModalState: GenesisModalState;
   profiles: ModelProfileEntry[]; activeProfileFile: string | null; modelProfileModalOpen: boolean; profilesLoading: boolean; profilesError: string | null; profileNotice: string | null;
+  narrativePresets: NarrativePresetItem[];
   setStories: (stories: StoryRef[]) => void; openStory: (id: string, state: StoryState) => void;
   setStorySummaries: (summaries: StorySummary[]) => void; openResumeModal: (summary: StorySummary) => void; setGenesisRecoveryOptions: (options?: IngestionResumeOptions) => void; closeGenesisModal: () => void; discardStory: (id: string) => Promise<void>;
   updateState: (state: StoryState) => void; selectUnit: (id: string | null) => void; closeStory: () => void;
   updateNarrativeProfile: (patch: Partial<NarrativeProfile>) => Promise<void>;
+  loadNarrativePresets: () => Promise<void>;
+  saveNarrativePreset: (input: { id?: string; label: string; description?: string; profile: NarrativeProfile }) => Promise<NarrativePresetItem>;
+  deleteNarrativePreset: (id: string) => Promise<void>;
   openModelProfileModal: () => void; closeModelProfileModal: () => void; loadProfiles: () => Promise<void>;
   saveModelProfile: (file: string, input: { profile?: ModelProfile; rawYaml?: string }) => Promise<void>; selectActiveProfile: (file: string) => Promise<void>;
 }
 export const useWorkspace = create<WorkspaceStore>((set) => ({
   stories: [], storySummaries: [], genesisModalState: { open: false, mode: 'create' }, activeId: null, state: null, selectedUnit: null,
   profiles: [], activeProfileFile: null, modelProfileModalOpen: false, profilesLoading: false, profilesError: null, profileNotice: null,
+  narrativePresets: NARRATIVE_PROFILE_PRESETS.map((p) => ({ ...p, builtIn: true })),
   setStories: (stories) => set({ stories }),
   setStorySummaries: (storySummaries) => set({ storySummaries }),
   openResumeModal: (resumeTarget) => set({ genesisModalState: { open: true, mode: 'resume', resumeTarget } }),
@@ -34,6 +39,19 @@ export const useWorkspace = create<WorkspaceStore>((set) => ({
     set((current) => current.activeId === activeId && current.state
       ? { state: { ...current.state, narrative_profile: result.narrative_profile } }
       : {});
+  },
+  loadNarrativePresets: async () => {
+    const result = await api.listNarrativePresets();
+    set({ narrativePresets: result.presets });
+  },
+  saveNarrativePreset: async (input) => {
+    const result = await api.saveNarrativePreset(input);
+    set({ narrativePresets: result.presets });
+    return result.preset;
+  },
+  deleteNarrativePreset: async (id) => {
+    const result = await api.deleteNarrativePreset(id);
+    set({ narrativePresets: result.presets });
   },
   openModelProfileModal: () => { set({ modelProfileModalOpen: true, profilesError: null }); void useWorkspace.getState().loadProfiles(); },
   closeModelProfileModal: () => set({ modelProfileModalOpen: false }),

@@ -349,7 +349,13 @@ export class Slot0Writer {
       turnParts.push('### Binding World Facts and Constraints\n' + inbound.worldConstraints);
     }
     if (input.activeBeats.length > 0) {
-      turnParts.push('### Active Beats to Render\n' + input.activeBeats.map((b) => `- (${b.beat_id}) ${b.summary}`).join('\n'));
+      const beatLines = input.activeBeats.map((b) => {
+        const chapterLine = b.chapter_title?.trim()
+          ? `  Chapter Opening: ${b.chapter_title.trim()}\n`
+          : '';
+        return `${chapterLine}- (${b.beat_id}) ${b.summary}`;
+      });
+      turnParts.push('### Active Beats to Render\n' + beatLines.join('\n'));
     }
     if (input.canonLocks && input.canonLocks.length > 0) {
       turnParts.push(

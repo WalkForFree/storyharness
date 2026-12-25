@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import {
   DebtEntrySchema,
   EntityFrontmatterSchema,
+  NARRATIVE_PROFILE_PRESETS,
   NarrativeProfileSchema,
   StoryEventSchema,
   StoryResultSchema,
@@ -108,5 +109,64 @@ describe('shared schemas', () => {
     });
     expect(res.staged).toBe(false);
     expect(res.warnings).toEqual([]);
+  });
+
+  test('NarrativeProfileSchema validates beat_queue_max bounds, chapter_markers optionality, and presets', () => {
+    const legacy = NarrativeProfileSchema.parse({
+      delivery_scope: 'scene',
+      agency_lock: false,
+      strict_engine_authority: false,
+      preferred_cycle: 'A',
+    });
+    expect(legacy.beat_queue_max).toBeUndefined();
+    expect(legacy.chapter_markers).toBeUndefined();
+
+    const configured = NarrativeProfileSchema.parse({
+      delivery_scope: 'Long-form narrative',
+      agency_lock: false,
+      strict_engine_authority: false,
+      preferred_cycle: 'A',
+      beat_queue_max: 6,
+      chapter_markers: true,
+    });
+    expect(configured.beat_queue_max).toBe(6);
+    expect(configured.chapter_markers).toBe(true);
+
+    for (const bad of [0, 13, 2.5, -1]) {
+      expect(() =>
+        NarrativeProfileSchema.parse({
+          delivery_scope: 'scene',
+          agency_lock: false,
+          strict_engine_authority: false,
+          preferred_cycle: 'A',
+          beat_queue_max: bad,
+        })
+      ).toThrow();
+    }
+
+    expect(NARRATIVE_PROFILE_PRESETS.map((p) => p.id)).toEqual([
+      'long_form_novel',
+      'episodic_serial',
+      'interactive_choice',
+      'engine_ttrpg',
+    ]);
+    for (const preset of NARRATIVE_PROFILE_PRESETS) {
+      expect(() => NarrativeProfileSchema.parse(preset.profile)).not.toThrow();
+    }
+  });
+
+  test('UnitFrontmatterSchema supports optional trimmed chapter_title', () => {
+    const withoutChapter = UnitFrontmatterSchema.parse({ meaning: 'Continuing scene.' });
+    expect(withoutChapter.chapter_title).toBeUndefined();
+
+    const withChapter = UnitFrontmatterSchema.parse({
+      meaning: 'Opening of Act Two.',
+      chapter_title: '  The Salt Harbor  ',
+    });
+    expect(withChapter.chapter_title).toBe('The Salt Harbor');
+
+    expect(() =>
+      UnitFrontmatterSchema.parse({ meaning: 'Bad chapter', chapter_title: '   ' })
+    ).toThrow();
   });
 });

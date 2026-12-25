@@ -8,7 +8,16 @@ import { deriveContextBudgets, NarrativeProfileSchema, resolveThinkingBudget, Tu
 import { CycleAEngine } from './cycleAEngine.ts';
 import { CycleBEngine } from './cycleBEngine.ts';
 import { FreehandEngine } from './freehandEngine.ts';
-import { listModelProfiles, loadModelProfile, ModelProfileFileError, readModelProfile, saveModelProfile } from './profile.ts';
+import {
+  deleteNarrativePreset,
+  listModelProfiles,
+  listNarrativePresets,
+  loadModelProfile,
+  ModelProfileFileError,
+  readModelProfile,
+  saveModelProfile,
+  saveNarrativePreset,
+} from './profile.ts';
 import { SessionZeroService } from './sessionZero.ts';
 import { Slot0Writer } from './slot0Writer.ts';
 import { Slot1Session } from './slot1Session.ts';
@@ -46,6 +55,7 @@ export function deriveStoryEngineOptions(profile: ModelProfile) {
     slot2: {
       reasoningBudget: profile.reasoning.slot2_tool_budget_tokens,
       reasoningBudgetMessage: profile.reasoning.budget_message,
+      ...(profile.samplers.repeat_penalty !== undefined ? { repeatPenalty: profile.samplers.repeat_penalty } : {}),
     },
   };
 }
@@ -257,6 +267,25 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
     try {
       if (url.pathname === '/api/health') return response({ ok: true });
+      if (url.pathname === '/api/narrative-presets' && req.method === 'GET') {
+        return response({ presets: listNarrativePresets(profilesDir) });
+      }
+      if (url.pathname === '/api/narrative-presets' && req.method === 'POST') {
+        const body = await req.json() as { id?: string; label?: string; description?: string; profile?: unknown };
+        const saved = saveNarrativePreset(profilesDir, {
+          id: body.id,
+          label: body.label ?? '',
+          description: body.description,
+          profile: body.profile,
+        });
+        return response(saved, 201);
+      }
+      if (url.pathname.startsWith('/api/narrative-presets/') && req.method === 'DELETE') {
+        let presetId: string;
+        try { presetId = decodeURIComponent(url.pathname.slice('/api/narrative-presets/'.length)); }
+        catch { throw new ModelProfileFileError('Invalid narrative preset id.'); }
+        return response(deleteNarrativePreset(profilesDir, presetId));
+      }
       if (url.pathname === '/api/profiles' && req.method === 'GET') return response({ active: activeProfileFile, profiles: listModelProfiles(profilesDir) });
       if (url.pathname.startsWith('/api/profiles/') && req.method === 'PUT' && url.pathname !== '/api/profiles/active') {
         let file: string;
@@ -498,6 +527,15 @@ export function readStoryRecoveryState(storyId: string, repoDir: string, stateDi
       if (pending && typeof pending === 'object' && typeof (pending as Record<string, unknown>).unitId === 'string' && typeof (pending as Record<string, unknown>).unitPath === 'string') {
         recovery.hasPendingReconcile = true;
         recovery.pendingReason = String((pending as Record<string, unknown>).unitId);
+      } else {
+        const cycleA = runtime.cycleA;
+        if (cycleA && typeof cycleA === 'object' && typeof (cycleA as Record<string, unknown>).pendingReconcileUnit === 'string') {
+          const unit = String((cycleA as Record<string, unknown>).pendingReconcileUnit).trim();
+          if (unit) {
+            recovery.hasPendingReconcile = true;
+            recovery.pendingReason = unit;
+          }
+        }
       }
     }
   } catch { /* missing or malformed runtime state does not imply pending work */ }
@@ -524,7 +562,15 @@ function stateSnapshot(repoDir: string): Record<string, unknown> {
   const profileFile = path.join(repoDir, 'narrative_profile.yaml'); const taste = path.join(repoDir, 'reader_taste.md'); const compass = path.join(repoDir, 'macro_compass.md'); const showrunner = path.join(repoDir, 'desk_showrunner.md'); const stage = path.join(repoDir, 'desk_stage.md'); const events = path.join(repoDir, 'turn_events.json');
   const showrunnerExpanded = expandDesk(repoDir, 'desk_showrunner.md', 3500);
   const stageExpanded = expandDesk(repoDir, 'desk_stage.md', 800);
-  return { narrative_profile: fs.existsSync(profileFile) ? YAML.parse(readTextNormalized(profileFile)) : {}, reader_taste: fs.existsSync(taste) ? readTextNormalized(taste) : '', debts: loadDebts(repoDir).debts, entitiesIndex: fs.existsSync(path.join(repoDir, 'entities/INDEX.md')) ? readTextNormalized(path.join(repoDir, 'entities/INDEX.md')) : '', timeline: fs.existsSync(path.join(repoDir, 'units/TIMELINE.md')) ? readTextNormalized(path.join(repoDir, 'units/TIMELINE.md')) : '', deskShowrunner: fs.existsSync(showrunner) ? readTextNormalized(showrunner) : '', deskStage: fs.existsSync(stage) ? readTextNormalized(stage) : '', macroCompass: fs.existsSync(compass) ? readTextNormalized(compass) : '', deskStats: { showrunnerTokens: showrunnerExpanded.totalTokens, showrunnerMax: showrunnerExpanded.maxTokens, stageTokens: stageExpanded.totalTokens, stageMax: stageExpanded.maxTokens }, units: loadUnits(repoDir).units, staged: loadUnits(repoDir, 'staged').units, latestEvents: fs.existsSync(events) ? JSON.parse(readTextNormalized(events)) : null, entities: [...loadEntities(repoDir).entities.keys()] };
+  const units = loadUnits(repoDir).units;
+  const staged = loadUnits(repoDir, 'staged').units;
+  const unitMeta: Record<string, { chapter_title?: string }> = {};
+  for (const unit of [...units, ...staged]) {
+    if (unit.frontmatter.chapter_title) {
+      unitMeta[unit.unitId] = { chapter_title: unit.frontmatter.chapter_title };
+    }
+  }
+  return { narrative_profile: fs.existsSync(profileFile) ? YAML.parse(readTextNormalized(profileFile)) : {}, reader_taste: fs.existsSync(taste) ? readTextNormalized(taste) : '', debts: loadDebts(repoDir).debts, entitiesIndex: fs.existsSync(path.join(repoDir, 'entities/INDEX.md')) ? readTextNormalized(path.join(repoDir, 'entities/INDEX.md')) : '', timeline: fs.existsSync(path.join(repoDir, 'units/TIMELINE.md')) ? readTextNormalized(path.join(repoDir, 'units/TIMELINE.md')) : '', deskShowrunner: fs.existsSync(showrunner) ? readTextNormalized(showrunner) : '', deskStage: fs.existsSync(stage) ? readTextNormalized(stage) : '', macroCompass: fs.existsSync(compass) ? readTextNormalized(compass) : '', deskStats: { showrunnerTokens: showrunnerExpanded.totalTokens, showrunnerMax: showrunnerExpanded.maxTokens, stageTokens: stageExpanded.totalTokens, stageMax: stageExpanded.maxTokens }, units, staged, unitMeta, latestEvents: fs.existsSync(events) ? JSON.parse(readTextNormalized(events)) : null, entities: [...loadEntities(repoDir).entities.keys()] };
 }
 async function turnSse(req: Request, story: StoryRuntime, pathname: string, keepaliveMs: number): Promise<Response> {
   const raw = await req.json() as Record<string, unknown>;
@@ -564,9 +610,28 @@ async function turnSse(req: Request, story: StoryRuntime, pathname: string, keep
           emit('unit_ready', { unit_id: result.unitId, text: result.text });
           emit('signals', result.commitResult ?? null);
         } else if (cycleAMode) {
-          const common = { externalInput: String(raw.external_input ?? ''), worldConstraints: raw.world_constraints as string | string[] | Record<string, unknown> | undefined, profileOverride: raw.narrative_profile as import('@story-harness/shared').NarrativeProfile | undefined, onToken: (token: string) => emit('token', { token }), onStatus: reportStatus, signal: controller.signal };
-          const result = raw.mode === 'coldStart' ? await story.cycleA.runLiveEdgeTurn(common) : await story.cycleA.advanceUnit(common);
-          emit('unit_ready', { unit_id: result.unitId, text: result.text }); emit('signals', result.commitResult ?? null);
+          let ready = false; let earlySignals: unknown;
+          const common = {
+            externalInput: String(raw.external_input ?? ''),
+            worldConstraints: raw.world_constraints as string | string[] | Record<string, unknown> | undefined,
+            profileOverride: raw.narrative_profile as import('@story-harness/shared').NarrativeProfile | undefined,
+            waitForSignals: false,
+            onToken: (token: string) => emit('token', { token }),
+            onStatus: reportStatus,
+            onSignals: (signals: unknown) => { if (ready) emit('signals', signals); else earlySignals = signals; },
+            signal: controller.signal,
+          };
+          const result = raw.mode === 'coldStart'
+            ? await story.cycleA.runLiveEdgeTurn(common)
+            : await story.cycleA.advanceUnit({ ...common, awaitCommit: false });
+          emit('unit_ready', {
+            unit_id: result.unitId,
+            text: result.text,
+            ...(result.chapterTitle ? { chapter_title: result.chapterTitle } : {}),
+          });
+          ready = true;
+          if (earlySignals !== undefined) emit('signals', earlySignals);
+          await (result.signalsPromise ?? result.commitPromise);
         } else {
           let ready = false; let earlySignals: unknown;
           const result = await story.cycleB.executeTurn(story.repoDir, { ...body as ReturnType<typeof TurnRequestSchema.parse>, signal: controller.signal, onStatus: reportStatus, onToken: (token) => emit('token', { token }), onSignals: (signals) => { if (ready) emit('signals', signals); else earlySignals = signals; } });

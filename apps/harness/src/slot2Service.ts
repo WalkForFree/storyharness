@@ -40,6 +40,8 @@ export interface Slot2ServiceOptions {
   reasoningBudget?: number;
   /** Injected when a capped budget is hit. */
   reasoningBudgetMessage?: string;
+  /** Optional mild repeat penalty forwarded to Slot 2 tool-loop calls. */
+  repeatPenalty?: number;
   stateDir?: string;
   /** Profile compaction_warn_ratio; bounds how much is preloaded into tool loops. */
   compactionWarnRatio?: number;
@@ -405,6 +407,7 @@ export class Slot2Service {
       toolTimeoutMs: this.options.toolTimeoutMs,
       reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
       reasoningBudgetMessage: this.options.reasoningBudgetMessage,
+      repeatPenalty: this.options.repeatPenalty,
       revertOnFailure: true,
     });
 
@@ -497,6 +500,7 @@ export class Slot2Service {
       toolTimeoutMs: this.options.toolTimeoutMs,
       reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
       reasoningBudgetMessage: this.options.reasoningBudgetMessage,
+      repeatPenalty: this.options.repeatPenalty,
       revertOnFailure: true,
     });
 
@@ -733,6 +737,7 @@ export class Slot2Service {
       maxOutputChars: markdownSections.length > 0 ? 10_000 : undefined,
       reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
       reasoningBudgetMessage: this.options.reasoningBudgetMessage,
+      repeatPenalty: this.options.repeatPenalty,
       revertOnFailure: true,
     });
 

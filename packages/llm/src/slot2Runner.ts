@@ -64,6 +64,7 @@ export interface Slot2AgentRunnerOptions {
   preserveChangesOnLimit?: boolean;
   reasoningBudget?: number;
   reasoningBudgetMessage?: string;
+  repeatPenalty?: number;
   traceLogger?: (entry: Record<string, unknown>) => void;
   traceFile?: string;
 }
@@ -89,6 +90,7 @@ export interface Slot2RunRequest {
   /** Keep tool edits when this run hits its step or duration fuse. */
   preserveChangesOnLimit?: boolean;
   reasoningBudget?: number;
+  repeatPenalty?: number;
   traceMeta?: {
     storyId?: string;
     phase?: string;
@@ -219,6 +221,7 @@ export class Slot2AgentRunner {
     const ctxLimit = this.options.ctxLimit ?? runtimeContextLimit();
     const revertOnFailure = req.revertOnFailure ?? this.options.revertOnFailure ?? true;
     const reasoningBudgetTokens = req.reasoningBudget ?? this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128);
+    const repeatPenalty = req.repeatPenalty ?? this.options.repeatPenalty;
     const trace = (entry: Record<string, unknown>) => {
       const record = { at: new Date().toISOString(), ...entry };
       if (this.options.traceLogger) this.options.traceLogger(record);
@@ -256,8 +259,11 @@ export class Slot2AgentRunner {
               id_slot: 2,
               cache_prompt: true,
               temperature,
+              ...(repeatPenalty !== undefined ? { repeat_penalty: repeatPenalty } : {}),
               reasoning_budget_tokens: reasoningBudgetTokens,
-              reasoning_budget_message: this.options.reasoningBudgetMessage ?? '\n\nI have enough to act now.\n',
+              ...(reasoningBudgetTokens > 0
+                ? { reasoning_budget_message: this.options.reasoningBudgetMessage ?? '\n\nI have enough to act now.\n' }
+                : {}),
               tools,
               messages,
               signal: slotSignal,

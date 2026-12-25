@@ -1,7 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
-import { ModelProfileSchema, type ModelProfile } from '@story-harness/shared';
+import {
+  ModelProfileSchema,
+  NARRATIVE_PROFILE_PRESETS,
+  NarrativePresetSchema,
+  NarrativePresetsFileSchema,
+  NarrativeProfileSchema,
+  type ModelProfile,
+  type NarrativePreset,
+  type NarrativeProfilePreset,
+} from '@story-harness/shared';
 
 const DEFAULT_PROFILE_PATH = path.resolve(import.meta.dir, '../../../profiles/gemma4_26b.yaml');
 
@@ -56,7 +65,7 @@ function resolveProfileFile(profilesDir: string, file: string): string {
 
 export function listModelProfiles(profilesDir: string): ModelProfileEntry[] {
   if (!fs.existsSync(profilesDir)) return [];
-  return fs.readdirSync(profilesDir).filter((file) => /\.ya?ml$/i.test(file)).sort((a, b) => a.localeCompare(b)).map((file) => {
+  return fs.readdirSync(profilesDir).filter((file) => /\.ya?ml$/i.test(file) && file.toLowerCase() !== 'narrative_presets.yaml').sort((a, b) => a.localeCompare(b)).map((file) => {
     let rawYaml = '';
     try {
       rawYaml = fs.readFileSync(resolveProfileFile(profilesDir, file), 'utf8').replace(/\r\n/g, '\n');
@@ -89,4 +98,97 @@ export function saveModelProfile(profilesDir: string, file: string, input: { pro
   try { fs.writeFileSync(temp, rawYaml, 'utf8'); fs.renameSync(temp, target); }
   finally { if (fs.existsSync(temp)) fs.unlinkSync(temp); }
   return { file, profile, rawYaml };
+}
+
+const NARRATIVE_PRESETS_FILENAME = 'narrative_presets.yaml';
+
+function slugifyPresetId(label: string): string {
+  return label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'custom_preset';
+}
+
+function writeNarrativePresetsFile(profilesDir: string, presets: NarrativePreset[]): void {
+  const dir = path.resolve(profilesDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const target = path.join(dir, NARRATIVE_PRESETS_FILENAME);
+  const rawYaml = YAML.stringify({ presets }).replace(/\r\n/g, '\n').replace(/\n*$/, '\n');
+  const temp = path.join(dir, `.${NARRATIVE_PRESETS_FILENAME}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    fs.writeFileSync(temp, rawYaml, 'utf8');
+    fs.renameSync(temp, target);
+  } finally {
+    if (fs.existsSync(temp)) fs.unlinkSync(temp);
+  }
+}
+
+function readCustomNarrativePresets(profilesDir: string): NarrativePreset[] {
+  const target = path.join(path.resolve(profilesDir), NARRATIVE_PRESETS_FILENAME);
+  if (!fs.existsSync(target)) return [];
+  const raw = fs.readFileSync(target, 'utf8').replace(/\r\n/g, '\n');
+  const parsed = YAML.parse(raw) ?? { presets: [] };
+  return NarrativePresetsFileSchema.parse(parsed).presets;
+}
+
+export function listNarrativePresets(profilesDir: string): Array<NarrativeProfilePreset & { builtIn: boolean }> {
+  const builtIns = NARRATIVE_PROFILE_PRESETS.map((preset) => ({ ...preset, builtIn: true }));
+  const custom = readCustomNarrativePresets(profilesDir).map((preset) => ({ ...preset, builtIn: false }));
+  return [...builtIns, ...custom];
+}
+
+export function saveNarrativePreset(
+  profilesDir: string,
+  input: { id?: string; label: string; description?: string; profile: unknown }
+): { preset: NarrativeProfilePreset & { builtIn: boolean }; presets: Array<NarrativeProfilePreset & { builtIn: boolean }> } {
+  const label = typeof input.label === 'string' ? input.label.trim() : '';
+  const id = input.id?.trim() ? input.id.trim().toLowerCase() : slugifyPresetId(label);
+  if (NARRATIVE_PROFILE_PRESETS.some((p) => p.id === id)) {
+    throw Object.assign(
+      new ModelProfileFileError(`Cannot overwrite built-in narrative preset "${id}".`),
+      { status: 409 }
+    );
+  }
+  const validated = NarrativePresetSchema.parse({
+    id,
+    label,
+    ...(input.description !== undefined && input.description.trim() !== ''
+      ? { description: input.description.trim() }
+      : {}),
+    profile: NarrativeProfileSchema.parse(input.profile),
+  });
+  const existing = readCustomNarrativePresets(profilesDir);
+  const idx = existing.findIndex((p) => p.id === validated.id);
+  const next = idx >= 0 ? existing.map((p, i) => (i === idx ? validated : p)) : [...existing, validated];
+  writeNarrativePresetsFile(profilesDir, next);
+  return {
+    preset: { ...validated, builtIn: false },
+    presets: listNarrativePresets(profilesDir),
+  };
+}
+
+export function deleteNarrativePreset(
+  profilesDir: string,
+  id: string
+): { ok: true; id: string; presets: Array<NarrativeProfilePreset & { builtIn: boolean }> } {
+  const cleanId = id.trim();
+  if (NARRATIVE_PROFILE_PRESETS.some((p) => p.id === cleanId)) {
+    throw Object.assign(
+      new ModelProfileFileError(`Cannot delete built-in narrative preset "${cleanId}".`),
+      { status: 409 }
+    );
+  }
+  const existing = readCustomNarrativePresets(profilesDir);
+  if (!existing.some((p) => p.id === cleanId)) {
+    throw Object.assign(
+      new ModelProfileFileError(`Custom narrative preset not found: ${cleanId}`),
+      { status: 404 }
+    );
+  }
+  writeNarrativePresetsFile(
+    profilesDir,
+    existing.filter((p) => p.id !== cleanId)
+  );
+  return { ok: true, id: cleanId, presets: listNarrativePresets(profilesDir) };
 }

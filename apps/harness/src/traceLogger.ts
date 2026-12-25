@@ -29,6 +29,14 @@ export function createTraceLogger(stateDir: string): TraceLogger {
           `${JSON.stringify(event)}\n`,
           'utf8'
         );
+        if (process.env.TRACE_FULL_PROMPTS === '1') {
+          const { messages: _omitted, ...shortEvent } = event;
+          fs.appendFileSync(
+            path.join(logDir, 'traces.short.jsonl'),
+            `${JSON.stringify(shortEvent)}\n`,
+            'utf8'
+          );
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         console.warn(`[traceLogger] failed to write trace: ${message}`);

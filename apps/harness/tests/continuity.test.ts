@@ -117,7 +117,7 @@ describe('thinking budgets', () => {
     const open = await chat(-1);
     expect(open).not.toHaveProperty('reasoning_budget_tokens');
     expect(open).not.toHaveProperty('reasoning_budget_message');
-    expect(open.chat_template_kwargs).toEqual({ enable_thinking: true });
+    expect(open).not.toHaveProperty('chat_template_kwargs');
     const off = await chat(0);
     expect(off.reasoning_budget_tokens).toBe(0);
     expect(off).not.toHaveProperty('reasoning_budget_message');
@@ -125,7 +125,7 @@ describe('thinking budgets', () => {
     const capped = await chat(64);
     expect(capped.reasoning_budget_tokens).toBe(64);
     expect(capped.reasoning_budget_message).toBe(MESSAGE);
-    expect(capped).not.toHaveProperty('chat_template_kwargs');
+    expect(capped.chat_template_kwargs).toEqual({ enable_thinking: true });
   });
 
   test('Slot0Writer sends off, unrestricted and capped settings', async () => {
@@ -142,9 +142,10 @@ describe('thinking budgets', () => {
     expect(off.template.chat_template_kwargs).toEqual({ enable_thinking: false });
     expect(off.completion).not.toHaveProperty('reasoning_budget_tokens');
     const open = await run(true);
-    expect(open.template.chat_template_kwargs).toEqual({ enable_thinking: true });
+    expect(open.template).not.toHaveProperty('chat_template_kwargs');
     expect(open.completion).not.toHaveProperty('reasoning_budget_tokens');
     const capped = await run(true, 300);
+    expect(capped.template.chat_template_kwargs).toEqual({ enable_thinking: true });
     expect(capped.completion.reasoning_budget_tokens).toBe(300);
     expect(capped.completion.reasoning_budget_start_tag).toBe('<think>');
   });
@@ -155,8 +156,9 @@ describe('thinking budgets', () => {
     expect(chatBodies().at(-1)!.chat_template_kwargs).toEqual({ enable_thinking: false });
     mock.enqueueChat(2, { content: VERDICT });
     await session({ nonToolBudgetTokens: -1 }).auditAndHarvest('unit_01', 'Rain.', []);
-    expect(chatBodies().at(-1)!.chat_template_kwargs).toEqual({ enable_thinking: true });
+    expect(chatBodies().at(-1)!).not.toHaveProperty('chat_template_kwargs');
     expect(chatBodies().at(-1)!).not.toHaveProperty('reasoning_budget_tokens');
+    expect(chatBodies().at(-1)!).not.toHaveProperty('reasoning_budget_message');
   });
 
   test('server forwards Slot 2 and Slot 1 non-tool settings', async () => {
@@ -177,7 +179,9 @@ describe('thinking budgets', () => {
     }
     const slot2 = chatBodies().filter((b) => b.id_slot === 2);
     const audit = slot2.find((b) => b.response_format !== undefined)!;
-    expect(audit.chat_template_kwargs).toEqual({ enable_thinking: true });
+    expect(audit).not.toHaveProperty('chat_template_kwargs');
+    expect(audit).not.toHaveProperty('reasoning_budget_tokens');
+    expect(audit).not.toHaveProperty('reasoning_budget_message');
     const reconcile = slot2.find((b) => b.tools !== undefined)!;
     expect(reconcile.reasoning_budget_tokens).toBe(321);
   });

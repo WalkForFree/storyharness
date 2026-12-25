@@ -64,6 +64,7 @@ function renderSafeMarkdown(markdown: string): ReactNode[] {
 
 export function StoryReader({ storyId, state, unitId, initialText, refresh, onStatus }: Props) {
   const [text, setText] = useState(initialText);
+  const [liveChapterTitle, setLiveChapterTitle] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [liveStatus, setLiveStatus] = useState('');
   const [signals, setSignals] = useState<unknown>(null);
@@ -79,13 +80,24 @@ export function StoryReader({ storyId, state, unitId, initialText, refresh, onSt
 
   useEffect(() => {
     setText(initialText);
+    setLiveChapterTitle(null);
   }, [initialText, unitId]);
 
   const cycle = state.narrative_profile?.preferred_cycle ?? 'A';
-  const readingText = text.replace(/^---\s*\n[\s\S]*?\n---\s*\n?/, '');
+  const frontmatterMatch = text.match(/^---\s*\n([\s\S]*?)\n---\s*\n?/);
+  const readingText = frontmatterMatch ? text.slice(frontmatterMatch[0].length) : text;
+  const frontmatterChapterTitle = frontmatterMatch?.[1]
+    ?.match(/^\s*chapter_title:\s*(.+?)\s*$/m)?.[1]
+    ?.replace(/^["']|["']$/g, '')
+    .trim();
+  const chapterTitle =
+    liveChapterTitle ??
+    frontmatterChapterTitle ??
+    (unitId ? state.unitMeta?.[unitId]?.chapter_title?.trim() : undefined);
 
   const sendTurn = async (body: unknown) => {
     setText('');
+    setLiveChapterTitle(null);
     setSignals(null);
     setLiveStatus(cycle === 'A' ? 'Author scripting beats…' : 'Preparing the next scene…');
     setStreaming(true);
@@ -101,7 +113,12 @@ export function StoryReader({ storyId, state, unitId, initialText, refresh, onSt
             setLiveStatus('Slot 0 writing the scene…');
             setText((current) => current + String(data.token ?? ''));
           }
-          if (frame.event === 'unit_ready' && typeof data.text === 'string') setText(data.text);
+          if (frame.event === 'unit_ready') {
+            if (typeof data.text === 'string') setText(data.text);
+            if (typeof data.chapter_title === 'string' && data.chapter_title.trim()) {
+              setLiveChapterTitle(data.chapter_title.trim());
+            }
+          }
           if (frame.event === 'signals') {
             onStatus('reconciling');
             setLiveStatus('Assistant updated the archive.');
@@ -182,7 +199,15 @@ export function StoryReader({ storyId, state, unitId, initialText, refresh, onSt
                 <MarkdownEditor value={text} />
               </Suspense>
             ) : (
-              renderSafeMarkdown(readingText)
+              <>
+                {chapterTitle && (
+                  <header className="chapter-opening">
+                    <span className="chapter-opening-eyebrow">CHAPTER</span>
+                    <h2 className="chapter-opening-title">{chapterTitle}</h2>
+                  </header>
+                )}
+                {renderSafeMarkdown(readingText)}
+              </>
             )
           ) : (
             <div className="reader-empty">

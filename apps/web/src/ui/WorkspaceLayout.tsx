@@ -110,7 +110,7 @@ export function WorkspaceLayout({
         </div>}
       </div>}
       <div className={`workspace-grid ${inspector ? '' : 'inspector-hidden'}`}>
-        <UnitSidebar units={state.units ?? []} staged={state.staged ?? []} selected={selected} onSelect={onSelect} />
+        <UnitSidebar units={state.units ?? []} staged={state.staged ?? []} unitMeta={state.unitMeta} selected={selected} onSelect={onSelect} />
         <StoryReader storyId={story.id} state={state} unitId={selected} initialText={text} refresh={onRefresh} onStatus={onStatus} />
         {inspector && (
           <aside className="inspector">

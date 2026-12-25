@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import YAML from 'yaml';
 import { z } from 'zod';
+import type { NarrativeProfile } from '@story-harness/shared';
 import {
   LlamaClient,
   SlotScheduler,
@@ -28,18 +30,24 @@ export const BeatSchema = z.object({
   beat_id: z.string().min(1),
   unit_hint: z.string().optional(),
   strand: z.string().optional(),
+  chapter_title: z.string().trim().min(1).optional(),
   summary: z.string().min(1),
   canon_locks: z.array(z.string()).optional(),
 });
 export type Beat = z.infer<typeof BeatSchema>;
 
-export const BeatQueueSchema = z.object({
-  ordering: z
-    .enum(['linear', 'end_first', 'strand_by_strand', 'tentpole_first'])
-    .default('linear'),
-  beats: z.array(BeatSchema).min(1).max(3),
-  canon_locks: z.array(z.string()).default([]),
-});
+export function createBeatQueueSchema(maxBeats = 3) {
+  const safeMax = Math.max(1, Math.min(12, Math.floor(maxBeats)));
+  return z.object({
+    ordering: z
+      .enum(['linear', 'end_first', 'strand_by_strand', 'tentpole_first'])
+      .default('linear'),
+    beats: z.array(BeatSchema).min(1).max(safeMax),
+    canon_locks: z.array(z.string()).default([]),
+  });
+}
+
+export const BeatQueueSchema = createBeatQueueSchema(3);
 export type BeatQueue = z.infer<typeof BeatQueueSchema>;
 
 export const AuditPatchSchema = z.object({
@@ -154,10 +162,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function parseBeatQueue(raw: string): BeatQueue {
+function parseBeatQueue(raw: string, maxBeats = 3): BeatQueue {
+  const schema = createBeatQueueSchema(maxBeats);
   const parsed = extractJsonPayload(raw);
   const payload = isRecord(parsed) ? (parsed.beat_queue ?? parsed) : parsed;
-  if (!isRecord(payload)) return BeatQueueSchema.parse(payload);
+  if (!isRecord(payload)) return schema.parse(payload);
 
   const normalized = {
     ...payload,
@@ -167,7 +176,7 @@ function parseBeatQueue(raw: string): BeatQueue {
         )
       : payload.beats,
   };
-  return BeatQueueSchema.parse(normalized);
+  return schema.parse(normalized);
 }
 
 /** Headings and section entries of an archive INDEX.md, without link targets. */
@@ -199,6 +208,8 @@ export interface Slot1SessionOptions {
   /** Budget for tool-free calls (audit, consolidate, turn gate): 0 (default) off, -1 unrestricted. */
   nonToolBudgetTokens?: number;
   budgetMessage?: string;
+  /** Optional live reader for narrative_profile.yaml; falls back to reading disk. */
+  getNarrativeProfile?: () => Partial<NarrativeProfile> | undefined;
 }
 
 interface Slot1Checkpoint {
@@ -478,7 +489,7 @@ export class Slot1Session {
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
             reasoning_budget_tokens: this.toolBudgetTokens,
-            reasoning_budget_message: this.budgetMessage,
+            ...(this.toolBudgetTokens > 0 ? { reasoning_budget_message: this.budgetMessage } : {}),
             tools: [CONSULT_ASSISTANT_TOOL],
             messages: this.messages,
             signal: slotSignal,
@@ -522,7 +533,7 @@ export class Slot1Session {
     const budget = override === undefined ? this.nonToolBudgetTokens : Number(override);
     return {
       reasoning_budget_tokens: budget,
-      ...(budget > 0 ? { reasoning_budget_message: this.budgetMessage, chat_template_kwargs: { enable_thinking: true } } : {}),
+      ...(budget > 0 ? { reasoning_budget_message: this.budgetMessage } : {}),
     };
   }
 
@@ -557,11 +568,11 @@ export class Slot1Session {
     if (!timings) return;
     const promptN = typeof timings.prompt_n === 'number' ? timings.prompt_n : 0;
     const cacheN = typeof timings.cache_n === 'number' ? timings.cache_n : 0;
-    const predN = typeof timings.predicted_n === 'number' ? timings.predicted_n : 0;
-    const total = promptN + cacheN + predN;
-    this.lastCacheHitPct = total > 0 ? (cacheN / total) * 100 : this.lastCacheHitPct;
-    if (total > 0) {
-      this.lastReportedTokens = total;
+    const promptTotal = promptN + cacheN;
+    this.lastCacheHitPct = promptTotal > 0 ? (cacheN / promptTotal) * 100 : this.lastCacheHitPct;
+    // Exclude predicted_n so discarded <thought> tokens never inflate Slot 1's context estimate.
+    if (promptTotal > 0) {
+      this.lastReportedTokens = promptTotal;
     }
   }
 
@@ -592,17 +603,44 @@ export class Slot1Session {
     return `${content}\n${this.meterLine(this.estimateMessageTokens())}`;
   }
 
+  private readNarrativeProfile(): Partial<NarrativeProfile> | undefined {
+    const provided = this.options.getNarrativeProfile?.();
+    if (provided) return provided;
+    const profilePath = path.join(this.options.repoDir, 'narrative_profile.yaml');
+    if (!fs.existsSync(profilePath)) return undefined;
+    try {
+      const parsed = YAML.parse(readTextNormalized(profilePath));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed as Partial<NarrativeProfile>;
+      }
+    } catch { /* ignore unreadable profile */ }
+    return undefined;
+  }
+
+  private getBeatQueueConfig(): { maxBeats: number; chapterMarkers: boolean } {
+    const profile = this.readNarrativeProfile();
+    const rawMax = typeof profile?.beat_queue_max === 'number' ? Math.floor(profile.beat_queue_max) : 3;
+    const maxBeats = Math.max(1, Math.min(12, rawMax));
+    const chapterMarkers = profile?.chapter_markers === true;
+    return { maxBeats, chapterMarkers };
+  }
+
   /**
    * Appends a beat-planning request to Slot 1's persistent session, handles any
-   * consult_assistant tool calls via Slot 2, and returns a 1-3 unit BeatQueue.
+   * consult_assistant tool calls via Slot 2, and returns a 1..maxBeats unit BeatQueue.
    */
   async draftArcBeats(
     deskDelta?: string,
     direction?: string,
     signal?: AbortSignal
   ): Promise<{ queue: BeatQueue; timings?: LlamaTimings; consultCount: number }> {
+    const { maxBeats, chapterMarkers } = this.getBeatQueueConfig();
     const promptParts: string[] = [
-      'Draft the next 1 to 3 unit Beat Queue (`ordering`, `beats`, `canon_locks`) as JSON.',
+      `Draft the next 1 to ${maxBeats} unit Beat Queue (\`ordering\`, \`beats\`, \`canon_locks\`) as JSON.`,
+      'Plan one coherent dramatic sequence within that cap; stop shorter before major phase shifts or uncertain turning points so you can consult canon first.',
+      chapterMarkers
+        ? 'Chapter markers are enabled: set optional `chapter_title` ONLY on a beat that opens a new chapter or major dramatic section; omit it on continuing beats inside the same chapter.'
+        : 'Omit `chapter_title` from all beats.',
       'If a planned beat touches an upcoming phase, mechanic, location, or character not already expanded on your desk, call consult_assistant first instead of guessing.',
     ];
     if (deskDelta && deskDelta.trim().length > 0) {
@@ -619,7 +657,7 @@ export class Slot1Session {
 
     const turn = this.appendTurnRequest(promptParts.join('\n') + excerpt);
     try {
-      const drafted = await this.completeBeatDraft(signal);
+      const drafted = await this.completeBeatDraft(maxBeats, signal);
       // The excerpt is for this draft only: drop it so prose never piles up in the session.
       if (excerpt) {
         turn.message.content = turn.message.content!.replace(excerpt, () => '');
@@ -644,6 +682,7 @@ export class Slot1Session {
   }
 
   private async completeBeatDraft(
+    maxBeats: number,
     signal?: AbortSignal
   ): Promise<{ queue: BeatQueue; timings?: LlamaTimings; consultCount: number }> {
     let consultCount = 0;
@@ -658,7 +697,7 @@ export class Slot1Session {
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
             reasoning_budget_tokens: this.toolBudgetTokens,
-            reasoning_budget_message: this.budgetMessage,
+            ...(this.toolBudgetTokens > 0 ? { reasoning_budget_message: this.budgetMessage } : {}),
             tools: [CONSULT_ASSISTANT_TOOL],
             // llama.cpp rejects combining json_schema response_format with tools.
             // The prompt requests JSON and BeatQueueSchema validates it locally.
@@ -723,7 +762,7 @@ export class Slot1Session {
       }
 
       try {
-        const parsed = parseBeatQueue(responseContent);
+        const parsed = parseBeatQueue(responseContent, maxBeats);
         this.pushMessage({ role: 'assistant', content: responseContent });
         return { queue: parsed, timings: lastTimings, consultCount };
       } catch {
@@ -740,7 +779,7 @@ export class Slot1Session {
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
             reasoning_budget_tokens: this.toolBudgetTokens,
-            reasoning_budget_message: this.budgetMessage,
+            ...(this.toolBudgetTokens > 0 ? { reasoning_budget_message: this.budgetMessage } : {}),
             // Keep the same tool definition as the first planning call so llama.cpp
             // can reuse Slot 1's exact prompt prefix. JSON is validated locally.
             tools: [CONSULT_ASSISTANT_TOOL],
@@ -757,7 +796,7 @@ export class Slot1Session {
       const hasActBreak = finalRes.content.includes('[[ACT_BREAK_READY]]');
       const cleanContent = finalRes.content.replace(/\s*\[\[ACT_BREAK_READY\]\]\s*/g, '\n').trim();
       if (hasActBreak && this.contextPercent() >= 65) this.pendingActBreak = true;
-      const parsed = parseBeatQueue(cleanContent);
+      const parsed = parseBeatQueue(cleanContent, maxBeats);
       this.pushMessage({ role: 'assistant', content: cleanContent });
       return { queue: parsed, timings: lastTimings, consultCount };
     }
@@ -855,6 +894,12 @@ export class Slot1Session {
     this.bufferNote(`[Unit ${unitId} Approved | Delivered beats: ${delivered} | Hooks kept: ${hooks}]`);
 
     return { verdict, timings: res.timings };
+  }
+
+  shouldConsolidateAct(): boolean {
+    const tokensBefore = this.estimateMessageTokens();
+    const naturalBreak = this.pendingActBreak && this.contextPercent() >= 65;
+    return tokensBefore >= this.actConsolidateThreshold || naturalBreak;
   }
 
   /**

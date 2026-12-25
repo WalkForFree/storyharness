@@ -32,23 +32,46 @@ afterEach(() => {
 
 describe('profile wiring', () => {
   test('gemma4_26b yields the expected Slot 0 and Slot 1 settings', () => {
-    const options = deriveStoryEngineOptions(loadModelProfile(gemmaFile));
+    const profile = loadModelProfile(gemmaFile);
+    const options = deriveStoryEngineOptions(profile);
     expect(options.slot0).toEqual({
-      samplers: { dry_multiplier: 0.6, min_p: 0.05, repeat_penalty: 1.05 },
+      samplers: profile.samplers,
       compactionWarnTokens: 6144,
-      enableThinking: false,
-      thinkingBudgetTokens: 0,
-      budgetMessage: '\n\nI have enough to act now.\n',
+      enableThinking: profile.reasoning.slot0_enable_thinking,
+      thinkingBudgetTokens: profile.reasoning.slot0_enable_thinking
+        ? (profile.reasoning.slot0_thinking_budget_tokens ?? -1)
+        : 0,
+      budgetMessage: profile.reasoning.budget_message,
     });
-    expect(options.slot1).toEqual({ ctxLimit: 8192, deskShowrunnerBudget: 1228, toolBudgetTokens: 896, nonToolBudgetTokens: 0, budgetMessage: '\n\nI have enough to act now.\n', compactionWarnTokens: 6144 });
-    expect(options.slot2).toEqual({ reasoningBudget: 384, reasoningBudgetMessage: '\n\nI have enough to act now.\n' });
+    expect(options.slot1).toEqual({
+      ctxLimit: 8192,
+      deskShowrunnerBudget: 1228,
+      toolBudgetTokens: profile.reasoning.slot1_tool_budget_tokens,
+      nonToolBudgetTokens: profile.reasoning.slot1_non_tool_enable_thinking
+        ? (profile.reasoning.slot1_non_tool_thinking_budget_tokens ?? -1)
+        : 0,
+      budgetMessage: profile.reasoning.budget_message,
+      compactionWarnTokens: 6144,
+    });
+    expect(options.slot2).toEqual({
+      reasoningBudget: profile.reasoning.slot2_tool_budget_tokens,
+      reasoningBudgetMessage: profile.reasoning.budget_message,
+      ...(profile.samplers.repeat_penalty !== undefined
+        ? { repeatPenalty: profile.samplers.repeat_penalty }
+        : {}),
+    });
   });
 
   test('a turn through the server sends the profile sampler and tool budget', async () => {
+    const baseProfile = loadModelProfile(gemmaFile);
+    const fixtureProfile = {
+      ...baseProfile,
+      reasoning: { ...baseProfile.reasoning, slot1_tool_budget_tokens: 896 },
+    };
     const storiesRoot = path.join(root, 'stories');
     initStoryRepo(path.join(storiesRoot, 'wired'), { profile: { preferred_cycle: 'A' } });
     mock.enqueueChat(1, { content: JSON.stringify({ ordering: 'linear', beats: [{ beat_id: 'b1', summary: 'Rain falls.' }], canon_locks: [] }) });
-    const server = createHarnessServer({ port: 0, storiesRoot, stateDir: path.join(root, 'state'), baseUrl: mock.baseUrl, modelProfile: loadModelProfile(gemmaFile) });
+    const server = createHarnessServer({ port: 0, storiesRoot, stateDir: path.join(root, 'state'), baseUrl: mock.baseUrl, modelProfile: fixtureProfile });
     try {
       await (await fetch(new URL('/api/stories/wired/turn', server.url), { method: 'POST', body: JSON.stringify({ mode: 'coldStart' }) })).text();
     } finally {
@@ -57,7 +80,7 @@ describe('profile wiring', () => {
     const planning = mock.requests.find((r) => r.slotId === 1 && r.pathname === '/v1/chat/completions');
     expect(planning?.body?.reasoning_budget_tokens).toBe(896);
     const prose = mock.requests.find((r) => r.slotId === 0 && r.pathname === '/completion');
-    expect(prose?.body?.dry_multiplier).toBe(0.6);
+    expect(prose?.body?.dry_multiplier).toBe(fixtureProfile.samplers.dry_multiplier);
   });
 
   test('Slot0Writer applies the configured DRY multiplier', async () => {

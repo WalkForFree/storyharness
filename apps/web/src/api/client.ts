@@ -1,11 +1,23 @@
-import type { DebtEntry, ModelProfile, NarrativeProfile, StoryRecoveryState, StorySummary } from '@story-harness/shared';
+import { NARRATIVE_PROFILE_PRESETS, type DebtEntry, type ModelProfile, type NarrativeProfile, type NarrativeProfilePreset, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
 
+export type NarrativePresetItem = NarrativeProfilePreset & { builtIn: boolean };
 export interface StoryRef { id: string }
 export type { StorySummary };
 export interface IngestionResumeOptions { ingestAction?: 'continue' | 'skip'; extraSteps?: number }
 export interface StoryCreateInput extends IngestionResumeOptions { [key: string]: unknown }
 export interface ModelProfileEntry { file: string; name?: string; execution_mode?: ModelProfile['execution_mode']; tools?: ModelProfile['tools']; profile?: ModelProfile; rawYaml: string; error?: string }
 export const listProfiles = () => json<{ active: string; profiles: ModelProfileEntry[] }>('/profiles');
+export const listNarrativePresets = async (): Promise<{ presets: NarrativePresetItem[] }> => {
+  try {
+    return await json<{ presets: NarrativePresetItem[] }>('/narrative-presets');
+  } catch {
+    return { presets: NARRATIVE_PROFILE_PRESETS.map((p) => ({ ...p, builtIn: true })) };
+  }
+};
+export const saveNarrativePreset = (input: { id?: string; label: string; description?: string; profile: NarrativeProfile }) =>
+  json<{ preset: NarrativePresetItem; presets: NarrativePresetItem[] }>('/narrative-presets', { method: 'POST', body: JSON.stringify(input) });
+export const deleteNarrativePreset = (id: string) =>
+  json<{ ok: true; id: string; presets: NarrativePresetItem[] }>(`/narrative-presets/${encodeURIComponent(id)}`, { method: 'DELETE' });
 export const saveProfile = (file: string, input: { profile?: ModelProfile; rawYaml?: string }) => json<{ file: string; profile: ModelProfile; rawYaml: string; isActive: boolean; requiresReload: boolean }>(`/profiles/${encodeURIComponent(file)}`, { method: 'PUT', body: JSON.stringify(input) });
 export const setActiveProfile = (file: string) => json<{ active: string; profile: ModelProfile; loadedStoriesCount: number; notice?: string }>('/profiles/active', { method: 'POST', body: JSON.stringify({ file }) });
 export interface StoriesResponse { stories: string[]; summaries?: StorySummary[] }
@@ -17,6 +29,7 @@ export interface StoryState {
   recovery?: StoryRecoveryState;
   units?: StoryUnit[];
   staged?: StoryUnit[];
+  unitMeta?: Record<string, { chapter_title?: string }>;
   latestEvents?: unknown;
   debts?: DebtEntry[];
   timeline?: string;
@@ -127,6 +140,7 @@ export async function listStories(): Promise<{ stories: string[]; summaries?: St
 }
 export const api = {
   listProfiles, saveProfile, setActiveProfile,
+  listNarrativePresets, saveNarrativePreset, deleteNarrativePreset,
   stories: async () => {
     const result = await listStories();
     return { stories: result.stories.map((id) => ({ id })), summaries: result.summaries };

@@ -85,6 +85,35 @@
 .profile-editor-body { min-height: 0; min-width: 0; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 15px; padding: 12px 3px; }
 .profile-editor-section { display: flex; flex-direction: column; gap: 8px; }
 .profile-editor-section-label { margin: 0 1px; color: var(--ink-3); font-size: 10px; font-weight: 700; letter-spacing: 0.12em; }
+.profile-section-head-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.profile-section-head-actions { display: inline-flex; align-items: center; gap: 6px; }
+.profile-save-preset-trigger { display: inline-flex; align-items: center; gap: 4px; padding: 2px 6px; border: 1px solid var(--rule-strong); border-radius: 5px; background: var(--paper); color: var(--accent); font-size: 10px; font-weight: 600; }
+.profile-save-preset-trigger:hover:not(:disabled) { border-color: var(--accent-line); background: var(--accent-soft); }
+.profile-preset-custom { padding: 2px 6px; border: 1px solid var(--rule-strong); border-radius: 999px; background: var(--surface-2); color: var(--ink-3); font-size: 10px; font-weight: 600; }
+.profile-preset-bar { display: flex; flex-wrap: wrap; gap: 5px; }
+.profile-preset-chip-wrap { display: inline-flex; align-items: center; border: 1px solid var(--rule-strong); border-radius: 6px; background: var(--paper); overflow: hidden; }
+.profile-preset-chip-wrap:hover { border-color: var(--accent-line); }
+.profile-preset-chip-wrap.active { border-color: var(--accent); background: var(--accent-soft); }
+.profile-preset-chip { padding: 5px 8px; border: 0; border-radius: 0; background: transparent; color: var(--ink-2); font-size: 11px; font-weight: 500; line-height: 1.2; text-align: left; }
+.profile-preset-chip:hover:not(:disabled) { color: var(--accent); background: var(--accent-soft); }
+.profile-preset-chip.active { color: var(--accent); font-weight: 700; }
+.profile-preset-delete { display: grid; place-items: center; padding: 0 5px; height: 100%; border: 0; border-left: 1px solid var(--rule); background: transparent; color: var(--ink-3); }
+.profile-preset-delete:hover:not(:disabled) { color: var(--ink); background: var(--surface-2); }
+.profile-preset-confirm { display: inline-flex; align-items: center; gap: 4px; padding: 0 5px; border-left: 1px solid var(--rule); background: var(--surface-2); }
+.profile-preset-confirm button { padding: 2px 4px; border: 0; background: transparent; font-size: 10px; font-weight: 600; }
+.profile-preset-confirm-del { color: var(--accent); }
+.profile-preset-confirm-cancel { color: var(--ink-3); }
+.profile-save-preset-form { display: flex; flex-direction: column; gap: 8px; padding: 9px; border: 1px solid var(--rule-strong); border-radius: 6px; background: var(--surface); }
+.profile-save-preset-actions { display: flex; justify-content: flex-end; gap: 6px; }
+.profile-save-preset-actions .primary-button { min-height: 28px; padding: 0 10px; font-size: 11px; }
+.profile-preset-error { padding: 6px 8px; border: 1px solid var(--rule-strong); border-radius: 5px; background: var(--surface-2); color: var(--ink); font-size: 11px; }
+.profile-stepper-row { align-items: center; }
+.profile-stepper { display: inline-flex; align-items: center; flex: none; border: 1px solid var(--rule-strong); border-radius: 6px; background: var(--surface); overflow: hidden; }
+.profile-stepper button { width: 24px; height: 26px; display: grid; place-items: center; border: 0; background: transparent; color: var(--ink-2); font-size: 13px; font-weight: 600; }
+.profile-stepper button:hover:not(:disabled) { background: var(--surface-2); color: var(--accent); }
+.profile-stepper input { width: 36px; height: 26px; padding: 0; border: 0; border-left: 1px solid var(--rule); border-right: 1px solid var(--rule); background: var(--paper); color: var(--ink); font: 600 12px var(--font-ui); text-align: center; font-variant-numeric: tabular-nums; appearance: textfield; -moz-appearance: textfield; }
+.profile-stepper input::-webkit-outer-spin-button,
+.profile-stepper input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .profile-editor-field { display: flex; flex-direction: column; gap: 5px; color: var(--ink-2); font-size: 11px; font-weight: 600; }
 .profile-editor-field input,
 .profile-editor-field textarea { width: 100%; min-width: 0; box-sizing: border-box; padding: 7px 8px; border: 1px solid var(--rule-strong); border-radius: 5px; background: var(--surface); color: var(--ink); font: 12px var(--font-ui); }

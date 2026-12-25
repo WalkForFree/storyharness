@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, ArrowRight, BookOpen, Check, Circle, Loader2, LoaderCircle, MessageCircle, Sparkles, X } from 'lucide-react';
+import { NARRATIVE_PROFILE_PRESETS, type NarrativeProfilePreset } from '@story-harness/shared';
 import { api } from '../api/client';
 import type { GenesisSseError, SseFrame } from '../api/sse';
 import type { StorySummary } from '../api/client';
+import { useWorkspace } from '../store';
 
 export interface GenesisData {
   id: string;
@@ -12,6 +14,10 @@ export interface GenesisData {
   cycle: 'A' | 'B';
   agencyLock: boolean;
   strictEngine: boolean;
+  deliveryScope?: string;
+  beatQueueMax?: number;
+  chapterMarkers?: boolean;
+  presetId?: string;
   seedPath: string;
   seedName: string;
   seedType: string;
@@ -23,14 +29,20 @@ export interface GenesisData {
   extraSteps?: number;
 }
 
+const DEFAULT_PRESET = NARRATIVE_PROFILE_PRESETS[0]!;
+
 const initial: GenesisData = {
   id: '',
   title: '',
   premise: '',
   style: '',
-  cycle: 'A',
-  agencyLock: false,
-  strictEngine: true,
+  cycle: DEFAULT_PRESET.profile.preferred_cycle,
+  agencyLock: DEFAULT_PRESET.profile.agency_lock,
+  strictEngine: DEFAULT_PRESET.profile.strict_engine_authority,
+  deliveryScope: DEFAULT_PRESET.profile.delivery_scope,
+  beatQueueMax: DEFAULT_PRESET.profile.beat_queue_max ?? 3,
+  chapterMarkers: DEFAULT_PRESET.profile.chapter_markers ?? false,
+  presetId: DEFAULT_PRESET.id,
   seedPath: '',
   seedName: '',
   seedType: 'md',
@@ -52,7 +64,13 @@ export function GenesisModal({
   resumeTarget?: StorySummary;
   onDiscard: (id: string) => Promise<void>;
 }) {
+  const narrativePresets = useWorkspace((s) => s.narrativePresets);
+  const loadNarrativePresets = useWorkspace((s) => s.loadNarrativePresets);
   const [form, setForm] = useState(initial);
+
+  useEffect(() => {
+    void loadNarrativePresets();
+  }, [loadNarrativePresets]);
   const [mode, setMode] = useState<'prompt' | 'bible'>('prompt');
   const [brainstorm, setBrainstorm] = useState(false);
   const [message, setMessage] = useState('');
@@ -91,6 +109,19 @@ export function GenesisModal({
 
   const set = <K extends keyof GenesisData>(key: K, value: GenesisData[K]) =>
     setForm((v) => ({ ...v, [key]: value }));
+
+  const applyPreset = (preset: NarrativeProfilePreset) => {
+    setForm((v) => ({
+      ...v,
+      presetId: preset.id,
+      deliveryScope: preset.profile.delivery_scope,
+      cycle: preset.profile.preferred_cycle,
+      agencyLock: preset.profile.agency_lock,
+      strictEngine: preset.profile.strict_engine_authority,
+      beatQueueMax: preset.profile.beat_queue_max ?? 3,
+      chapterMarkers: preset.profile.chapter_markers ?? false,
+    }));
+  };
 
   const hasBible = form.seedType === 'md' && Boolean(form.bibleText?.trim() || form.seedPath.trim());
 
@@ -354,6 +385,30 @@ export function GenesisModal({
                 From Story Bible
               </button>
             </div>
+
+            {setupMode === 'create' && (
+              <div className="genesis-presets">
+                <span className="genesis-presets-label">USE CASE PRESET</span>
+                <div className="profile-preset-bar" role="group" aria-label="Use case presets">
+                  {narrativePresets.map((preset) => {
+                    const active = form.presetId === preset.id;
+                    return (
+                      <div key={preset.id} className={`profile-preset-chip-wrap${active ? ' active' : ''}`}>
+                        <button
+                          type="button"
+                          className={`profile-preset-chip${active ? ' active' : ''}`}
+                          aria-pressed={active}
+                          title={preset.description}
+                          onClick={() => applyPreset(preset)}
+                        >
+                          {preset.label}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className={`form-grid ${mode === 'bible' ? 'single-col' : ''}`}>
               <label>

@@ -13,6 +13,8 @@ export class SteeringService {
   constructor(private readonly options: SteeringOptions) {}
 
   async applyTasteVeto(repoDir: string, vetoInstruction: string): Promise<void> {
+    await this.options.cycleA?.waitForSlot2();
+    await this.options.cycleB?.waitForCommit();
     await this.options.slot1.preemptBackgroundAndWait();
     const file = path.join(repoDir, 'reader_taste.md');
     const old = fs.existsSync(file) ? readTextNormalized(file).trimEnd() : '# Reader Taste';
@@ -33,6 +35,8 @@ export class SteeringService {
   }
 
   async applySoftDeferral(repoDir: string, input: { debtId?: string; summary: string; earliestUnit: number; rule?: string }): Promise<void> {
+    await this.options.cycleA?.waitForSlot2();
+    await this.options.cycleB?.waitForCommit();
     await this.options.slot1.preemptBackgroundAndWait();
     const file = path.join(repoDir, 'debts.yaml');
     const raw = fs.existsSync(file) ? YAML.parse(readTextNormalized(file)) : { debts: [] };
@@ -59,6 +63,8 @@ export class SteeringService {
   async applyHardPivot(repoDir: string, input: { targetUnitTag: string; pivotInstruction: string }): Promise<unknown> {
     this.options.abortStory?.();
     await this.options.waitForActive?.();
+    await this.options.cycleA?.waitForSlot2();
+    await this.options.cycleB?.waitForCommit();
     this.options.slot1.preemptBackground();
     const stagedDir = path.join(repoDir, 'staged');
     if (fs.existsSync(stagedDir)) for (const f of listMarkdownFiles(stagedDir)) fs.rmSync(path.join(stagedDir, f), { force: true });

@@ -93,6 +93,7 @@ export interface ChatCompletionsOptions {
   id_slot: SlotId | number;
   messages: ChatMessage[];
   temperature?: number;
+  repeat_penalty?: number;
   max_tokens?: number;
   tools?: OpenAIToolDefinition[];
   tool_choice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
@@ -177,9 +178,9 @@ const DEFAULT_THINKING_PREFILL = '';
 
 /**
  * Maps a reasoning budget onto llama-server request fields.
- * -1 (unrestricted): enable thinking and send no cap or message, so the server default applies.
- *  0 (off): disable thinking.
- * >0 (capped) or unset: pass the caller's values through unchanged.
+ * -1 (unrestricted / native default): send no harness overrides (no budget, message, or enable_thinking).
+ *  0 (off): disable thinking explicitly.
+ * >0 (capped): send budget, optional message, and enable_thinking: true.
  */
 export function resolveReasoningParams(input: {
   reasoning_budget_tokens?: number;
@@ -187,12 +188,22 @@ export function resolveReasoningParams(input: {
   chat_template_kwargs?: Record<string, unknown>;
 }): typeof input {
   const { reasoning_budget_tokens: budget, chat_template_kwargs: kwargs } = input;
-  if (budget === -1) return { chat_template_kwargs: { ...kwargs, enable_thinking: true } };
+  if (budget === -1) return {};
   if (budget === 0) return { reasoning_budget_tokens: 0, chat_template_kwargs: { ...kwargs, enable_thinking: false } };
+  if (budget !== undefined && budget > 0) {
+    return {
+      reasoning_budget_tokens: budget,
+      ...(input.reasoning_budget_message !== undefined
+        ? { reasoning_budget_message: input.reasoning_budget_message }
+        : {}),
+      chat_template_kwargs: { ...kwargs, enable_thinking: true },
+    };
+  }
   return {
-    reasoning_budget_tokens: budget,
-    reasoning_budget_message: input.reasoning_budget_message,
-    chat_template_kwargs: kwargs,
+    ...(input.reasoning_budget_message !== undefined
+      ? { reasoning_budget_message: input.reasoning_budget_message }
+      : {}),
+    ...(kwargs !== undefined ? { chat_template_kwargs: kwargs } : {}),
   };
 }
 
@@ -443,7 +454,11 @@ export class LlamaClient {
     error?: unknown
   ): void {
     const enableThinking =
-      opts.suppressThinking === true ? false : opts.reasoning_budget_tokens !== undefined ? true : undefined;
+      opts.suppressThinking === true
+        ? false
+        : opts.reasoning_budget_tokens !== undefined && opts.reasoning_budget_tokens > 0
+          ? true
+          : undefined;
     const event: LlmTraceEvent = {
       ts: new Date().toISOString(),
       slot: opts.id_slot ?? 0,
@@ -565,6 +580,7 @@ export class LlamaClient {
     };
 
     if (opts.temperature !== undefined) payload.temperature = opts.temperature;
+    if (opts.repeat_penalty !== undefined) payload.repeat_penalty = opts.repeat_penalty;
     if (opts.max_tokens !== undefined) payload.max_tokens = opts.max_tokens;
     if (opts.tools !== undefined) payload.tools = opts.tools;
     if (opts.tool_choice !== undefined) payload.tool_choice = opts.tool_choice;
@@ -729,7 +745,9 @@ export class LlamaClient {
     const thinkingBudget = opts.suppressThinking ? undefined : opts.reasoning_budget_tokens;
     const templateKwargs = opts.suppressThinking
       ? { enable_thinking: false }
-      : thinkingBudget !== undefined ? { enable_thinking: true } : undefined;
+      : thinkingBudget !== undefined && thinkingBudget > 0
+        ? { enable_thinking: true }
+        : undefined;
 
     // 1. Render prompt using /apply-template
     const templateEndpoint = '/apply-template';

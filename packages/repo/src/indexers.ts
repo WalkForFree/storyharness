@@ -298,6 +298,9 @@ export function rebuildTimeline(
   for (const strand of strandNames) {
     lines.push(`## Strand: ${strand}`);
     for (const u of strandBuckets.get(strand)!) {
+      if (u.frontmatter.chapter_title) {
+        lines.push(`### ${u.frontmatter.chapter_title}`);
+      }
       lines.push(formatUnitLine(u));
     }
     lines.push('');
@@ -306,6 +309,9 @@ export function rebuildTimeline(
   if (unanchoredUnits.length > 0) {
     lines.push('## Unanchored / Liminal');
     for (const u of unanchoredUnits) {
+      if (u.frontmatter.chapter_title) {
+        lines.push(`### ${u.frontmatter.chapter_title}`);
+      }
       lines.push(formatUnitLine(u));
     }
     lines.push('');

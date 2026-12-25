@@ -695,4 +695,30 @@ Elena turned back toward the city lights.
     const c2Pivot = commitUnit(dir, 'unit_02');
     expect(c2Pivot.ok).toBe(true);
   }, 15000);
+
+  test('rebuildTimeline renders optional chapter_title section markers cleanly', () => {
+    const dir = createTempStoryRepo();
+    writeTextNormalized(
+      path.join(dir, 'units', 'unit_01.md'),
+      `---
+strand: main
+chapter_title: One — Salt and Fog
+meaning: Elena arrives at the pier.
+---
+The harbor lamps flickered.
+`
+    );
+    writeTextNormalized(
+      path.join(dir, 'units', 'unit_02.md'),
+      `---
+strand: main
+relation: after unit_01
+meaning: She checks the mooring rope.
+---
+The rope was frayed.
+`
+    );
+    const tl = rebuildTimeline(dir);
+    expect(tl.content).toContain('## Strand: main\n### One — Salt and Fog\n- [unit_01] [] — Elena arrives at the pier.\n- [unit_02] [] — She checks the mooring rope.');
+  });
 });

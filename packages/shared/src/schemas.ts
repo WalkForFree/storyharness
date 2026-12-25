@@ -27,8 +27,89 @@ export const NarrativeProfileSchema = z.object({
   preDisplayVerify: z.boolean().optional(),
   preferred_cycle: z.enum(['A', 'B']),
   style_notes: z.string().optional(),
+  beat_queue_max: z.number().int().min(1).max(12).optional(),
+  chapter_markers: z.boolean().optional(),
 });
 export type NarrativeProfile = z.infer<typeof NarrativeProfileSchema>;
+
+export const NarrativePresetSchema = z.object({
+  id: z.string().regex(/^[a-z0-9_-]+$/, 'Preset id must use lowercase letters, digits, "-" or "_".'),
+  label: z.string().trim().min(1).max(60),
+  description: z.string().trim().max(200).optional(),
+  profile: NarrativeProfileSchema,
+});
+export type NarrativePreset = z.infer<typeof NarrativePresetSchema>;
+
+export const NarrativePresetsFileSchema = z.object({
+  presets: z.array(NarrativePresetSchema).default([]),
+});
+export type NarrativePresetsFile = z.infer<typeof NarrativePresetsFileSchema>;
+
+export interface NarrativeProfilePreset {
+  id: string;
+  label: string;
+  description?: string;
+  profile: NarrativeProfile;
+  builtIn?: boolean;
+}
+
+/**
+ * Shared non-locking narrative profile presets used by backend, tests, and web UI.
+ */
+export const NARRATIVE_PROFILE_PRESETS: readonly NarrativeProfilePreset[] = [
+  {
+    id: 'long_form_novel',
+    label: 'Long-Form Novel',
+    description: 'Script-first multi-chapter pacing with longer beat lookahead.',
+    profile: {
+      delivery_scope: 'Long-form narrative',
+      preferred_cycle: 'A',
+      beat_queue_max: 6,
+      chapter_markers: true,
+      agency_lock: false,
+      strict_engine_authority: false,
+    },
+  },
+  {
+    id: 'episodic_serial',
+    label: 'Episodic / Serial',
+    description: 'Tight episodic scenes with 3-beat arcs and chapter markers.',
+    profile: {
+      delivery_scope: 'Tight episodic scenes',
+      preferred_cycle: 'A',
+      beat_queue_max: 3,
+      chapter_markers: true,
+      agency_lock: false,
+      strict_engine_authority: false,
+    },
+  },
+  {
+    id: 'interactive_choice',
+    label: 'Interactive / Discovery',
+    description: 'Action-first scene-by-scene play protecting reader/player agency.',
+    profile: {
+      delivery_scope: 'Interactive scene-by-scene',
+      preferred_cycle: 'B',
+      beat_queue_max: 2,
+      chapter_markers: false,
+      agency_lock: true,
+      strict_engine_authority: false,
+    },
+  },
+  {
+    id: 'engine_ttrpg',
+    label: 'Engine-Driven TTRPG',
+    description: 'Tactical turn outcomes with strict external engine authority.',
+    profile: {
+      delivery_scope: 'Tactical turn outcome',
+      preferred_cycle: 'B',
+      beat_queue_max: 1,
+      chapter_markers: false,
+      agency_lock: true,
+      strict_engine_authority: true,
+    },
+  },
+];
 
 /**
  * Genre-agnostic YAML frontmatter for entities/<slug>.md nodes and merged_into redirect stubs.
@@ -87,6 +168,7 @@ export const UnitFrontmatterSchema = z
       })
       .optional(),
     time_label: z.string().optional(),
+    chapter_title: z.string().trim().min(1).optional(),
     meaning: z.string().min(1),
   })
   .passthrough();

@@ -26,6 +26,7 @@ export function App() {
   const selectUnit = useWorkspace((s) => s.selectUnit);
   const closeStory = useWorkspace((s) => s.closeStory);
   const loadProfiles = useWorkspace((s) => s.loadProfiles);
+  const loadNarrativePresets = useWorkspace((s) => s.loadNarrativePresets);
 
   const [newStory, setNewStory] = useState(false);
   const [text, setText] = useState('');
@@ -98,7 +99,7 @@ export function App() {
   useEffect(() => {
     void loadStories();
   }, [loadStories]);
-  useEffect(() => { void loadProfiles(); }, [loadProfiles]);
+  useEffect(() => { void loadProfiles(); void loadNarrativePresets(); }, [loadProfiles, loadNarrativePresets]);
 
   const select = async (id: string) => {
     selectUnit(id);
@@ -138,11 +139,13 @@ export function App() {
         {
           id: data.id || undefined,
           ...(!data.resume || data.saveInputs ? { premise: data.premise, narrative_profile: {
-            delivery_scope: data.title || 'Long-form narrative',
+            delivery_scope: data.title || data.deliveryScope || 'Long-form narrative',
             style_notes: data.style || undefined,
             preferred_cycle: data.cycle,
             agency_lock: data.agencyLock,
             strict_engine_authority: data.strictEngine,
+            beat_queue_max: data.beatQueueMax,
+            chapter_markers: data.chapterMarkers,
           } } : {}),
           ...(seedArchive ? { seedArchive } : {}),
           ...(data.resume ? { resume: true } : {}),
