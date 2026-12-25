@@ -1,4 +1,4 @@
-﻿import fs from 'node:fs';
+import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -447,7 +447,7 @@ export class Slot1Session {
     const compassPath = path.join(this.options.repoDir, 'macro_compass.md');
     const previous = fs.existsSync(compassPath) ? readTextNormalized(compassPath) : '## Macro Compass\n(no active macro guidance)\n';
     const request = [
-      loadPrompt('slot1_macro_evolve'),
+      loadPrompt('slot1_macro_evolve', this.options.promptsDir),
       '### Current Macro Compass', previous, '### Recent Turns', recentTurnsSummary,
       deskDelta ? `### Slot 2 Desk Delta\n${deskDelta}` : '',
     ].filter(Boolean).join('\n\n');
@@ -510,7 +510,7 @@ export class Slot1Session {
       chat_template_kwargs: { enable_thinking: false },
       response_format: { type: 'json_schema', json_schema: { name: 'turn_gate', strict: true, schema: { type: 'object', properties: { valid: { type: 'boolean' }, reason: { type: 'string' } }, required: ['valid', 'reason'] } } },
       messages: [
-        { role: 'system', content: loadPrompt('slot2_turn_gate') },
+        { role: 'system', content: loadPrompt('slot2_turn_gate', this.options.promptsDir) },
         { role: 'user', content: `World facts:\n${worldFacts}\n\nLive passage:\n${text}` },
       ], signal: slotSignal,
       traceMeta: {

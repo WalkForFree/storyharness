@@ -192,6 +192,13 @@ export class CycleAEngine {
   setExternalBarrier(wait: () => Promise<void>): void { this.externalBarrier = wait; }
   async waitForCommit(): Promise<void> { if (this.stageBarrier) await this.stageBarrier; if (this.externalBarrier) await this.externalBarrier(); }
 
+  /** Act boundary: consolidate Slot 1 and, if it did, strike Slot 0's standing set. */
+  async consolidateAct(signal?: AbortSignal): Promise<void> {
+    const { repoDir, slot0, slot1 } = this.options;
+    const result = await slot1.consolidateAct(repoDir, signal);
+    if (result.consolidated) await slot0.resetStandingSet(path.basename(repoDir));
+  }
+
   private consumeCompletedBeats(completedIds: string[]): void {
     if (!this.activeBeatQueue) return;
     const queued = new Set(this.activeBeatQueue.beats.map((b) => b.beat_id));
@@ -246,6 +253,7 @@ export class CycleAEngine {
     opts.onStatus?.('Slot 0 writing the scene…');
     const gen = await slot0.generateUnit({
       repoDir,
+      unitId,
       activeBeats: nextLockedBeat(this.activeBeatQueue).beats,
       canonLocks: nextLockedBeat(this.activeBeatQueue).canonLocks,
       strand,
@@ -279,6 +287,7 @@ export class CycleAEngine {
       finalProse
     );
     writeTextNormalized(path.join(repoDir, unitRelPath), unitMd);
+    slot0.commitUnitToTape(path.basename(repoDir), unitId, finalProse, gen.turn);
 
     const commitPromise = (async () => {
       opts.onStatus?.('Consulting assistant and updating the archive…');
@@ -293,7 +302,7 @@ export class CycleAEngine {
       });
       this.pendingDeskDelta = res.deskDelta;
       this.persistRuntime();
-      await slot1.consolidateAct(repoDir, opts.signal);
+      await this.consolidateAct(opts.signal);
       slot1.checkpoint(unitId);
       return res;
     })();
@@ -416,6 +425,7 @@ export class CycleAEngine {
 
     const gen = await slot0.generateUnit({
       repoDir,
+      unitId,
       activeBeats: nextLockedBeat(this.activeBeatQueue).beats,
       canonLocks: nextLockedBeat(this.activeBeatQueue).canonLocks,
       strand,
@@ -504,6 +514,7 @@ export class CycleAEngine {
 
     const promo = promoteStaged(repoDir, filename, { skipIndexRebuild: true });
     this.stagedUnit = null;
+    this.options.slot0.commitUnitToTape(path.basename(repoDir), unitId, prose);
     this.consumeCompletedBeats(audit.completed_beats);
     this.persistRuntime();
 
@@ -519,7 +530,7 @@ export class CycleAEngine {
       });
       this.pendingDeskDelta = res.deskDelta;
       this.persistRuntime();
-      await slot1.consolidateAct(repoDir, opts.signal);
+      await this.consolidateAct(opts.signal);
       slot1.checkpoint(unitId);
       return res;
     })();

@@ -29,9 +29,12 @@ export function ProfilePanel({ storyId, state }: { storyId: string; state: Story
 
   useEffect(() => {
     setDraft(draftFrom(serverProfile));
+  }, [storyId, serverProfile]);
+
+  useEffect(() => {
     setError('');
     setSaved(false);
-  }, [storyId, serverProfile]);
+  }, [storyId]);
 
   useEffect(() => {
     if (!saved) return;

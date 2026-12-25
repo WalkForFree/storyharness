@@ -11,6 +11,7 @@ import {
 } from '@story-harness/llm';
 import {
   commitUnit,
+  diffDeskItems,
   expandDesk,
   listMarkdownFiles,
   loadDebts,
@@ -40,6 +41,8 @@ export interface Slot2ServiceOptions {
   stateDir?: string;
   /** Profile compaction_warn_ratio; bounds how much is preloaded into tool loops. */
   compactionWarnRatio?: number;
+  /** Context size to assume when llama-server /props is unavailable. */
+  fallbackNCtx?: number;
 }
 
 export interface ConsultAssistantInput {
@@ -268,26 +271,10 @@ function computeDeskDelta(
   before: ReturnType<typeof expandDesk>,
   after: ReturnType<typeof expandDesk>
 ): string {
-  const beforeMap = new Map(before.items.map((it) => [it.pointer, it]));
-  const afterMap = new Map(after.items.map((it) => [it.pointer, it]));
-
-  const added: string[] = [];
-  const removed: string[] = [];
-  const updated: string[] = [];
-
-  for (const [ptr, afterItem] of afterMap) {
-    const prev = beforeMap.get(ptr);
-    if (!prev) {
-      added.push(`+ ${ptr} (${afterItem.tokens}t)`);
-    } else if (prev.content !== afterItem.content || prev.sticky !== afterItem.sticky) {
-      updated.push(`~ ${ptr} (${prev.tokens}t -> ${afterItem.tokens}t)`);
-    }
-  }
-  for (const [ptr, prev] of beforeMap) {
-    if (!afterMap.has(ptr)) {
-      removed.push(`- ${ptr} (${prev.tokens}t)`);
-    }
-  }
+  const diff = diffDeskItems(before.items, after.items);
+  const added = diff.added.map((it) => `+ ${it.pointer} (${it.tokens}t)`);
+  const removed = diff.removed.map((it) => `- ${it.pointer} (${it.tokens}t)`);
+  const updated = diff.updated.map(({ previous, item }) => `~ ${item.pointer} (${previous.tokens}t -> ${item.tokens}t)`);
 
   const changes = [...added, ...removed, ...updated];
   if (changes.length === 0) {
@@ -455,7 +442,7 @@ export class Slot2Service {
     input: ReconcileAndCurateInput,
     fixedText: string
   ): Promise<string> {
-    const slotCtx = await fetchSlotCtx(this.options.client);
+    const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx);
     const preload = createPreload(derivePreloadBudget(slotCtx, fixedText, this.options.compactionWarnRatio ?? DEFAULT_COMPACTION_WARN_RATIO));
     const addFile = (rel: string) => {
       const full = path.join(repoDir, rel);
@@ -589,6 +576,11 @@ export class Slot2Service {
           'Fix ONLY these lint issues in the working tree without running git commit.',
         ].join('\n'),
         signal: input.signal,
+        traceMeta: {
+          storyId: path.basename(repoDir),
+          phase: 'slot2_reconcile_repair',
+          unitId: input.unitId,
+        },
       });
 
       totalSteps += repairRes.stepsUsed;
@@ -771,7 +763,7 @@ export class Slot2Service {
       const indexRel = `${archiveRelDir}/INDEX.md`;
       const indexFile = path.join(archiveDir, 'INDEX.md');
       if (fs.existsSync(indexFile)) {
-        const slotCtx = await fetchSlotCtx(this.options.client);
+        const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx);
         const preload = createPreload(derivePreloadBudget(
           slotCtx,
           [this.systemPrompt, snapshot, ...taskLines].join('\n'),

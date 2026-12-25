@@ -911,10 +911,8 @@ export class LlamaClient {
         headers: this.buildHeaders(),
         signal,
       });
-      if (!res.ok) {
-        this.cachedProps = fallback;
-        return fallback;
-      }
+      // Errors and aborts are transient: return the fallback without caching it.
+      if (!res.ok) return fallback;
       const data = (await res.json()) as {
         endpoint_props?: boolean;
         n_ctx?: unknown;
@@ -940,7 +938,6 @@ export class LlamaClient {
       };
       return this.cachedProps;
     } catch {
-      this.cachedProps = fallback;
       return fallback;
     }
   }

@@ -223,6 +223,28 @@ export function resolvePointerTarget(
  * preserving `| sticky: ...` notes, following `merged_into` redirects, and checking
  * token budgets with exact per-item cost breakdown on overflow.
  */
+export interface DeskItemSnapshot {
+  pointer: string;
+  content: string;
+  tokens: number;
+  sticky?: string;
+}
+
+/** Verbatim item-level comparison of two desk expansions, keyed by pointer. */
+export function diffDeskItems<T extends DeskItemSnapshot>(before: readonly DeskItemSnapshot[], after: readonly T[]) {
+  const beforeMap = new Map(before.map((it) => [it.pointer, it]));
+  const afterMap = new Map(after.map((it) => [it.pointer, it]));
+  const added: T[] = [];
+  const updated: Array<{ previous: DeskItemSnapshot; item: T }> = [];
+  for (const [pointer, item] of afterMap) {
+    const previous = beforeMap.get(pointer);
+    if (!previous) added.push(item);
+    else if (previous.content !== item.content || previous.sticky !== item.sticky) updated.push({ previous, item });
+  }
+  const removed = [...beforeMap].filter(([pointer]) => !afterMap.has(pointer)).map(([, item]) => item);
+  return { added, removed, updated };
+}
+
 export function expandDesk(
   repoDir: string,
   deskFile: DeskName | string,

@@ -43,6 +43,10 @@ export interface SessionZeroOptions {
   stateDir?: string;
   fallbackNCtx?: number;
   compactionWarnRatio?: number;
+  /** Limits for the bootstrap/repair Slot 2 runner; runner defaults apply when omitted. */
+  maxSteps?: number;
+  maxDurationMs?: number;
+  reasoningBudget?: number;
   onTrace?: (event: LlmTraceEvent) => void;
 }
 
@@ -300,12 +304,12 @@ export class SessionZeroService {
       if (ignition.intent_done !== true) {
         const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, input.signal);
         const intentPrompt = loadPrompt('slot1_author_intent', this.options.promptsDir);
-        const fixedInputText = [
-          intentPrompt,
+        const requestHead = [
           `Premise:\n${input.premise}`,
-          archiveSummary ? `Concise Seed Archive Summary:\n${archiveSummary}` : '',
-          'On-Disk Canon Digest:',
-        ].filter(Boolean).join('\n');
+          ...(archiveSummary ? ['', `Concise Seed Archive Summary:\n${archiveSummary}`] : []),
+        ];
+        // System message plus the user message as sent, without the digest body.
+        const fixedInputText = [intentPrompt, ...requestHead, '', 'On-Disk Canon Digest:'].join('\n');
         const canonDigestBudget = Math.max(256, derivePreloadBudget(slotCtx, fixedInputText));
         const canonDigest = buildCanonDigest(
           repoDir,
@@ -314,10 +318,7 @@ export class SessionZeroService {
           canonDigestBudget
         );
         const baseIntentRequest = [
-          intentPrompt,
-          '',
-          `Premise:\n${input.premise}`,
-          ...(archiveSummary ? ['', `Concise Seed Archive Summary:\n${archiveSummary}`] : []),
+          ...requestHead,
           ...(canonDigest ? [
             '',
             `On-Disk Canon Digest (token budget: ${canonDigestBudget}):`,
@@ -380,6 +381,9 @@ export class SessionZeroService {
         systemPrompt: runnerSystemPrompt,
         priority: 'NORMAL',
         revertOnFailure: true,
+        maxSteps: this.options.maxSteps,
+        maxDurationMs: this.options.maxDurationMs,
+        reasoningBudget: this.options.reasoningBudget,
       });
 
       if (ignition.bootstrap_done !== true) {
@@ -402,7 +406,7 @@ export class SessionZeroService {
           '',
           authorIntent,
         ];
-        const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx);
+        const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, input.signal);
         const preload = buildBootstrapPreload(
           repoDir,
           derivePreloadBudget(
@@ -439,6 +443,7 @@ export class SessionZeroService {
           ].join('\n'),
           signal: input.signal,
           onProgress: input.onProgress,
+          traceMeta: { storyId, phase: 'slot2_bootstrap_repair' },
         });
         bootstrapIssues = validateGenesisBootstrap(repoDir);
         if (bootstrapIssues.length > 0) {
@@ -458,6 +463,7 @@ export class SessionZeroService {
           task: `Genesis commitUnit("unit_00") failed lintRepo:\n${errs}\nFix these issues without running git commit.`,
           signal: input.signal,
           onProgress: input.onProgress,
+          traceMeta: { storyId, phase: 'slot2_genesis_lint_repair' },
         });
         commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });
         if (!commitRes.ok) {

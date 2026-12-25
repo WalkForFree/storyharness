@@ -6,7 +6,7 @@ tools:
 include_layout_examples: true
 reasoning:
   slot0_enable_thinking: false
-  slot1_tool_budget_tokens: 128
+  slot1_tool_budget_tokens: 640
   slot1_non_tool_enable_thinking: false
   slot2_tool_budget_tokens: 128
   budget_message: |

@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -5,13 +6,18 @@ import {
   SlotScheduler,
   type ChatMessage,
   type LlamaTimings,
+  runtimeContextLimit,
 } from '@story-harness/llm';
 import {
   countTokens,
+  diffDeskItems,
   expandDesk,
   listMarkdownFiles,
   parseUnitMarkdown,
   readTextNormalized,
+  writeTextNormalized,
+  type DeskItemSnapshot,
+  type ExpandedDeskItem,
 } from '@story-harness/repo';
 import type { NarrativeProfile } from '@story-harness/shared';
 import { formatInboundContext } from './inboundFormatter.ts';
@@ -37,12 +43,40 @@ export interface Slot0WriterOptions {
   client: LlamaClient;
   scheduler: SlotScheduler;
   promptsDir?: string;
-  rollingUnitTokenBudget?: number;
+  /** Directory outside the story repo where the standing set is persisted; in memory only when omitted. */
+  stateDir?: string;
+  storyId?: string;
+  /** The set is struck before a turn that would take the tape past this many tokens. */
+  compactionWarnTokens?: number;
   samplers?: Slot0Samplers;
+  /** Leave thinking enabled on scene generation (default: suppressed). */
+  enableThinking?: boolean;
+}
+
+export interface Slot0StandingSet {
+  setId: string;
+  signature: string;
+  messages: ChatMessage[];
+  deskSnapshot: DeskItemSnapshot[];
+  lastUnitId?: string;
+  /** A generated turn (e.g. a staged unit) that has not been committed to the tape yet. */
+  pending?: Slot0Turn & { unitId: string };
+}
+
+/** What one generation sent, kept so the final prose can be appended to the tape later. */
+export interface Slot0Turn {
+  storyId: string;
+  setId: string;
+  signature: string;
+  /** Present only when this turn opens a new set. */
+  systemMessage?: string;
+  userMessage: string;
+  deskSnapshot: DeskItemSnapshot[];
 }
 
 export interface GenerateUnitInput {
   repoDir: string;
+  unitId?: string;
   activeBeats: Beat[];
   canonLocks?: string[];
   strand?: string;
@@ -60,7 +94,10 @@ export interface GenerateUnitResult {
   text: string;
   prompt: string;
   timings?: LlamaTimings;
+  turn: Slot0Turn;
 }
+
+const SEAM_BRIDGE_TOKENS = 300;
 
 function sortUnitFilesByNumber(files: string[]): string[] {
   return [...files].sort((a, b) => {
@@ -68,6 +105,46 @@ function sortUnitFilesByNumber(files: string[]): string[] {
     const bNum = Number.parseInt(b.match(/\d+/)?.[0] ?? '-1', 10);
     return aNum - bNum || a.localeCompare(b);
   });
+}
+
+/** Trailing excerpt of a unit: whole paragraphs where they fit, otherwise the last words. */
+function trailingExcerpt(body: string, budget = SEAM_BRIDGE_TOKENS): string {
+  const paragraphs = body.trim().split(/\n\s*\n/);
+  const kept: string[] = [];
+  for (let i = paragraphs.length - 1; i >= 0; i--) {
+    if (countTokens([paragraphs[i]!, ...kept].join('\n\n')) > budget) break;
+    kept.unshift(paragraphs[i]!);
+  }
+  if (kept.length > 0) return kept.join('\n\n');
+  const words = paragraphs.at(-1)!.split(' ');
+  while (words.length > 1 && countTokens(words.join(' ')) > budget) words.splice(0, Math.ceil(words.length / 10));
+  return words.join(' ');
+}
+
+/** Desk items with unique keys: free-text notes all share the pointer "(note)". */
+function snapshotItems(items: ExpandedDeskItem[]): Array<ExpandedDeskItem> {
+  const seen = new Map<string, number>();
+  return items.map((item) => {
+    const base = item.pointer === '(note)' ? `(note) ${item.content}` : item.pointer;
+    const count = (seen.get(base) ?? 0) + 1;
+    seen.set(base, count);
+    return { ...item, pointer: count === 1 ? base : `${base} (${count})` };
+  });
+}
+
+function formatDeskBlock(item: ExpandedDeskItem): string {
+  if (item.resolvedPointer === '(note)') return item.content;
+  const header = `### ${item.resolvedPointer}${item.sticky ? ` | sticky: ${item.sticky}` : ''}`;
+  return item.content ? `${header}\n${item.content}` : header;
+}
+
+export function formatDeskDelta(before: DeskItemSnapshot[], after: ExpandedDeskItem[]): string {
+  const { added, updated, removed } = diffDeskItems(before, after);
+  const sections: string[] = [];
+  if (added.length) sections.push(['Added to stage:', ...added.map(formatDeskBlock)].join('\n\n'));
+  if (updated.length) sections.push(['Updated on stage:', ...updated.map(({ item }) => formatDeskBlock(item))].join('\n\n'));
+  if (removed.length) sections.push(`Removed from stage: ${removed.map((item) => item.pointer).join(', ')}`);
+  return sections.length ? ['Stage Desk changes:', ...sections].join('\n\n') : 'Stage Desk: no changes.';
 }
 
 class ThinkingMarkupFilter {
@@ -135,21 +212,23 @@ class ThinkingMarkupFilter {
 }
 
 /**
- * Scene Writer / Medium Director on id_slot: 0.
- * Maintains a stable cached prefix ([Director Voice + narrative profile + reader_taste] + [Rolling Published Units])
- * with a trailing replaceable turn ([Expanded desk_stage.md + Formatted world_constraints + Active Beats]).
- * Outputs strictly pure natural text with suppressThinking: true.
+ * Scene Writer / Medium Director on id_slot: 0, running an append-only "standing set":
+ * [system: director voice + profile + reader taste] then alternating user turns and committed prose.
+ * The first turn carries the full stage desk; later turns carry only its delta. Nothing already on
+ * the tape is edited, so llama-server can extend its KV cache; the set is struck (rebuilt) instead.
+ * Outputs strictly pure natural text; thinking is suppressed unless enableThinking is set.
  */
 export class Slot0Writer {
   private readonly options: Slot0WriterOptions;
   private readonly directorPrompt: string;
-  private readonly rollingBudget: number;
+  private readonly compactionWarnTokens: number;
   private readonly defaultSamplers: Slot0Samplers;
+  private readonly sets = new Map<string, Slot0StandingSet>();
 
   constructor(options: Slot0WriterOptions) {
     this.options = options;
     this.directorPrompt = loadPrompt('slot0_director', options.promptsDir);
-    this.rollingBudget = options.rollingUnitTokenBudget ?? 1800;
+    this.compactionWarnTokens = options.compactionWarnTokens ?? Math.floor(runtimeContextLimit() * 0.75);
     this.defaultSamplers = {
       temperature: 0.85,
       min_p: 0.05,
@@ -161,6 +240,62 @@ export class Slot0Writer {
       xtc_threshold: 0.1,
       ...(options.samplers ?? {}),
     };
+  }
+
+  private setFile(storyId: string): string | undefined {
+    return this.options.stateDir ? path.join(this.options.stateDir, `${storyId}.slot0.json`) : undefined;
+  }
+
+  private loadSet(storyId: string): Slot0StandingSet {
+    let set = this.sets.get(storyId);
+    if (set) return set;
+    const file = this.setFile(storyId);
+    try {
+      if (file && fs.existsSync(file)) {
+        const saved = JSON.parse(readTextNormalized(file)) as Slot0StandingSet;
+        if (Array.isArray(saved.messages) && Array.isArray(saved.deskSnapshot)) set = saved;
+      }
+    } catch { /* a corrupt tape just opens a fresh set */ }
+    set ??= { setId: randomUUID(), signature: '', messages: [], deskSnapshot: [] };
+    this.sets.set(storyId, set);
+    return set;
+  }
+
+  private saveSet(storyId: string, set: Slot0StandingSet): void {
+    this.sets.set(storyId, set);
+    const file = this.setFile(storyId);
+    if (!file) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeTextNormalized(file, JSON.stringify(set, null, 2) + '\n');
+  }
+
+  getStandingSet(storyId = this.options.storyId): Slot0StandingSet | undefined {
+    return storyId ? this.loadSet(storyId) : undefined;
+  }
+
+  /** Strikes the set: clears the tape and any uncommitted turn, and erases slot 0 (best effort). */
+  async resetStandingSet(storyId = this.options.storyId): Promise<void> {
+    for (const id of storyId ? [storyId] : [...this.sets.keys()]) {
+      this.saveSet(id, { setId: randomUUID(), signature: '', messages: [], deskSnapshot: [] });
+    }
+    try { await this.options.client.eraseSlot(0); }
+    catch (error) { console.warn('[Slot0] slot erase failed', error instanceof Error ? error.message : error); }
+  }
+
+  /**
+   * Appends a finished turn to the tape. `finalProse` is the audited/patched unit text. A turn from a
+   * set that has since been struck is dropped; the next generation opens a fresh set instead.
+   */
+  commitUnitToTape(storyId: string, unitId: string, finalProse: string, turn?: Slot0Turn): boolean {
+    const set = this.loadSet(storyId);
+    const source = turn ?? (set.pending?.unitId === unitId ? set.pending : undefined);
+    if (!source || source.setId !== set.setId) return false;
+    const opening = source.systemMessage !== undefined;
+    if (!opening && set.messages.length === 0) return false;
+    const messages: ChatMessage[] = opening ? [{ role: 'system', content: source.systemMessage! }] : [...set.messages];
+    messages.push({ role: 'user', content: source.userMessage }, { role: 'assistant', content: finalProse.trim() });
+    this.saveSet(storyId, { setId: set.setId, signature: source.signature, messages, deskSnapshot: source.deskSnapshot, lastUnitId: unitId });
+    return true;
   }
 
   async polishText(repoDir: string, text: string, instruction: string, signal?: AbortSignal): Promise<string> {
@@ -176,99 +311,82 @@ export class Slot0Writer {
     return res.content.trim();
   }
 
-  private collectRollingUnits(repoDir: string): string {
-    const unitFiles = sortUnitFilesByNumber(
-      listMarkdownFiles(path.join(repoDir, 'units'), new Set(['TIMELINE.md']))
-    );
-    if (unitFiles.length === 0) return '';
-
-    const selected: string[] = [];
-    let usedTokens = 0;
-    for (let i = unitFiles.length - 1; i >= 0; i--) {
-      const file = unitFiles[i]!;
-      try {
-        const parsed = parseUnitMarkdown(
-          file,
-          readTextNormalized(path.join(repoDir, 'units', file))
-        );
-        const body = parsed.body.trim();
-        if (!body) continue;
-        const tok = countTokens(body);
-        if (selected.length > 0 && usedTokens + tok > this.rollingBudget) {
-          break;
-        }
-        selected.unshift(body);
-        usedTokens += tok;
-      } catch {
-        // skip unparseable files
-      }
-    }
-
-    return selected.join('\n\n');
+  private latestCommittedUnit(repoDir: string): { unitId: string; body: string } | undefined {
+    const files = sortUnitFilesByNumber(listMarkdownFiles(path.join(repoDir, 'units'), new Set(['TIMELINE.md'])));
+    const file = files.at(-1);
+    if (!file) return undefined;
+    let body = '';
+    try { body = parseUnitMarkdown(file, readTextNormalized(path.join(repoDir, 'units', file))).body.trim(); }
+    catch { /* an unparseable unit gives no seam bridge */ }
+    return { unitId: file.replace(/\.md$/i, ''), body };
   }
 
   async generateUnit(input: GenerateUnitInput): Promise<GenerateUnitResult> {
+    const storyId = this.options.storyId ?? path.basename(input.repoDir);
     const tastePath = path.join(input.repoDir, 'reader_taste.md');
     const readerTaste = fs.existsSync(tastePath)
       ? readTextNormalized(tastePath).trim()
       : '';
-
-    const systemParts = [this.directorPrompt];
     const inbound = formatInboundContext({
       repoDir: input.repoDir,
       strand: input.strand ?? 'main',
       world_constraints: input.worldConstraints,
       profileOverride: input.profileOverride,
     });
-    systemParts.push('', '## Narrative Profile', inbound.profileGuidance);
-    if (readerTaste.length > 0) {
-      systemParts.push('', '## Reader Taste', readerTaste);
-    }
+    const signature = createHash('sha256')
+      .update(JSON.stringify([inbound.profile, readerTaste, this.directorPrompt]))
+      .digest('hex');
+    const desk = snapshotItems(expandDesk(input.repoDir, 'desk_stage.md').items);
+    const deskSnapshot = desk.map(({ pointer, content, tokens, sticky }) => ({ pointer, content, tokens, sticky }));
+    const latest = this.latestCommittedUnit(input.repoDir);
 
-    const rollingUnits = this.collectRollingUnits(input.repoDir);
-    const messages: ChatMessage[] = [{ role: 'system', content: systemParts.join('\n') }];
-
-    if (rollingUnits.length > 0) {
-      messages.push({
-        role: 'user',
-        content: `Published Story So Far:\n\n${rollingUnits}`,
-      });
-      messages.push({
-        role: 'assistant',
-        content: 'Continuing seamlessly from the established narrative.',
-      });
-    }
-
-    // Trailing replaceable block (never stacked)
-    const stageDesk = expandDesk(input.repoDir, 'desk_stage.md');
-
-    const beatLines = input.activeBeats.map(
-      (b) => `- (${b.beat_id}) ${b.summary}`
-    );
-
-    const trailingParts: string[] = [];
-    if (stageDesk.expandedText.trim().length > 0) {
-      trailingParts.push('### Stage Desk\n' + stageDesk.expandedText.trim());
-    }
+    const turnParts: string[] = [];
     if (inbound.worldConstraints.length > 0) {
-      trailingParts.push('### Binding World Facts and Constraints\n' + inbound.worldConstraints);
+      turnParts.push('### Binding World Facts and Constraints\n' + inbound.worldConstraints);
     }
-    if (beatLines.length > 0) {
-      trailingParts.push('### Active Beats to Render\n' + beatLines.join('\n'));
+    if (input.activeBeats.length > 0) {
+      turnParts.push('### Active Beats to Render\n' + input.activeBeats.map((b) => `- (${b.beat_id}) ${b.summary}`).join('\n'));
     }
     if (input.canonLocks && input.canonLocks.length > 0) {
-      trailingParts.push(
+      turnParts.push(
         '### Non-Negotiable Canon Locks\n' + input.canonLocks.map((l) => `- ${l}`).join('\n')
       );
     }
+    if (input.trailingContext?.trim()) turnParts.push(input.trailingContext.trim());
     if (input.externalInput && input.externalInput.trim().length > 0) {
-      trailingParts.push('### Immediate Input / Trigger\n' + input.externalInput.trim());
+      turnParts.push('### Immediate Input / Trigger\n' + input.externalInput.trim());
     }
-    if (input.trailingContext?.trim()) trailingParts.push(input.trailingContext.trim());
-    trailingParts.push('Write the next narrative passage in pure prose now.');
+    turnParts.push('Write the next narrative passage in pure prose now.');
 
-    messages.push({ role: 'user', content: trailingParts.join('\n\n') });
+    let set = this.loadSet(storyId);
+    let userMessage = [formatDeskDelta(set.deskSnapshot, desk), ...turnParts].join('\n\n');
+    if (set.messages.length > 0) {
+      const tapeTokens = set.messages.reduce((sum, m) => sum + countTokens(m.content ?? ''), 0);
+      const strike = set.signature !== signature
+        || set.lastUnitId !== latest?.unitId
+        || tapeTokens + countTokens(userMessage) > this.compactionWarnTokens;
+      if (strike) {
+        await this.resetStandingSet(storyId);
+        set = this.loadSet(storyId);
+      }
+    }
 
+    let systemMessage: string | undefined;
+    if (set.messages.length === 0) {
+      const systemParts = [this.directorPrompt, '', '## Narrative Profile', inbound.profileGuidance];
+      if (readerTaste.length > 0) systemParts.push('', '## Reader Taste', readerTaste);
+      systemMessage = systemParts.join('\n');
+      const opening: string[] = [];
+      if (desk.length > 0) opening.push('### Stage Desk\n' + desk.map(formatDeskBlock).join('\n\n'));
+      if (latest?.body) opening.push('### End of the Previous Unit (continue from here)\n' + trailingExcerpt(latest.body));
+      userMessage = [...opening, ...turnParts].join('\n\n');
+    }
+
+    const turn: Slot0Turn = { storyId, setId: set.setId, signature, systemMessage, userMessage, deskSnapshot };
+    const messages: ChatMessage[] = [
+      ...(systemMessage !== undefined ? [{ role: 'system' as const, content: systemMessage }] : set.messages),
+      { role: 'user', content: userMessage },
+    ];
     const samplers = { ...this.defaultSamplers, ...(input.samplersOverride ?? {}) };
     const textFilter = new ThinkingMarkupFilter(input.onToken);
     const completion = await this.options.scheduler.run(
@@ -277,7 +395,7 @@ export class Slot0Writer {
         this.options.client.applyTemplateAndComplete({
           id_slot: 0,
           messages,
-          suppressThinking: true,
+          suppressThinking: !(this.options.enableThinking ?? false),
           cache_prompt: true,
           ...samplers,
           signal: slotSignal,
@@ -285,12 +403,15 @@ export class Slot0Writer {
           traceMeta: {
             storyId: path.basename(input.repoDir),
             phase: 'slot0_generate',
+            unitId: input.unitId,
           },
         })
     );
     const text = textFilter.finish().trim();
+    if (input.unitId) this.saveSet(storyId, { ...this.loadSet(storyId), pending: { ...turn, unitId: input.unitId } });
 
     return {
+      turn,
       text,
       prompt: completion.prompt,
       timings: completion.timings,

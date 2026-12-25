@@ -76,7 +76,7 @@ it('reports persisted recovery markers, staged lookahead, and FreeHand transcrip
   const readRecovery = async (id: string) => (await fetch(new URL(`/api/stories/${id}/state`, server.url)).then((r) => r.json()) as { recovery: Record<string, unknown> }).recovery;
   expect(await readRecovery('recover')).toMatchObject({ hasPendingReconcile: true, pendingReason: 'unit_04', stagedUnit: 'unit_05' });
   fs.writeFileSync(runtimeFile, JSON.stringify({ cycleA: { pendingDeskDelta: 'DeskDelta: updated pointers.' } }));
-  expect(await readRecovery('recover')).toMatchObject({ hasPendingReconcile: true, pendingReason: 'A desk update is waiting to be applied to the next unit.', stagedUnit: 'unit_05' });
+  expect(await readRecovery('recover')).toEqual({ hasPendingReconcile: false, stagedUnit: 'unit_05' });
   fs.rmSync(runtimeFile, { force: true }); fs.rmSync(path.join(repoDir, 'staged', 'unit_05.md'), { force: true });
   expect(await readRecovery('recover')).toEqual({ hasPendingReconcile: false });
 

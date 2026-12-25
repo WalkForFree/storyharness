@@ -852,6 +852,8 @@ button:disabled {
 .recovery-unit { display:inline-block; max-width:min(240px,55vw); overflow:hidden; text-overflow:ellipsis; vertical-align:middle; padding:2px 6px; border:1px solid var(--accent-line); border-radius:999px; background:var(--paper); color:var(--accent); font:10px ui-monospace,monospace; white-space:nowrap; }
 .model-profile-entry { gap:7px; }
 .model-profile-entry small { max-width:140px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; padding:3px 7px; border:1px solid var(--rule); border-radius:999px; color:var(--ink-3); font:10px ui-monospace,monospace; }
+/* .mp-toggle-row: boolean switches in the model profile form */
+.mp-toggle-row { display:flex; align-items:center; gap:8px; }
 @media (max-width:720px) { .mp-body { grid-template-columns:minmax(0,1fr); grid-template-rows:minmax(110px, .35fr) minmax(0,1fr); } .mp-sidebar { border-right:0; border-bottom:1px solid var(--rule); } .mp-list { display:flex; gap:6px; } .mp-profile-row { min-width:150px; align-self:flex-start; } .mp-grid.three { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width:520px) { .mp-header,.mp-footer { padding:9px; } .mp-subhead { flex-wrap:wrap; } .mp-grid,.mp-grid.three { grid-template-columns:minmax(0,1fr); } .mp-footer > div { gap:5px; } }
 .genesis-modal > .modal-top { position: sticky; top: -26px; z-index: 2; padding-top: 26px; background: var(--paper); }

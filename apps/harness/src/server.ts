@@ -20,6 +20,28 @@ import type { ModelProfile } from '@story-harness/shared';
 
 const SSE_KEEPALIVE_MS = 5_000;
 
+/** Profile-derived sampler and budget settings for a story's Slot 0 and Slot 1 engines. */
+export function deriveStoryEngineOptions(profile: ModelProfile) {
+  const budgets = deriveContextBudgets(
+    profile,
+    runtimeContextLimit(profile.safety.fallback_n_ctx),
+    profile.execution_mode === 'freehand_single' ? 1 : 3
+  );
+  return {
+    slot0: {
+      samplers: profile.samplers,
+      compactionWarnTokens: budgets.compactionWarnTokens,
+      enableThinking: profile.reasoning.slot0_enable_thinking,
+    },
+    slot1: {
+      ctxLimit: budgets.slotCtx,
+      deskShowrunnerBudget: budgets.deskShowrunnerTokens,
+      toolBudgetTokens: profile.reasoning.slot1_tool_budget_tokens,
+      compactionWarnTokens: budgets.compactionWarnTokens,
+    },
+  };
+}
+
 export interface HarnessServerOptions {
   port?: number;
   hostname?: string;
@@ -178,16 +200,18 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
   const profilesDir = path.resolve(opts.profilesDir ?? path.dirname(defaultProfilePath));
   let activeProfileFile = opts.activeProfileFile ?? (opts.profilesDir ? `${modelProfile.name ?? 'gemma4_26b'}.yaml` : path.basename(defaultProfilePath));
   const scheduler = opts.scheduler ?? new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2 = new Slot2Service({ client, scheduler, stateDir, compactionWarnRatio: modelProfile.ratios.compaction_warn_ratio });
+  const slot2 = new Slot2Service({ client, scheduler, stateDir, compactionWarnRatio: modelProfile.ratios.compaction_warn_ratio, fallbackNCtx: modelProfile.safety.fallback_n_ctx });
   const createSessionZero = (profile: ModelProfile) => new SessionZeroService({
     client,
     scheduler,
-    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio }),
+    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio, fallbackNCtx: profile.safety.fallback_n_ctx }),
     includeLayoutExamples: profile.include_layout_examples,
     stateDir,
     onTrace: traceLogger.record,
     fallbackNCtx: profile.safety.fallback_n_ctx,
     compactionWarnRatio: profile.ratios.compaction_warn_ratio,
+    maxSteps: profile.safety.safety_max_steps,
+    reasoningBudget: profile.reasoning.slot2_tool_budget_tokens,
   });
   let sessionZero = createSessionZero(modelProfile);
   const stories = new Map<string, StoryRuntime>();
@@ -198,20 +222,15 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     const existing = stories.get(id); if (existing) return existing;
     const repoDir = manager.storyDir(id);
     if (!manager.exists(id)) throw new HarnessHttpError(404, 'NOT_FOUND', `Story ${id} was not found.`);
-    const slot0 = new Slot0Writer({ client, scheduler });
-    const contextBudgets = deriveContextBudgets(
-      modelProfile,
-      runtimeContextLimit(),
-      modelProfile.execution_mode === 'freehand_single' ? 1 : 3
-    );
+    const engineOptions = deriveStoryEngineOptions(modelProfile);
+    const slot0 = new Slot0Writer({ client, scheduler, stateDir, storyId: id, ...engineOptions.slot0 });
     const slot1 = new Slot1Session({
       client,
       scheduler,
       slot2Service: slot2,
       repoDir,
       stateDir,
-      ctxLimit: contextBudgets.slotCtx,
-      deskShowrunnerBudget: contextBudgets.deskShowrunnerTokens,
+      ...engineOptions.slot1,
     });
     const cycleA = new CycleAEngine({ repoDir, slot0, slot1, slot2, stateDir });
     const cycleB = new CycleBEngine({ repoDir, slot0, slot1, slot2, stateDir, waitForSlot2: () => cycleA.waitForCommit() });
@@ -426,7 +445,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
         const active = activeIgnitions.get(id);
         if (active) { active.controller.abort(new DOMException('Draft discarded', 'AbortError')); await active.done.catch(() => undefined); }
         if (runGit(repoDir, ['tag', '--list', 'unit_00']).stdout.trim() && url.searchParams.get('force') !== '1') return response(errorBody({ status: 409, code: 'CONFLICT', message: 'Committed stories require force=1 to delete.' }), 409);
-        fs.rmSync(repoDir, { recursive: true, force: true }); fs.rmSync(path.resolve(stateDir, id), { recursive: true, force: true }); fs.rmSync(path.join(stateDir, `${id}.json`), { force: true });
+        fs.rmSync(repoDir, { recursive: true, force: true }); fs.rmSync(path.resolve(stateDir, id), { recursive: true, force: true }); fs.rmSync(path.join(stateDir, `${id}.json`), { force: true }); fs.rmSync(path.join(stateDir, `${id}.slot0.json`), { force: true });
         stories.delete(id); return response({ ok: true, id });
       }
       if (rest[0] === 'brainstorm' && req.method === 'POST') {
@@ -471,12 +490,6 @@ export function readStoryRecoveryState(storyId: string, repoDir: string, stateDi
       if (pending && typeof pending === 'object' && typeof (pending as Record<string, unknown>).unitId === 'string' && typeof (pending as Record<string, unknown>).unitPath === 'string') {
         recovery.hasPendingReconcile = true;
         recovery.pendingReason = String((pending as Record<string, unknown>).unitId);
-      } else {
-        const deskDelta = (runtime.cycleA as { pendingDeskDelta?: unknown } | undefined)?.pendingDeskDelta;
-        if (typeof deskDelta === 'string' && deskDelta.trim()) {
-          recovery.hasPendingReconcile = true;
-          recovery.pendingReason = 'A desk update is waiting to be applied to the next unit.';
-        }
       }
     }
   } catch { /* missing or malformed runtime state does not imply pending work */ }

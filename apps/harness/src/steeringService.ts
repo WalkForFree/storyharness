@@ -67,6 +67,7 @@ export class SteeringService {
     this.options.slot1.appendSteering(`[Reader Hard Pivot: ${input.pivotInstruction}]`);
     this.options.cycleA?.resetState();
     this.options.cycleB?.resetState();
+    await this.options.slot0.resetStandingSet(path.basename(repoDir));
     const profilePath = path.join(repoDir, 'narrative_profile.yaml');
     const profile = fs.existsSync(profilePath) ? YAML.parse(readTextNormalized(profilePath)) as { preferred_cycle?: string } : {};
     if (profile.preferred_cycle === 'B' && this.options.cycleB) {

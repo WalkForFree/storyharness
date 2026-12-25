@@ -65,17 +65,19 @@ export class CycleBEngine {
       turnRequest.external_input ? `### External Input\n${turnRequest.external_input}` : '',
       turnRequest.metadata ? `### Turn Metadata\n${JSON.stringify(turnRequest.metadata)}` : '',
     ].filter(Boolean).join('\n\n');
+    // Slot 0 gets the desk (as a delta), constraints and input from its writer; only the compass is extra.
+    const writerContext = `### Macro Compass\n${macro}`;
     const verifyBeforeDisplay = inbound.profile.strict_engine_authority || (inbound.profile.agency_lock && inbound.profile.preDisplayVerify === true);
     turnRequest.onStatus?.(verifyBeforeDisplay ? 'Checking the scene against constraints…' : 'Slot 0 writing from your direction…');
     let gen = await slot0.generateUnit({
-      repoDir, activeBeats: [], strand: 'main', externalInput: turnRequest.external_input,
+      repoDir, unitId, activeBeats: [], strand: 'main', externalInput: turnRequest.external_input,
       worldConstraints: turnRequest.world_constraints, profileOverride: turnRequest.narrative_profile,
-      trailingContext: formatted, onToken: verifyBeforeDisplay ? undefined : turnRequest.onToken, signal: turnRequest.signal,
+      trailingContext: writerContext, onToken: verifyBeforeDisplay ? undefined : turnRequest.onToken, signal: turnRequest.signal,
     });
     if (verifyBeforeDisplay) {
       let gate = await slot1.verifyLiveTurn(gen.text, `${formatted}\n\n${inbound.worldConstraints}`, turnRequest.signal);
       if (!gate.valid) {
-        gen = await slot0.generateUnit({ repoDir, activeBeats: [], strand: 'main', externalInput: `${turnRequest.external_input}\n\nCorrect this authority violation: ${gate.reason}`, worldConstraints: turnRequest.world_constraints, profileOverride: turnRequest.narrative_profile, trailingContext: formatted, signal: turnRequest.signal });
+        gen = await slot0.generateUnit({ repoDir, unitId, activeBeats: [], strand: 'main', externalInput: `${turnRequest.external_input}\n\nCorrect this authority violation: ${gate.reason}`, worldConstraints: turnRequest.world_constraints, profileOverride: turnRequest.narrative_profile, trailingContext: writerContext, signal: turnRequest.signal });
         gate = await slot1.verifyLiveTurn(gen.text, `${formatted}\n\n${inbound.worldConstraints}`, turnRequest.signal);
       }
       if (!gate.valid) throw new Error(`Slot 1 turn gate rejected the turn after one retry: ${gate.reason}`);
@@ -84,6 +86,7 @@ export class CycleBEngine {
     const unitPath = `units/${unitId}.md`;
     const frontmatter = YAML.stringify({ strand: 'main', ...(this.latestUnit(repoDir) ? { relation: `after ${this.latestUnit(repoDir)}` } : {}), meaning: turnRequest.external_input.slice(0, 180) || `Interactive turn ${unitId}` }).trimEnd();
     writeTextNormalized(path.join(repoDir, unitPath), `---\n${frontmatter}\n---\n${gen.text.trim()}\n`);
+    slot0.commitUnitToTape(path.basename(repoDir), unitId, gen.text, gen.turn);
     const signalsPromise = (async () => {
       turnRequest.onStatus?.('Consulting assistant and committing archive changes…');
       const strict = inbound.profile.strict_engine_authority;
