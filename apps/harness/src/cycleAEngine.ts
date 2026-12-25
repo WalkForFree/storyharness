@@ -130,6 +130,17 @@ function applyAuditPatches(prose: string, audit: AuditVerdict): string {
 }
 
 /**
+ * The one beat being rendered, carrying the queue's locks plus its own, so that
+ * Slot 0 writes and the audit checks against the same set.
+ */
+function nextLockedBeat(queue: BeatQueue): { beats: BeatQueue['beats']; canonLocks: string[] } {
+  const beat = queue.beats[0];
+  if (!beat) return { beats: [], canonLocks: queue.canon_locks };
+  const canonLocks = [...new Set([...queue.canon_locks, ...(beat.canon_locks ?? [])])];
+  return { beats: [{ ...beat, canon_locks: canonLocks }], canonLocks };
+}
+
+/**
  * Cycle A (Top-Down / Script-First) orchestrator:
  * - Mode A (Live-Edge) for cold start / post-pivot when staged/ is empty
  * - Mode B (Steady-State Staged, max_lead = 1) with Wait Barrier between Slot 2 desk updates and Slot 0 staging
@@ -235,8 +246,8 @@ export class CycleAEngine {
     opts.onStatus?.('Slot 0 writing the scene…');
     const gen = await slot0.generateUnit({
       repoDir,
-      activeBeats: this.activeBeatQueue.beats.slice(0, 1),
-      canonLocks: this.activeBeatQueue.canon_locks,
+      activeBeats: nextLockedBeat(this.activeBeatQueue).beats,
+      canonLocks: nextLockedBeat(this.activeBeatQueue).canonLocks,
       strand,
       externalInput: opts.externalInput,
       worldConstraints: opts.worldConstraints,
@@ -250,7 +261,7 @@ export class CycleAEngine {
     const auditRes = await slot1.auditAndHarvest(
       unitId,
       gen.text,
-      this.activeBeatQueue.beats.slice(0, 1),
+      nextLockedBeat(this.activeBeatQueue).beats,
       opts.signal,
       { world_constraints: opts.worldConstraints }
     );
@@ -356,7 +367,7 @@ export class CycleAEngine {
       const auditRes = await slot1.auditAndHarvest(
         parsed.unitId,
         parsed.body,
-        this.activeBeatQueue.beats.slice(0, 1),
+        nextLockedBeat(this.activeBeatQueue).beats,
         opts.signal,
         { world_constraints: opts.worldConstraints }
       );
@@ -405,8 +416,8 @@ export class CycleAEngine {
 
     const gen = await slot0.generateUnit({
       repoDir,
-      activeBeats: this.activeBeatQueue.beats.slice(0, 1),
-      canonLocks: this.activeBeatQueue.canon_locks,
+      activeBeats: nextLockedBeat(this.activeBeatQueue).beats,
+      canonLocks: nextLockedBeat(this.activeBeatQueue).canonLocks,
       strand,
       externalInput: opts.externalInput,
       worldConstraints: opts.worldConstraints,
@@ -429,7 +440,7 @@ export class CycleAEngine {
     const auditRes = await slot1.auditAndHarvest(
       unitId,
       gen.text,
-      this.activeBeatQueue.beats.slice(0, 1),
+      nextLockedBeat(this.activeBeatQueue).beats,
       opts.signal,
       { world_constraints: opts.worldConstraints }
     );

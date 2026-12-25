@@ -553,7 +553,7 @@ printf "# Desk: Showrunner\\n- [[entities/elena.md#main/Showrunner]]\\n" > desk_
 
     // Verify Slot 1 messages[] did NOT retain raw audit prompt or patch boilerplate
     const serializedMessages = slot1.getMessages().map((m) => m.content ?? '').join('\n');
-    expect(serializedMessages).toContain('[Unit unit_01 Approved | Delivered beats: beat_01');
+    expect(slot1.getPendingNotes().join('\n')).toContain('[Unit unit_01 Approved | Delivered beats: beat_01');
     expect(serializedMessages).not.toContain('Perform a single-pass mechanical and continuity audit');
 
     // beat_01 was consumed, beat_02 remains active

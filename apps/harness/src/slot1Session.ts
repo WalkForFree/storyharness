@@ -19,9 +19,10 @@ import {
   runGit,
   writeTextNormalized,
 } from '@story-harness/repo';
+import { cleanAuthorIntent, isValidAuthorIntent } from './authorIntent.ts';
 import { createPreload, derivePreloadBudget, fetchSlotCtx } from './preloadBudget.ts';
 import { loadPrompt } from './prompts.ts';
-import type { Slot2Service } from './slot2Service.ts';
+import { formatArchiveListing, type Slot2Service } from './slot2Service.ts';
 
 export const BeatSchema = z.object({
   beat_id: z.string().min(1),
@@ -159,6 +160,13 @@ function parseBeatQueue(raw: string): BeatQueue {
   return BeatQueueSchema.parse(normalized);
 }
 
+/** Headings and section entries of an archive INDEX.md, without link targets. */
+function indexTitles(index: string): string[] {
+  return index.split('\n')
+    .filter((line) => /^\s*(?:#{1,6}|[-*])\s+/.test(line))
+    .map((line) => line.replace(/\]\([^)]*\)/g, ']').trim());
+}
+
 export interface AuditRules {
   world_constraints?: unknown;
   narrative_profile?: unknown;
@@ -176,6 +184,8 @@ export interface Slot1SessionOptions {
   deskShowrunnerBudget?: number;
   temperature?: number;
   stateDir?: string;
+  /** reasoning_budget_tokens for tool-enabled planning turns (default 384). */
+  toolBudgetTokens?: number;
 }
 
 interface Slot1Checkpoint {
@@ -184,6 +194,7 @@ interface Slot1Checkpoint {
   messages: ChatMessage[];
   messageLength: number;
   authorIntent: string;
+  pendingNotes?: string[];
 }
 
 /**
@@ -204,6 +215,9 @@ export class Slot1Session {
   private lastCacheHitPct = 0;
   private readonly sessionStartedAt = performance.now();
   private pendingActBreak = false;
+  private readonly toolBudgetTokens: number;
+  /** Harness notes awaiting the next user turn, so messages[] keeps alternating roles. */
+  private pendingNotes: string[];
   private readonly checkpoints = new Map<string, Slot1Checkpoint>();
   private readonly backgroundEvolutions = new Set<Promise<string>>();
 
@@ -214,6 +228,8 @@ export class Slot1Session {
     this.ctxLimit = options.ctxLimit ?? runtimeContextLimit();
     this.compactionWarnTokens = options.compactionWarnTokens ?? Math.floor(this.ctxLimit * 0.75);
     this.actConsolidateThreshold = options.actConsolidateThreshold ?? Math.floor(this.ctxLimit * 0.92);
+    this.toolBudgetTokens = options.toolBudgetTokens ?? 384;
+    this.pendingNotes = this.loadPendingNotes();
     this.messages = this.loadMessages() ?? this.buildInitialMessages();
     if (runGit(options.repoDir, ['rev-parse', '--verify', 'refs/tags/unit_00']).exitCode === 0 && !this.loadCheckpoint('unit_00')) {
       this.checkpoint('unit_00');
@@ -244,11 +260,15 @@ export class Slot1Session {
         );
       }
     }
-    const recentUnits = sortUnitFilesByNumber(listMarkdownFiles(path.join(this.options.repoDir, 'units'), new Set(['TIMELINE.md']))).slice(-2);
-    if (recentUnits.length) initContextParts.push('', '## Recent Published Units', recentUnits.map((file) => parseUnitMarkdown(path.basename(file), readTextNormalized(path.join(this.options.repoDir, 'units', file))).body).join('\n\n'));
-    if (extraRecap && extraRecap.trim().length > 0) {
-      initContextParts.push('', '## Recent Published Units', extraRecap.trim());
+    let recap = extraRecap?.trim();
+    if (!recap) {
+      recap = sortUnitFilesByNumber(listMarkdownFiles(path.join(this.options.repoDir, 'units'), new Set(['TIMELINE.md'])))
+        .slice(-2)
+        .map((file) => parseUnitMarkdown(path.basename(file), readTextNormalized(path.join(this.options.repoDir, 'units', file))).body)
+        .join('\n\n');
     }
+    if (recap) initContextParts.push('', '## Recent Published Units', recap);
+    initContextParts.push('', this.buildRepoMap([this.authorPrompt, ...initContextParts].join('\n')));
     initContextParts.push(formatRuntimeMeter({ ctxTokens: countTokens(initContextParts.join('\n')), ctxLimit: this.ctxLimit, cacheHitPct: 0, elapsedMs: 0 }));
 
     return [
@@ -256,6 +276,33 @@ export class Slot1Session {
       { role: 'user', content: initContextParts.join('\n') },
       { role: 'assistant', content: 'Understood. Author session anchored and ready.' },
     ];
+  }
+
+  /** What exists on disk: archive paths, plus entity and archive indexes while they fit. */
+  private buildRepoMap(fixedText: string): string {
+    const { repoDir } = this.options;
+    const listing = ['## Archives', ...formatArchiveListing(repoDir)].join('\n');
+    const map = createPreload(derivePreloadBudget(
+      this.ctxLimit, fixedText, this.compactionWarnTokens / this.ctxLimit
+    ));
+    map.require(listing);
+    const add = (title: string, rel: string, render: (text: string) => string) => {
+      const file = path.join(repoDir, rel);
+      if (!fs.existsSync(file)) return;
+      map.add(`## ${title}\n${render(readTextNormalized(file)).trim()}`, `Omitted (token budget): ${rel}; use consult_assistant.`);
+    };
+    add('Entity Index', 'entities/INDEX.md', (text) => text);
+    const archiveRoot = path.join(repoDir, 'archives');
+    if (fs.existsSync(archiveRoot)) {
+      for (const name of fs.readdirSync(archiveRoot).sort()) {
+        add(`Sections: archives/${name}`, `archives/${name}/INDEX.md`, (text) => indexTitles(text).join('\n'));
+      }
+    }
+    return map.text();
+  }
+
+  getPendingNotes(): readonly string[] {
+    return this.pendingNotes;
   }
 
   getMessages(): readonly ChatMessage[] {
@@ -271,6 +318,7 @@ export class Slot1Session {
       messages: structuredClone(this.messages),
       messageLength: this.messages.length,
       authorIntent: authorIntentSnapshot,
+      pendingNotes: [...this.pendingNotes],
     });
     this.persistCheckpoints();
   }
@@ -279,6 +327,7 @@ export class Slot1Session {
     const checkpoint = this.checkpoints.get(unitTag) ?? this.loadCheckpoint(unitTag);
     if (!checkpoint) throw new Error(`No Slot 1 checkpoint exists for ${unitTag}.`);
     this.messages = structuredClone(checkpoint.messages);
+    this.pendingNotes = [...(checkpoint.pendingNotes ?? [])];
     const targetNumber = Number(unitTag.match(/\d+/)?.[0] ?? Number.MAX_SAFE_INTEGER);
     for (const key of this.checkpoints.keys()) {
       const keyNumber = Number(key.match(/\d+/)?.[0] ?? Number.MAX_SAFE_INTEGER);
@@ -287,6 +336,7 @@ export class Slot1Session {
     const intentPath = path.join(this.options.repoDir, 'author_intent.md');
     writeTextNormalized(intentPath, checkpoint.authorIntentSnapshot ?? checkpoint.authorIntent);
     this.persistCheckpoints();
+    this.persistMessages();
   }
 
   private checkpointFile(): string | undefined {
@@ -323,7 +373,33 @@ export class Slot1Session {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     let state: Record<string, unknown> = {};
     try { if (fs.existsSync(file)) state = JSON.parse(readTextNormalized(file)) as Record<string, unknown>; } catch { /* replace corrupt runtime state */ }
-    writeTextNormalized(file, JSON.stringify({ ...state, slot1Messages: this.messages }, null, 2) + '\n');
+    writeTextNormalized(file, JSON.stringify({ ...state, slot1Messages: this.messages, slot1PendingNotes: this.pendingNotes }, null, 2) + '\n');
+  }
+
+  private loadPendingNotes(): string[] {
+    const file = this.checkpointFile(); if (!file || !fs.existsSync(file)) return [];
+    try {
+      const value = (JSON.parse(readTextNormalized(file)) as { slot1PendingNotes?: unknown }).slot1PendingNotes;
+      return Array.isArray(value) ? value.filter((note): note is string => typeof note === 'string') : [];
+    } catch { return []; }
+  }
+
+  private bufferNote(note: string): void { this.pendingNotes.push(note); this.persistMessages(); }
+
+  /** Sends pending notes at the head of a new user turn. */
+  private appendTurnRequest(content: string): { message: ChatMessage; notes: string[] } {
+    const notes = this.pendingNotes;
+    this.pendingNotes = [];
+    return { message: this.appendMeteredUser([...notes, content].join('\n\n')), notes };
+  }
+
+  /** Drops a failed turn (request and any tool rounds) and keeps its notes pending. */
+  private rollbackTurn(turn: { message: ChatMessage; notes: string[] }): void {
+    const index = this.messages.indexOf(turn.message);
+    if (index < 0) return;
+    this.messages.splice(index);
+    this.pendingNotes = [...turn.notes, ...this.pendingNotes];
+    this.persistMessages();
   }
 
   private pushMessage(message: ChatMessage): void { this.messages.push(message); this.persistMessages(); }
@@ -370,12 +446,12 @@ export class Slot1Session {
   private async runMacroplotEvolution(recentTurnsSummary: string, deskDelta?: string, signal?: AbortSignal): Promise<string> {
     const compassPath = path.join(this.options.repoDir, 'macro_compass.md');
     const previous = fs.existsSync(compassPath) ? readTextNormalized(compassPath) : '## Macro Compass\n(no active macro guidance)\n';
-    const request: ChatMessage = { role: 'user', content: [
+    const request = [
       loadPrompt('slot1_macro_evolve'),
       '### Current Macro Compass', previous, '### Recent Turns', recentTurnsSummary,
       deskDelta ? `### Slot 2 Desk Delta\n${deskDelta}` : '',
-    ].filter(Boolean).join('\n\n') };
-    const appendedRequest = this.appendMeteredUser(request.content ?? '');
+    ].filter(Boolean).join('\n\n');
+    const turn = this.appendTurnRequest(request);
     let res;
     try {
       for (let round = 0; round < 4; round++) {
@@ -384,7 +460,7 @@ export class Slot1Session {
             id_slot: 1,
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
-            reasoning_budget_tokens: 384,
+            reasoning_budget_tokens: this.toolBudgetTokens,
             reasoning_budget_message: '\n\nI have enough to act now.\n',
             tools: [CONSULT_ASSISTANT_TOOL],
             messages: this.messages,
@@ -414,7 +490,7 @@ export class Slot1Session {
       }
       if (!res) throw new Error('Slot1Session.evolveMacroplot did not receive a response.');
     } catch (error) {
-      if (this.messages.at(-1) === appendedRequest) { this.messages.pop(); this.persistMessages(); }
+      this.rollbackTurn(turn);
       throw error;
     }
     this.recordTimings(res.timings);
@@ -425,7 +501,7 @@ export class Slot1Session {
     return compass;
   }
 
-  appendSteering(message: string): void { this.appendMeteredUser(message); }
+  appendSteering(message: string): void { this.bufferNote(message); }
   preemptBackground(): number { return this.options.scheduler.preemptLow(1); }
 
   async verifyLiveTurn(text: string, worldFacts: string, signal?: AbortSignal): Promise<{ valid: boolean; reason: string }> {
@@ -502,6 +578,7 @@ export class Slot1Session {
   ): Promise<{ queue: BeatQueue; timings?: LlamaTimings; consultCount: number }> {
     const promptParts: string[] = [
       'Draft the next 1 to 3 unit Beat Queue (`ordering`, `beats`, `canon_locks`) as JSON.',
+      'If a planned beat touches an upcoming phase, mechanic, location, or character not already expanded on your desk, call consult_assistant first instead of guessing.',
     ];
     if (deskDelta && deskDelta.trim().length > 0) {
       promptParts.push('', '### Latest Archive Desk Delta', deskDelta.trim());
@@ -510,8 +587,18 @@ export class Slot1Session {
       promptParts.push('', '### Author/Reader Direction', direction.trim());
     }
 
-    this.appendMeteredUser(promptParts.join('\n'));
+    const turn = this.appendTurnRequest(promptParts.join('\n'));
+    try {
+      return await this.completeBeatDraft(signal);
+    } catch (error) {
+      this.rollbackTurn(turn);
+      throw error;
+    }
+  }
 
+  private async completeBeatDraft(
+    signal?: AbortSignal
+  ): Promise<{ queue: BeatQueue; timings?: LlamaTimings; consultCount: number }> {
     let consultCount = 0;
     let lastTimings: LlamaTimings | undefined;
 
@@ -523,7 +610,7 @@ export class Slot1Session {
             id_slot: 1,
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
-            reasoning_budget_tokens: 384,
+            reasoning_budget_tokens: this.toolBudgetTokens,
             reasoning_budget_message: '\n\nI have enough to act now.\n',
             tools: [CONSULT_ASSISTANT_TOOL],
             // llama.cpp rejects combining json_schema response_format with tools.
@@ -605,7 +692,7 @@ export class Slot1Session {
             id_slot: 1,
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
-            reasoning_budget_tokens: 384,
+            reasoning_budget_tokens: this.toolBudgetTokens,
             reasoning_budget_message: '\n\nI have enough to act now.\n',
             // Keep the same tool definition as the first planning call so llama.cpp
             // can reuse Slot 1's exact prompt prefix. JSON is validated locally.
@@ -715,14 +802,11 @@ export class Slot1Session {
 
     const verdict = AuditVerdictSchema.parse(extractJsonPayload(res.content));
 
-    // Append only the concise approval summary; the raw audit prompt and diffs stay ephemeral.
+    // Buffer only the concise approval summary; the raw audit prompt and diffs stay ephemeral.
     const delivered =
       verdict.completed_beats.length > 0 ? verdict.completed_beats.join(', ') : 'none';
     const hooks = verdict.hooks_kept.length > 0 ? verdict.hooks_kept.join('; ') : 'none';
-    this.pushMessage({
-      role: 'assistant',
-      content: `[Unit ${unitId} Approved | Delivered beats: ${delivered} | Hooks kept: ${hooks}]`,
-    });
+    this.bufferNote(`[Unit ${unitId} Approved | Delivered beats: ${delivered} | Hooks kept: ${hooks}]`);
 
     return { verdict, timings: res.timings };
   }
@@ -743,7 +827,7 @@ export class Slot1Session {
 
     const consolidateReq: ChatMessage = {
       role: 'user',
-      content: `${loadPrompt('slot1_act_consolidate', this.options.promptsDir)}\n${formatRuntimeMeter({ ctxTokens: tokensBefore, ctxLimit: this.ctxLimit, cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
+      content: `${[...this.pendingNotes, loadPrompt('slot1_act_consolidate', this.options.promptsDir)].join('\n\n')}\n${formatRuntimeMeter({ ctxTokens: tokensBefore, ctxLimit: this.ctxLimit, cacheHitPct: this.lastCacheHitPct, elapsedMs: performance.now() - this.sessionStartedAt })}`,
     };
 
     const res = await this.options.scheduler.run(
@@ -762,8 +846,17 @@ export class Slot1Session {
         })
     );
 
-    const updatedIntent = res.content.trim() || '# Author Intent\n';
-    writeTextNormalized(path.join(repoDir, 'author_intent.md'), updatedIntent + '\n');
+    const updatedIntent = cleanAuthorIntent(
+      res.content.replace(/\[\[ACT_BREAK_READY\]\]/g, '').replace(/^[ \t]*\[meter:[^\n]*$/gm, '')
+    );
+    if (isValidAuthorIntent(updatedIntent)) {
+      writeTextNormalized(path.join(repoDir, 'author_intent.md'), updatedIntent + '\n');
+      this.pendingNotes = [];
+    } else if (tokensBefore < this.actConsolidateThreshold) {
+      // Natural act break with an unusable rewrite: keep the session and retry later.
+      return { consolidated: false, tokensBefore };
+    }
+    // At the hard threshold the context is reset even if the old intent had to be kept.
 
     // Keep last 2 committed units as clean recap in reset context
     const unitFiles = sortUnitFilesByNumber(

@@ -228,7 +228,7 @@ function getLatestNumericUnit(repoDir: string): number {
 }
 
 /** Deterministic path-only listing of archives/; never reads archive prose. */
-function formatArchiveListing(repoDir: string): string[] {
+export function formatArchiveListing(repoDir: string): string[] {
   const root = path.join(repoDir, 'archives');
   const entriesOf = (dir: string) => fs.readdirSync(dir, { withFileTypes: true })
     .filter((entry) => !entry.name.startsWith('.'))

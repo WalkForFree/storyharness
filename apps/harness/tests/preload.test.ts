@@ -131,10 +131,9 @@ it('audit sends a fresh compact payload and keeps Slot 1 history clean', async (
     expect(user).toContain(fact);
   }
   expect(JSON.stringify(seen.messages)).not.toContain('OLD_UNRELATED_TURN');
-  // Only the pre-existing one-line approval summary is appended afterwards.
-  expect(slot1.getMessages().slice(0, before.length)).toEqual(before);
-  expect(slot1.getMessages()).toHaveLength(before.length + 1);
-  expect(slot1.getMessages().at(-1)!.content).toStartWith('[Unit unit_01 Approved');
+  // The approval summary is buffered, not appended.
+  expect(slot1.getMessages()).toEqual(before);
+  expect(slot1.getPendingNotes().at(-1)).toStartWith('[Unit unit_01 Approved');
 });
 
 it.each([
