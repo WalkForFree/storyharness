@@ -282,6 +282,15 @@ function findWindowsRgDir(): string | null {
   return null;
 }
 
+/** ripgrep executable for in-process callers, or null when none is found. */
+export function resolveRgPath(): string | null {
+  const envRg = process.env.RG_PATH;
+  if (envRg && fs.existsSync(envRg)) return envRg;
+  if (process.platform !== 'win32') return Bun.which('rg');
+  const dir = findWindowsRgDir();
+  return dir ? path.join(dir, 'rg.exe') : null;
+}
+
 export function resolveBashPath(): string {
   const envBash = process.env.BASH_PATH;
   if (envBash && fs.existsSync(envBash)) {

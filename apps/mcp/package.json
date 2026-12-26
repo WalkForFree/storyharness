@@ -1,0 +1,19 @@
+{
+  "name": "@story-harness/mcp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "scripts": {
+    "start": "bun src/index.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3"
+  },
+  "devDependencies": {
+    "@story-harness/harness": "workspace:*",
+    "@story-harness/repo": "workspace:*"
+  }
+}

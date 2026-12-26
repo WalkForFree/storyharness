@@ -516,6 +516,18 @@ export class LlamaClient {
     return headers;
   }
 
+  /** Unparsed request to llama-server with the configured base URL and auth headers. */
+  forward(
+    pathname: string,
+    init: { method: 'GET' | 'POST'; body?: string; signal?: AbortSignal },
+    slotId?: number
+  ): Promise<Response> {
+    const url = `${this.getSlotBaseUrl(slotId)}${pathname}`;
+    // Bun's default fetch timeout would cut off long generations.
+    const request = { ...init, headers: this.buildHeaders(), timeout: false } as RequestInit;
+    return this.fetchWithContext(url, request, pathname, slotId);
+  }
+
   private async fetchWithContext(
     url: string,
     init: RequestInit,

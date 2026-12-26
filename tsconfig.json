@@ -3,6 +3,8 @@
   "include": [
     "packages/*/src/**/*.ts",
     "packages/*/tests/**/*.ts",
-    "apps/harness/src/**/*.ts"
+    "apps/harness/src/**/*.ts",
+    "apps/mcp/src/**/*.ts",
+    "apps/mcp/tests/**/*.ts"
   ]
 }

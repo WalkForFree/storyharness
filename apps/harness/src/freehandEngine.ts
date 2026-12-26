@@ -29,6 +29,7 @@ import {
   type ModelProfile,
   type NarrativeProfile,
 } from '@story-harness/shared';
+import { writeReaderTaste } from './genesisSeeding.ts';
 import { formatInboundContext } from './inboundFormatter.ts';
 import { loadPrompt } from './prompts.ts';
 
@@ -45,6 +46,8 @@ export interface FreehandEngineOptions {
 export interface FreehandGenesisInput {
   premise: string;
   narrativeProfile?: Partial<NarrativeProfile>;
+  /** User-written prose preferences; kept as is in reader_taste.md. */
+  readerTaste?: string;
   signal?: AbortSignal;
   onPhase?: (phase: 'splitting_bible' | 'ingesting_canon' | 'refreshing_indexes' | 'synthesizing_intent' | 'committing_genesis') => void;
   onCheckpoint?: (step: GenesisStep, status: GenesisStepStatus, message?: string) => void;
@@ -281,6 +284,7 @@ export class FreehandEngine {
   async igniteStory(input: FreehandGenesisInput): Promise<{ repoDir: string; unitId: string; tag: string; commitHash: string; authorIntent: string }> {
     initStoryRepo(this.opts.repoDir, { profile: input.narrativeProfile });
     input.onCheckpoint?.('repo', 'done');
+    if (input.readerTaste?.trim()) writeReaderTaste(this.opts.repoDir, input.readerTaste);
     input.onCheckpoint?.('archives', 'skipped', 'FreeHand genesis does not run a separate archive ingestion checkpoint.');
     input.onCheckpoint?.('entities', 'running');
     input.onPhase?.('synthesizing_intent');
@@ -299,6 +303,8 @@ export class FreehandEngine {
     });
     input.onCheckpoint?.('entities', 'done');
     input.onCheckpoint?.('intent', 'done');
+    // The agent has repo access, so restore the user's own wording if it rewrote the file.
+    if (input.readerTaste?.trim()) writeReaderTaste(this.opts.repoDir, input.readerTaste);
 
     const intentPath = path.join(this.opts.repoDir, 'author_intent.md');
     const authorIntent = fs.existsSync(intentPath)
