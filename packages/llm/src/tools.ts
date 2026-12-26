@@ -94,6 +94,28 @@ export interface BashExecOptions {
   maxLines?: number;
 }
 
+export interface ToolExecMeta {
+  bashMs?: number;
+  gitCheckMs?: number;
+  lintMs?: number;
+  exitCode?: number | null;
+  timedOut?: boolean;
+  aborted?: boolean;
+  /** Size of the command output before truncation. */
+  rawChars: number;
+  /** Size of the string handed back to the model. */
+  returnedChars: number;
+  truncated: boolean;
+  lintOk?: boolean;
+  lintErrors?: string[];
+  lintWarnings?: string[];
+}
+
+export interface Slot2ToolCallResult {
+  output: string;
+  meta: ToolExecMeta;
+}
+
 export interface BashExecResult {
   ok: boolean;
   exitCode: number | null;
@@ -101,6 +123,7 @@ export interface BashExecResult {
   aborted: boolean;
   output: string;
   lint?: LintResult;
+  meta?: ToolExecMeta;
 }
 
 export function resolveBashTimeoutMs(
@@ -349,16 +372,26 @@ async function readStreamSafe(stream: ReadableStream<Uint8Array> | null): Promis
 export function truncateToolOutput(
   rawText: string,
   maxChars = 2500,
-  maxLines = 80
+  maxLines = 80,
+  multiFile = false
 ): string {
+  return truncateWithFlag(rawText, maxChars, maxLines, multiFile).text;
+}
+
+function truncateWithFlag(
+  rawText: string,
+  maxChars: number,
+  maxLines: number,
+  multiFile: boolean
+): { text: string; truncated: boolean } {
   const normalized = normalizeNewlines(rawText);
-  if (normalized.length === 0) return '';
+  if (normalized.length === 0) return { text: '', truncated: false };
 
   const lines = normalized.split('\n');
   const approxTok = Math.max(1, Math.ceil(normalized.length / 4));
   const stats = `[output: ${lines.length} lines / ~${approxTok} tok]`;
   if (lines.length <= maxLines && normalized.length <= maxChars) {
-    return `${normalized}\n${stats}`;
+    return { text: `${normalized}\n${stats}`, truncated: false };
   }
 
   const kept: string[] = [];
@@ -382,7 +415,29 @@ export function truncateToolOutput(
   const keptText = kept.join('\n');
   const omittedChars = Math.max(0, normalized.length - keptText.length);
   // Counts cover everything the command printed, which may span several files.
-  return `${keptText}\n[combined command output: ${lines.length} lines / ~${approxTok} tok]\n[TRUNCATED: ${omittedLines} more lines (${omittedChars} chars) omitted — read one file at a time; use sed -n / rg to slice]`;
+  const hint = `${multiFile ? 'read one file at a time; ' : ''}use sed -n / rg to slice: sed -n 'X,Yp' <file> or rg -n -C 3`;
+  return {
+    text: `${keptText}\n[combined command output: ${lines.length} lines / ~${approxTok} tok]\n[TRUNCATED: ${omittedLines} more lines (${omittedChars} chars) omitted — ${hint}]`,
+    truncated: true,
+  };
+}
+
+/** True when the command names several files (or a file glob), so reading them one by one helps. */
+function readsSeveralFiles(command: string): boolean {
+  const files = command.match(/[^\s'"|;&<>]+\.(?:md|txt|yaml|yml|json)\b/gi) ?? [];
+  return new Set(files).size > 1 || files.some((file) => file.includes('*'));
+}
+
+function lintMeta(lint: LintResult): Pick<ToolExecMeta, 'lintOk' | 'lintErrors' | 'lintWarnings'> {
+  const oneLine = (e: LintResult['errors'][number]) => {
+    const loc = e.file ? `${e.file}${e.line ? `:${e.line}` : ''} ` : '';
+    return `[${e.code}] ${loc}${e.message}`.replace(/\s*\n\s*/g, ' ');
+  };
+  return { lintOk: lint.ok, lintErrors: lint.errors.map(oneLine), lintWarnings: lint.warnings.map(oneLine) };
+}
+
+function plainMeta(output: string): ToolExecMeta {
+  return { rawChars: output.length, returnedChars: output.length, truncated: false };
 }
 
 export function formatLintSuffix(lint: LintResult): string {
@@ -403,20 +458,39 @@ export function formatLintSuffix(lint: LintResult): string {
   return sections.join('\n');
 }
 
-function hasChangedArchiveFiles(repoDir: string): boolean {
-  const res = runGit(repoDir, ['status', '--porcelain', '-uall']);
-  if (res.exitCode !== 0) return false;
-  for (const line of res.stdout.split('\n')) {
-    if (line.length < 4) continue;
-    let filePart = line.slice(3).trim();
-    if (filePart.startsWith('"') && filePart.endsWith('"')) {
-      filePart = filePart.slice(1, -1);
+/**
+ * Content fingerprints of every dirty or untracked archive file. Comparing two of
+ * these tells whether a command itself changed anything, however dirty the tree was.
+ */
+function snapshotDirtyArchiveFiles(repoDir: string): Map<string, string> {
+  const snapshot = new Map<string, string>();
+  // -z keeps non-ASCII paths unquoted and unescaped.
+  const res = runGit(repoDir, ['status', '--porcelain', '-uall', '-z']);
+  if (res.exitCode !== 0) return snapshot;
+  const entries = res.stdout.split('\0');
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    if (entry.length < 4) continue;
+    const status = entry.slice(0, 2);
+    // Renames and copies are followed by their original path as a separate field.
+    if (/[RC]/.test(status)) i++;
+    const file = entry.slice(3);
+    if (!/\.(md|yaml|yml|json)$/i.test(file)) continue;
+    let fingerprint = 'missing';
+    try {
+      fingerprint = String(Bun.hash(fs.readFileSync(path.join(repoDir, file))));
+    } catch {
+      // deleted in the working tree
     }
-    const renameIdx = filePart.indexOf(' -> ');
-    if (renameIdx >= 0) filePart = filePart.slice(renameIdx + 4);
-    if (/\.(md|yaml|yml|json)$/i.test(filePart)) {
-      return true;
-    }
+    snapshot.set(file, `${status}:${fingerprint}`);
+  }
+  return snapshot;
+}
+
+function snapshotsDiffer(before: Map<string, string>, after: Map<string, string>): boolean {
+  if (before.size !== after.size) return true;
+  for (const [file, value] of after) {
+    if (before.get(file) !== value) return true;
   }
   return false;
 }
@@ -442,24 +516,19 @@ export async function executeBashTool(
   const bashPath = resolveBashPath();
 
   if (!options.allowGitWrite && attemptsDirectGitWrite(command)) {
-    return {
-      ok: false,
-      exitCode: null,
-      timedOut: false,
-      aborted: false,
-      output: 'Error: Slot 2 may not run git commit or git tag; commitUnit() is the deterministic commit path.',
-    };
+    const output = 'Error: Slot 2 may not run git commit or git tag; commitUnit() is the deterministic commit path.';
+    return { ok: false, exitCode: null, timedOut: false, aborted: false, output, meta: plainMeta(output) };
   }
 
   if (options.signal?.aborted) {
-    return {
-      ok: false,
-      exitCode: null,
-      timedOut: false,
-      aborted: true,
-      output: '[ABORTED before command start]',
-    };
+    const output = '[ABORTED before command start]';
+    return { ok: false, exitCode: null, timedOut: false, aborted: true, output, meta: { ...plainMeta(output), aborted: true } };
   }
+
+  const beforeStartedAt = performance.now();
+  const before = snapshotDirtyArchiveFiles(repoDir);
+  let gitCheckMs = performance.now() - beforeStartedAt;
+  const bashStartedAt = performance.now();
 
   const proc = Bun.spawn({
     cmd: [bashPath, '-c', command],
@@ -513,14 +582,16 @@ export async function executeBashTool(
     ),
   ]);
 
+  const bashMs = Math.round(performance.now() - bashStartedAt);
+
   const combinedParts: string[] = [];
   if (stdoutRaw.trim().length > 0) combinedParts.push(stdoutRaw.trimEnd());
   if (stderrRaw.trim().length > 0) combinedParts.push(stderrRaw.trimEnd());
   const combined = combinedParts.join('\n');
 
-  const truncated = truncateToolOutput(combined, maxChars, maxLines);
+  const { text, truncated } = truncateWithFlag(combined, maxChars, maxLines, readsSeveralFiles(command));
   const outSections: string[] = [];
-  if (truncated.length > 0) outSections.push(truncated);
+  if (text.length > 0) outSections.push(text);
 
   if (timedOut) {
     outSections.push(`[TIMEOUT after ${timeoutMs}ms]`);
@@ -531,18 +602,39 @@ export async function executeBashTool(
   }
 
   let lint: LintResult | undefined;
-  if (!timedOut && !aborted && hasChangedArchiveFiles(repoDir)) {
-    lint = lintRepo(repoDir);
-    outSections.push(formatLintSuffix(lint));
+  let lintMs: number | undefined;
+  if (!timedOut && !aborted) {
+    const afterStartedAt = performance.now();
+    const changed = snapshotsDiffer(before, snapshotDirtyArchiveFiles(repoDir));
+    gitCheckMs += performance.now() - afterStartedAt;
+    if (changed) {
+      const lintStartedAt = performance.now();
+      lint = lintRepo(repoDir);
+      lintMs = Math.round(performance.now() - lintStartedAt);
+      outSections.push(formatLintSuffix(lint));
+    }
   }
+  const output = outSections.join('\n');
 
   return {
     ok: !timedOut && !aborted && exitCode === 0 && (lint ? lint.ok : true),
     exitCode,
     timedOut,
     aborted,
-    output: outSections.join('\n'),
+    output,
     lint,
+    meta: {
+      bashMs,
+      gitCheckMs: Math.round(gitCheckMs),
+      ...(lintMs !== undefined ? { lintMs } : {}),
+      exitCode,
+      timedOut,
+      aborted,
+      rawChars: normalizeNewlines(combined).length,
+      returnedChars: output.length,
+      truncated,
+      ...(lint ? lintMeta(lint) : {}),
+    },
   };
 }
 
@@ -550,6 +642,7 @@ export interface StrReplaceResult {
   ok: boolean;
   output: string;
   lint?: LintResult;
+  meta?: ToolExecMeta;
 }
 
 /**
@@ -646,12 +739,15 @@ export function executeStrReplaceTool(
 
   writeTextNormalized(targetPath, updated);
 
+  const lintStartedAt = performance.now();
   const lint = lintRepo(repoRoot);
+  const lintMs = Math.round(performance.now() - lintStartedAt);
   const output = `Replaced 1 occurrence in ${posixRel}.\n${formatLintSuffix(lint)}`;
   return {
     ok: lint.ok,
     output,
     lint,
+    meta: { ...plainMeta(output), lintMs, ...lintMeta(lint) },
   };
 }
 
@@ -663,17 +759,27 @@ export async function executeSlot2ToolCall(
   toolCall: ToolCall,
   options: BashExecOptions = {}
 ): Promise<string> {
+  return (await executeSlot2ToolCallDetailed(repoDir, toolCall, options)).output;
+}
+
+/** Same dispatch as executeSlot2ToolCall, plus timing, size and lint metadata. */
+export async function executeSlot2ToolCallDetailed(
+  repoDir: string,
+  toolCall: ToolCall,
+  options: BashExecOptions = {}
+): Promise<Slot2ToolCallResult> {
+  const fail = (output: string): Slot2ToolCallResult => ({ output, meta: plainMeta(output) });
   let args: Record<string, unknown>;
   try {
     args = JSON.parse(toolCall.function.arguments || '{}') as Record<string, unknown>;
   } catch (err) {
-    return `Error: invalid JSON tool arguments for "${toolCall.function.name}": ${(err as Error).message}`;
+    return fail(`Error: invalid JSON tool arguments for "${toolCall.function.name}": ${(err as Error).message}`);
   }
 
   if (toolCall.function.name === 'bash') {
     const command = args.command;
     if (typeof command !== 'string' || command.trim().length === 0) {
-      return 'Error: bash tool requires a non-empty string "command" argument.';
+      return fail('Error: bash tool requires a non-empty string "command" argument.');
     }
     const requestedTimeout = args.timeout_s ?? args.timeout_sec;
     const maxS = options.maxTimeoutS ?? 300;
@@ -682,7 +788,8 @@ export async function executeSlot2ToolCall(
         ? Math.min(maxS, Math.max(1, Math.floor(requestedTimeout)))
         : options.timeoutSec;
     const res = await executeBashTool(repoDir, command, { ...options, timeoutSec });
-    return res.output || '[OK]';
+    const output = res.output || '[OK]';
+    return { output, meta: { ...(res.meta ?? plainMeta(output)), returnedChars: output.length } };
   }
 
   if (toolCall.function.name === 'str_replace') {
@@ -694,11 +801,11 @@ export async function executeSlot2ToolCall(
       typeof oldStr !== 'string' ||
       typeof newStr !== 'string'
     ) {
-      return 'Error: str_replace requires string arguments "path", "old_string", and "new_string".';
+      return fail('Error: str_replace requires string arguments "path", "old_string", and "new_string".');
     }
     const res = executeStrReplaceTool(repoDir, targetPath, oldStr, newStr);
-    return res.output;
+    return { output: res.output, meta: res.meta ?? plainMeta(res.output) };
   }
 
-  return `Error: unknown tool "${toolCall.function.name}". Only "bash" and "str_replace" are permitted.`;
+  return fail(`Error: unknown tool "${toolCall.function.name}". Only "bash" and "str_replace" are permitted.`);
 }

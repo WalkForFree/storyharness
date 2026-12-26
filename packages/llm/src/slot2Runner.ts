@@ -7,7 +7,7 @@ import {
   type ToolCall,
 } from './client.ts';
 import type { SlotScheduler, TaskPriority } from './scheduler.ts';
-import { executeSlot2ToolCall, getToolsForProfile } from './tools.ts';
+import { executeSlot2ToolCallDetailed, getToolsForProfile, type Slot2ToolCallResult } from './tools.ts';
 import { formatRuntimeMeter, runtimeContextLimit, type DeskMeterEntry } from './runtimeMeter.ts';
 
 // Kept as a compatibility export, but intentionally empty: host applications own their
@@ -222,12 +222,25 @@ export class Slot2AgentRunner {
     const revertOnFailure = req.revertOnFailure ?? this.options.revertOnFailure ?? true;
     const reasoningBudgetTokens = req.reasoningBudget ?? this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128);
     const repeatPenalty = req.repeatPenalty ?? this.options.repeatPenalty;
+    const runId = crypto.randomUUID();
     const trace = (entry: Record<string, unknown>) => {
-      const record = { at: new Date().toISOString(), ...entry };
-      if (this.options.traceLogger) this.options.traceLogger(record);
-      else this.options.client.writeTrace(entry);
-      if (this.options.traceFile) fs.appendFileSync(this.options.traceFile, `${JSON.stringify(record)}\n`, 'utf8');
+      const now = new Date().toISOString();
+      const record = { ts: now, at: now, runId, ...(req.traceMeta ?? {}), ...entry };
+      // Best-effort: a logging failure must never fail (and so revert) a run.
+      try {
+        if (this.options.traceLogger) this.options.traceLogger(record);
+        else this.options.client.writeTrace(record);
+        if (this.options.traceFile) fs.appendFileSync(this.options.traceFile, `${JSON.stringify(record)}\n`, 'utf8');
+      } catch {
+        // ignore
+      }
     };
+    const preserveChangesOnLimit = req.preserveChangesOnLimit ?? this.options.preserveChangesOnLimit ?? false;
+    const elapsedSince = (from: number) => Math.round(performance.now() - from);
+    let totalWaitMs = 0;
+    let totalLlmMs = 0;
+    let totalToolMs = 0;
+    let stepsStarted = 0;
 
     const messages: ChatMessage[] = [
       { role: 'system', content: systemPrompt },
@@ -240,6 +253,23 @@ export class Slot2AgentRunner {
     let lastTimings: LlamaTimings | undefined;
     let previousStepToolCalls = new Set<string>();
     const snapshot = revertOnFailure ? snapshotArchive(this.options.repoDir) : undefined;
+    const traceRunEnd = (status: string, extra: { error?: string; stepsUsed: number; reverted: boolean }) =>
+      trace({ slot: 2, endpoint: 'run_end', status, ...extra, runElapsedMs: elapsedSince(startedAt), totalWaitMs, totalLlmMs, totalToolMs });
+
+    trace({
+      slot: 2,
+      endpoint: 'run_start',
+      maxSteps,
+      maxDurationMs,
+      toolTimeoutMs,
+      ctxLimit,
+      // null means the cap is derived from context headroom on each call.
+      maxOutputChars: maxOutputChars ?? null,
+      maxOutputLines: maxOutputLines ?? null,
+      reasoningBudgetTokens,
+      revertOnFailure,
+      preserveChangesOnLimit,
+    });
 
     try {
       for (let step = 1; step <= maxSteps; step++) {
@@ -252,10 +282,15 @@ export class Slot2AgentRunner {
         req.onProgress?.({ type: 'step_start', step, maxSteps });
         const stepStartedAt = performance.now();
 
+        stepsStarted = step;
+        let slotStartedAt: number | undefined;
+        let llmMs = 0;
         const res = await this.options.scheduler.run(
           { slotId: 2, priority, signal: req.signal },
-          (slotSignal) =>
-            this.options.client.chatCompletions({
+          async (slotSignal) => {
+            slotStartedAt = performance.now();
+            try {
+              return await this.options.client.chatCompletions({
               id_slot: 2,
               cache_prompt: true,
               temperature,
@@ -271,8 +306,18 @@ export class Slot2AgentRunner {
                 ? { ...req.traceMeta, step }
                 : undefined,
               onToken: req.onToken,
-            })
-        );
+              });
+            } finally {
+              llmMs = elapsedSince(slotStartedAt);
+            }
+          }
+        ).finally(() => {
+          // Logged on failure too: a timed-out step is the one worth seeing.
+          const waitMs = Math.round((slotStartedAt ?? performance.now()) - stepStartedAt);
+          totalWaitMs += waitMs;
+          totalLlmMs += llmMs;
+          trace({ slot: 2, endpoint: 'step_timing', step, waitMs, llmMs, runElapsedMs: elapsedSince(startedAt) });
+        });
 
         if (res.timings) {
           lastTimings = res.timings;
@@ -296,6 +341,7 @@ export class Slot2AgentRunner {
         messages.push(assistantMsg);
 
         if (res.finish_reason !== 'tool_calls' || res.tool_calls.length === 0) {
+          traceRunEnd('completed', { stepsUsed: step, reverted: false });
           return {
             content: res.content,
             stepsUsed: step,
@@ -323,9 +369,10 @@ export class Slot2AgentRunner {
           const predictedTokens = res.timings?.predicted_n ?? 0;
           const contextTokens = cacheTokens + promptTokens + predictedTokens;
           const remainingCtxTokens = Math.max(0, ctxLimit - contextTokens);
-          const toolOutput = previousStepToolCalls.has(toolCallSignature(tc))
-            ? REPEAT_CALL_ERROR
-            : await executeSlot2ToolCall(this.options.repoDir, tc, {
+          const repeated = previousStepToolCalls.has(toolCallSignature(tc));
+          const toolRes: Slot2ToolCallResult = repeated
+            ? { output: REPEAT_CALL_ERROR, meta: { rawChars: REPEAT_CALL_ERROR.length, returnedChars: REPEAT_CALL_ERROR.length, truncated: false } }
+            : await executeSlot2ToolCallDetailed(this.options.repoDir, tc, {
                 timeoutMs: toolTimeoutMs,
                 defaultTimeoutS: this.options.defaultTimeoutS,
                 maxTimeoutS: this.options.maxTimeoutS,
@@ -335,13 +382,28 @@ export class Slot2AgentRunner {
                 allowGitWrite: this.options.allowGitWrite,
                 signal: req.signal,
               });
-          trace({ slot: 2, endpoint: 'tool', step, tool: tc.function.name, args: tc.function.arguments, output: toolOutput.slice(0, 2500), lint_result: toolOutput.includes('[LINT') ? toolOutput.match(/\[LINT[^\]]*\]/)?.[0] : undefined });
+          const toolOutput = toolRes.output;
+          const toolMs = elapsedSince(toolStartedAt);
+          totalToolMs += toolMs;
+          trace({
+            slot: 2,
+            endpoint: 'tool',
+            step,
+            tool: tc.function.name,
+            args: tc.function.arguments,
+            repeated,
+            toolMs,
+            remainingCtxTokens,
+            ...toolRes.meta,
+            outputHead: toolOutput.slice(0, 800),
+            outputTail: toolOutput.length > 800 ? toolOutput.slice(-1200) : undefined,
+          });
           req.onToolResult?.(step, tc, toolOutput);
-          const lint = toolOutput.match(/\[LINT\s*(OK|WARN|ERR)[^\]]*\]/i)?.[1]?.toUpperCase();
+          const { lintOk } = toolRes.meta;
           const fileMatches: string[] = toolOutput.match(/(?:entities|units|archives|staged)\/[\w./-]+\.md|(?:debts|desk_[\w]+|narrative_profile|reader_taste)\.\w+/g) ?? [];
           const targetPath = parsedArgs.path ?? parsedArgs.file;
           if (typeof targetPath === 'string' && /(?:entities|units|archives|staged)\/|^(?:debts|desk_|narrative_profile|reader_taste)/.test(targetPath)) fileMatches.push(targetPath.replace(/\\/g, '/'));
-          req.onProgress?.({ type: 'tool_result', step, tool: tc.function.name, lintStatus: lint === 'OK' ? 'OK' : lint === 'ERR' ? 'ERR' : 'NONE', changedFiles: [...new Set(fileMatches)], snippet: toolOutput.replace(/\s+/g, ' ').slice(0, 220) });
+          req.onProgress?.({ type: 'tool_result', step, tool: tc.function.name, lintStatus: lintOk === undefined ? 'NONE' : lintOk ? 'OK' : 'ERR', changedFiles: [...new Set(fileMatches)], snippet: toolOutput.replace(/\s+/g, ' ').slice(0, 220) });
           const cacheHitPct = contextTokens > 0 ? (cacheTokens / contextTokens) * 100 : 0;
           const desks = this.options.deskMeter?.();
           const meteredToolOutput = `${toolOutput}\n${formatRuntimeMeter({ ctxTokens: contextTokens, ctxLimit, cacheHitPct, elapsedMs: performance.now() - toolStartedAt, step, maxSteps, desks })}`;
@@ -357,8 +419,14 @@ export class Slot2AgentRunner {
 
       throw new Slot2LimitError({ reason: 'max_steps', stepsUsed: maxSteps, maxSteps, elapsedMs: performance.now() - startedAt, maxDurationMs });
     } catch (err) {
-      const preserveLimitedEdits = err instanceof Slot2LimitError && (req.preserveChangesOnLimit ?? this.options.preserveChangesOnLimit) === true;
-      if (snapshot && !preserveLimitedEdits) restoreArchive(this.options.repoDir, snapshot);
+      const preserveLimitedEdits = err instanceof Slot2LimitError && preserveChangesOnLimit;
+      const reverted = snapshot !== undefined && !preserveLimitedEdits;
+      if (snapshot && reverted) restoreArchive(this.options.repoDir, snapshot);
+      traceRunEnd(err instanceof Slot2LimitError ? err.reason : req.signal?.aborted ? 'aborted' : 'error', {
+        error: err instanceof Error ? err.message : String(err),
+        stepsUsed: err instanceof Slot2LimitError ? err.stepsUsed : stepsStarted,
+        reverted,
+      });
       throw err;
     }
   }

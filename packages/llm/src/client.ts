@@ -75,6 +75,11 @@ export interface LlmTraceEvent {
   messages?: ChatMessage[];
 }
 
+export interface ThinkingTags {
+  start: string;
+  end: string;
+}
+
 export interface LlamaClientOptions {
   baseUrl?: string;
   apiKey?: string;
@@ -83,6 +88,8 @@ export interface LlamaClientOptions {
   slot1Url?: string;
   slot2Url?: string;
   defaultThinkingPrefill?: string;
+  /** Reasoning tags for raw /completion; defaults to <think> / </think>. */
+  thinkingTags?: ThinkingTags;
   onTelemetry?: (event: LlamaTelemetryEvent) => void;
   onTrace?: (event: LlmTraceEvent) => void;
   traceLogger?: (entry: Record<string, unknown>) => void;
@@ -94,6 +101,9 @@ export interface ChatCompletionsOptions {
   messages: ChatMessage[];
   temperature?: number;
   repeat_penalty?: number;
+  top_p?: number;
+  top_k?: number;
+  min_p?: number;
   max_tokens?: number;
   tools?: OpenAIToolDefinition[];
   tool_choice?: 'auto' | 'none' | 'required' | { type: 'function'; function: { name: string } };
@@ -143,6 +153,7 @@ export interface ApplyTemplateAndCompleteOptions {
   /** Thinking budget when not suppressed: -1 unrestricted, > 0 capped (<think>-tag models only). */
   reasoning_budget_tokens?: number;
   reasoning_budget_message?: string;
+  thinkingTags?: ThinkingTags;
   signal?: AbortSignal;
   onToken?: (token: string) => void;
   traceMeta?: {
@@ -208,7 +219,7 @@ export function resolveReasoningParams(input: {
 }
 
 /** llama-server only caps raw /completion reasoning when the request names the thinking tags. */
-const RAW_THINKING_TAGS = { start: '<think>', end: '</think>' };
+const RAW_THINKING_TAGS: ThinkingTags = { start: '<think>', end: '</think>' };
 
 export interface LlamaErrorInfo {
   slotId?: number;
@@ -335,6 +346,7 @@ export class LlamaClient {
   private readonly skipZrokInterstitial: boolean;
   private readonly slotUrls: Record<number, string | undefined>;
   private readonly defaultThinkingPrefill: string;
+  private readonly thinkingTags?: ThinkingTags;
   private readonly onTelemetry?: (event: LlamaTelemetryEvent) => void;
   private readonly onTrace?: (event: LlmTraceEvent) => void;
   private readonly traceLogger?: (entry: Record<string, unknown>) => void;
@@ -351,6 +363,7 @@ export class LlamaClient {
       2: options.slot2Url?.replace(/\/+$/, ''),
     };
     this.defaultThinkingPrefill = options.defaultThinkingPrefill ?? DEFAULT_THINKING_PREFILL;
+    this.thinkingTags = options.thinkingTags;
     this.onTelemetry = options.onTelemetry;
     this.onTrace = options.onTrace;
     this.traceLogger = options.traceLogger;
@@ -358,7 +371,8 @@ export class LlamaClient {
   }
 
   writeTrace(entry: Record<string, unknown>): void {
-    const record = { at: new Date().toISOString(), ...entry };
+    const now = new Date().toISOString();
+    const record = { ts: now, at: now, ...entry };
     this.traceLogger?.(record);
     if (this.traceFile) fs.appendFileSync(this.traceFile, `${JSON.stringify(record)}\n`, 'utf8');
   }
@@ -506,7 +520,8 @@ export class LlamaClient {
     url: string,
     init: RequestInit,
     endpoint: string,
-    slotId: number | undefined
+    slotId: number | undefined,
+    traceMeta?: ChatCompletionsOptions['traceMeta']
   ): Promise<Response> {
     try {
       return await fetch(url, init);
@@ -514,7 +529,7 @@ export class LlamaClient {
       if (isAbortError(err)) throw err;
       const errMsg = err instanceof Error ? err.message : String(err);
       const message = `[slot ${slotId ?? 'default'}] ${endpoint} -> ${url} failed: ${errMsg}`;
-      this.writeTrace({ slot: slotId, endpoint, url, error: message, cause: errMsg });
+      this.writeTrace({ ...traceMeta, slot: slotId, endpoint, url, error: message, cause: errMsg });
       throw new LlamaError(message, { slotId, endpoint, url, cause: err });
     }
   }
@@ -523,12 +538,13 @@ export class LlamaClient {
     response: Response,
     endpoint: string,
     url: string,
-    slotId: number | undefined
+    slotId: number | undefined,
+    traceMeta?: ChatCompletionsOptions['traceMeta']
   ): Promise<never> {
     const errBody = await response.text().catch(() => '');
     const snippet = errBody.slice(0, 500);
     const message = `[slot ${slotId ?? 'default'}] llama-server ${endpoint} (${url}) failed (${response.status}): ${snippet}`;
-    this.writeTrace({ slot: slotId, endpoint, url, status: response.status, error: message, body: snippet });
+    this.writeTrace({ ...traceMeta, slot: slotId, endpoint, url, status: response.status, error: message, body: snippet });
     throw new LlamaError(message, {
       slotId,
       endpoint,
@@ -581,6 +597,9 @@ export class LlamaClient {
 
     if (opts.temperature !== undefined) payload.temperature = opts.temperature;
     if (opts.repeat_penalty !== undefined) payload.repeat_penalty = opts.repeat_penalty;
+    if (opts.top_p !== undefined) payload.top_p = opts.top_p;
+    if (opts.top_k !== undefined) payload.top_k = opts.top_k;
+    if (opts.min_p !== undefined) payload.min_p = opts.min_p;
     if (opts.max_tokens !== undefined) payload.max_tokens = opts.max_tokens;
     if (opts.tools !== undefined) payload.tools = opts.tools;
     if (opts.tool_choice !== undefined) payload.tool_choice = opts.tool_choice;
@@ -603,15 +622,16 @@ export class LlamaClient {
         keepalive: false,
       },
       endpoint,
-      opts.id_slot
+      opts.id_slot,
+      opts.traceMeta
     );
 
     if (!response.ok) {
-      await this.throwHttpError(response, endpoint, url, opts.id_slot);
+      await this.throwHttpError(response, endpoint, url, opts.id_slot, opts.traceMeta);
     }
     if (!response.body) {
       const message = `[slot ${opts.id_slot}] llama-server ${endpoint} (${url}) returned empty response body`;
-      this.writeTrace({ slot: opts.id_slot, endpoint, url, status: response.status, error: message });
+      this.writeTrace({ ...opts.traceMeta, slot: opts.id_slot, endpoint, url, status: response.status, error: message });
       throw new LlamaError(message, { slotId: opts.id_slot, endpoint, url, status: response.status });
     }
 
@@ -619,7 +639,7 @@ export class LlamaClient {
       if (chunk.error !== undefined && chunk.error !== null) {
         const { message: errMsg, code } = extractChunkError(chunk.error);
         const message = `[slot ${opts.id_slot}] ${endpoint} -> ${url} stream error: ${errMsg}`;
-        this.writeTrace({ slot: opts.id_slot, endpoint, url, status: response.status, code, error: message });
+        this.writeTrace({ ...opts.traceMeta, slot: opts.id_slot, endpoint, url, status: response.status, code, error: message });
         throw new LlamaError(message, {
           slotId: opts.id_slot,
           endpoint,
@@ -690,7 +710,7 @@ export class LlamaClient {
       .sort(([a], [b]) => a - b)
       .map(([, tc]) => tc);
 
-    this.writeTrace({ slot: opts.id_slot, endpoint: '/v1/chat/completions', options: reasoning, timings: state.timings, reasoning_content: state.reasoningContent, content: state.content, tool_calls: toolCalls });
+    this.writeTrace({ ...opts.traceMeta, slot: opts.id_slot, endpoint: '/v1/chat/completions', options: reasoning, timings: state.timings, reasoning_content: state.reasoningContent, content: state.content, tool_calls: toolCalls });
 
     this.onTelemetry?.({
       endpoint: '/v1/chat/completions',
@@ -762,11 +782,12 @@ export class LlamaClient {
         keepalive: false,
       },
       templateEndpoint,
-      slotId
+      slotId,
+      opts.traceMeta
     );
 
     if (!templateRes.ok) {
-      await this.throwHttpError(templateRes, templateEndpoint, templateUrl, slotId);
+      await this.throwHttpError(templateRes, templateEndpoint, templateUrl, slotId, opts.traceMeta);
     }
 
     const templateRaw = await templateRes.text();
@@ -777,7 +798,7 @@ export class LlamaClient {
       const contentType = templateRes.headers.get('content-type') ?? 'unknown';
       const snippet = templateRaw.slice(0, 200);
       const message = `[slot ${slotId}] llama-server ${templateEndpoint} (${templateUrl}) returned invalid JSON (status ${templateRes.status}, content-type: ${contentType}): ${snippet} (hint: set LLAMA_SKIP_ZROK_INTERSTITIAL=1 if behind zrok)`;
-      this.writeTrace({ slot: slotId, endpoint: templateEndpoint, url: templateUrl, status: templateRes.status, contentType, error: message, body: snippet });
+      this.writeTrace({ ...opts.traceMeta, slot: slotId, endpoint: templateEndpoint, url: templateUrl, status: templateRes.status, contentType, error: message, body: snippet });
       throw new LlamaError(message, {
         slotId,
         endpoint: templateEndpoint,
@@ -790,7 +811,7 @@ export class LlamaClient {
     }
     if (typeof templateJson?.prompt !== 'string') {
       const message = `[slot ${slotId}] llama-server ${templateEndpoint} (${templateUrl}) response missing string "prompt" field`;
-      this.writeTrace({ slot: slotId, endpoint: templateEndpoint, url: templateUrl, status: templateRes.status, error: message });
+      this.writeTrace({ ...opts.traceMeta, slot: slotId, endpoint: templateEndpoint, url: templateUrl, status: templateRes.status, error: message });
       throw new LlamaError(message, {
         slotId,
         endpoint: templateEndpoint,
@@ -799,7 +820,7 @@ export class LlamaClient {
       });
     }
 
-    this.writeTrace({ slot: slotId, endpoint: templateEndpoint, options: { chat_template_kwargs: templateKwargs }, rendered_prompt_tail: templateJson.prompt.slice(-250) });
+    this.writeTrace({ ...opts.traceMeta, slot: slotId, endpoint: templateEndpoint, options: { chat_template_kwargs: templateKwargs }, rendered_prompt_tail: templateJson.prompt.slice(-250) });
 
     let prompt = templateJson.prompt;
     if (opts.suppressThinking) {
@@ -838,9 +859,10 @@ export class LlamaClient {
     }
 
     if (thinkingBudget !== undefined && thinkingBudget > 0) {
+      const tags = opts.thinkingTags ?? this.thinkingTags ?? RAW_THINKING_TAGS;
       completionPayload.reasoning_budget_tokens = thinkingBudget;
-      completionPayload.reasoning_budget_start_tag = RAW_THINKING_TAGS.start;
-      completionPayload.reasoning_budget_end_tags = [RAW_THINKING_TAGS.end];
+      completionPayload.reasoning_budget_start_tag = tags.start;
+      completionPayload.reasoning_budget_end_tags = [tags.end];
       if (opts.reasoning_budget_message !== undefined) {
         completionPayload.reasoning_budget_message = opts.reasoning_budget_message;
       }
@@ -858,15 +880,16 @@ export class LlamaClient {
         keepalive: false,
       },
       completionEndpoint,
-      slotId
+      slotId,
+      opts.traceMeta
     );
 
     if (!completionRes.ok) {
-      await this.throwHttpError(completionRes, completionEndpoint, completionUrl, slotId);
+      await this.throwHttpError(completionRes, completionEndpoint, completionUrl, slotId, opts.traceMeta);
     }
     if (!completionRes.body) {
       const message = `[slot ${slotId}] llama-server ${completionEndpoint} (${completionUrl}) returned empty response body`;
-      this.writeTrace({ slot: slotId, endpoint: completionEndpoint, url: completionUrl, status: completionRes.status, error: message });
+      this.writeTrace({ ...opts.traceMeta, slot: slotId, endpoint: completionEndpoint, url: completionUrl, status: completionRes.status, error: message });
       throw new LlamaError(message, { slotId, endpoint: completionEndpoint, url: completionUrl, status: completionRes.status });
     }
 
@@ -876,7 +899,7 @@ export class LlamaClient {
       if (chunk.error !== undefined && chunk.error !== null) {
         const { message: errMsg, code } = extractChunkError(chunk.error);
         const message = `[slot ${slotId}] ${completionEndpoint} -> ${completionUrl} stream error: ${errMsg}`;
-        this.writeTrace({ slot: slotId, endpoint: completionEndpoint, url: completionUrl, status: completionRes.status, code, error: message });
+        this.writeTrace({ ...opts.traceMeta, slot: slotId, endpoint: completionEndpoint, url: completionUrl, status: completionRes.status, code, error: message });
         throw new LlamaError(message, {
           slotId,
           endpoint: completionEndpoint,
@@ -902,7 +925,7 @@ export class LlamaClient {
       }
     }
 
-    this.writeTrace({ slot: slotId, endpoint: '/completion', options: { reasoning_budget_tokens: thinkingBudget }, timings: state.timings, reasoning_content: '', content: state.content, tool_calls: [] });
+    this.writeTrace({ ...opts.traceMeta, slot: slotId, endpoint: '/completion', options: { reasoning_budget_tokens: thinkingBudget }, timings: state.timings, reasoning_content: '', content: state.content, tool_calls: [] });
     this.onTelemetry?.({
       endpoint: '/completion',
       slotId,

@@ -4,6 +4,8 @@ import type { LlmTraceEvent } from '@story-harness/llm';
 
 export interface TraceLogger {
   record: (event: LlmTraceEvent) => void;
+  /** Sink for LlamaClient.writeTrace() entries: harness lifecycle and diagnostic events. */
+  recordEntry: (entry: Record<string, unknown>) => void;
 }
 
 function safeStoryId(storyId?: string): string | undefined {
@@ -13,7 +15,7 @@ function safeStoryId(storyId?: string): string | undefined {
 export function createTraceLogger(stateDir: string): TraceLogger {
   const resolvedStateDir = path.resolve(stateDir);
 
-  return {
+  const logger: TraceLogger = {
     record(event: LlmTraceEvent): void {
       if (process.env.TRACE_LOGS === '0') return;
 
@@ -42,5 +44,12 @@ export function createTraceLogger(stateDir: string): TraceLogger {
         console.warn(`[traceLogger] failed to write trace: ${message}`);
       }
     },
+    recordEntry(entry: Record<string, unknown>): void {
+      // Successful completions already arrive through record() with the same content.
+      const isCompletion = entry.endpoint === '/v1/chat/completions' || entry.endpoint === '/completion';
+      if (isCompletion && !entry.error) return;
+      logger.record(entry as unknown as LlmTraceEvent);
+    },
   };
+  return logger;
 }

@@ -597,7 +597,7 @@ it('splits a 500-line Bible deterministically and exposes the larger ingest bash
   expect(split.every((section) => section.lineCount <= 150)).toBe(true);
   const toc = readTextNormalized(path.join(splitDir, 'INDEX.md'));
   expect(toc).toContain('sections/002_characters_character_facts.md');
-  expect(toc).toContain('lines (source: bible.md)');
+  expect(toc).toMatch(/\d+ lines, ~[\d.]+k? tok \(source: bible\.md\)/);
 
   let capturedTask = '';
   mock.enqueueChat(2, {

@@ -96,6 +96,8 @@ export interface IngestArchiveInput {
   resumePartial?: boolean;
   /** Per-run continuation budget; the profile default remains unchanged. */
   ingestMaxSteps?: number;
+  /** Per-run duration fuse; a one-time Bible ingest can outlast the live-turn default. */
+  ingestMaxDurationMs?: number;
   signal?: AbortSignal;
   onProgress?: (ev: Slot2ProgressEvent) => void;
   onPhase?: (phase: 'splitting_bible' | 'ingesting_canon') => void;
@@ -121,6 +123,14 @@ export interface MarkdownArchiveSection {
   heading: string;
   relativePath: string;
   lineCount: number;
+  approxTokens?: number;
+}
+
+/** Dense sections are split by size as well as by line count. */
+const SECTION_CHAR_LIMIT = 8_000;
+
+function formatApproxTokens(tokens: number): string {
+  return tokens < 1000 ? `~${tokens} tok` : `~${(tokens / 1000).toFixed(1)}k tok`;
 }
 
 function markdownLineCount(text: string): number {
@@ -133,37 +143,49 @@ function headingSlug(heading: string): string {
   return heading.replace(/^#{1,6}\s*/, '').toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 64) || 'section';
 }
 
-function splitMarkdownLines(heading: string, lines: string[], limit = 150): Array<{ heading: string; lines: string[] }> {
-  if (lines.length <= limit) return [{ heading, lines }];
-  const h3Starts = lines.flatMap((line, index) => /^###\s+/.test(line) ? [index] : []);
-  if (h3Starts.length === 0) {
-    const parent = lines[0] ?? heading;
-    const content = lines.slice(1);
-    const parts: Array<{ heading: string; lines: string[] }> = [];
-    for (let offset = 0, part = 1; offset < content.length; offset += limit - 1, part++) {
-      parts.push({ heading: `${heading} (part ${part})`, lines: [parent, ...content.slice(offset, offset + limit - 1)] });
-    }
-    return parts;
-  }
+function joinedLength(lines: string[]): number {
+  return lines.reduce((sum, line) => sum + line.length + 1, 0);
+}
 
-  const parent = lines[0] ?? heading;
-  const firstH3 = h3Starts[0]!;
-  const parts: Array<{ heading: string; lines: string[] }> = [];
-  const preamble = lines.slice(1, firstH3);
-  if (preamble.some((line) => line.trim())) parts.push({ heading: `${heading} (introduction)`, lines: [parent, ...preamble] });
-  for (let i = 0; i < h3Starts.length; i++) {
-    const start = h3Starts[i]!;
-    const end = h3Starts[i + 1] ?? lines.length;
-    const subsection = lines.slice(start, end);
-    const subheading = subsection[0]!.trim();
-    const body = subsection.slice(1);
-    if (subsection.length <= limit) {
-      parts.push({ heading: `${heading} / ${subheading.replace(/^###\s+/, '')}`, lines: [parent, ...subsection] });
-    } else {
-      for (let offset = 0, part = 1; offset < body.length; offset += limit - 2, part++) {
-        parts.push({ heading: `${heading} / ${subheading.replace(/^###\s+/, '')} (part ${part})`, lines: [parent, subheading, ...body.slice(offset, offset + limit - 2)] });
-      }
+/** Packs body lines into chunks that, with the repeated prefix, respect both caps. A single oversized line stays whole. */
+function chunkLines(prefix: string[], body: string[], limit: number): string[][] {
+  const chunks: string[][] = [];
+  let current: string[] = [];
+  let chars = joinedLength(prefix);
+  for (const line of body) {
+    if (current.length > 0 && (prefix.length + current.length >= limit || chars + line.length + 1 > SECTION_CHAR_LIMIT)) {
+      chunks.push([...prefix, ...current]);
+      current = [];
+      chars = joinedLength(prefix);
     }
+    current.push(line);
+    chars += line.length + 1;
+  }
+  if (current.length > 0) chunks.push([...prefix, ...current]);
+  return chunks;
+}
+
+function splitMarkdownLines(heading: string, lines: string[], limit = 150): Array<{ heading: string; lines: string[] }> {
+  const fits = (block: string[]) => block.length <= limit && joinedLength(block) <= SECTION_CHAR_LIMIT;
+  if (fits(lines)) return [{ heading, lines }];
+  // Only a heading is worth repeating as context; headingless text is split as is.
+  const parent = /^#{1,6}\s/.test(lines[0] ?? '') ? [lines[0]!] : [];
+  const pack = (title: string, prefix: string[], body: string[]) => {
+    const chunks = chunkLines(prefix, body, limit);
+    return chunks.map((chunk, i) => ({ heading: chunks.length > 1 ? `${title} (part ${i + 1})` : title, lines: chunk }));
+  };
+  const h3Starts = lines.flatMap((line, index) => /^###\s+/.test(line) ? [index] : []);
+  if (h3Starts.length === 0) return pack(heading, parent, lines.slice(parent.length));
+
+  const parts: Array<{ heading: string; lines: string[] }> = [];
+  const preamble = lines.slice(parent.length, h3Starts[0]!);
+  if (preamble.some((line) => line.trim())) parts.push(...pack(`${heading} (introduction)`, parent, preamble));
+  for (let i = 0; i < h3Starts.length; i++) {
+    const subsection = lines.slice(h3Starts[i]!, h3Starts[i + 1] ?? lines.length);
+    const subheading = subsection[0]!.trim();
+    const title = `${heading} / ${subheading.replace(/^###\s+/, '')}`;
+    if (fits([...parent, ...subsection])) parts.push({ heading: title, lines: [...parent, ...subsection] });
+    else parts.push(...pack(title, [...parent, subheading], subsection.slice(1)));
   }
   return parts;
 }
@@ -180,7 +202,7 @@ export function splitLongMarkdownArchive(archiveDir: string, lineThreshold = 100
     const sourceText = readTextNormalized(path.join(archiveDir, source));
     const lines = sourceText.split('\n');
     if (lines.at(-1) === '') lines.pop();
-    if (lines.length <= lineThreshold) continue;
+    if (lines.length <= lineThreshold && joinedLength(lines) <= SECTION_CHAR_LIMIT) continue;
 
     const groups: Array<{ heading: string; lines: string[] }> = [];
     const preamble: string[] = [];
@@ -202,7 +224,7 @@ export function splitLongMarkdownArchive(archiveDir: string, lineThreshold = 100
         const text = `${part.lines.join('\n').trimEnd()}\n`;
         fs.mkdirSync(sectionDir, { recursive: true });
         writeTextNormalized(path.join(archiveDir, relativePath), text);
-        sections.push({ source, heading: part.heading, relativePath, lineCount: markdownLineCount(text) });
+        sections.push({ source, heading: part.heading, relativePath, lineCount: markdownLineCount(text), approxTokens: Math.ceil(text.length / 4) });
       }
     }
   }
@@ -213,7 +235,7 @@ export function splitLongMarkdownArchive(archiveDir: string, lineThreshold = 100
       'Deterministic section map for long Markdown sources. Source files remain archived unchanged.',
       '',
       '## Sections',
-      ...sections.map((section) => `- [${section.heading}](./${toPosixPath(section.relativePath)}) — ${section.lineCount} lines (source: ${section.source})`),
+      ...sections.map((section) => `- [${section.heading}](./${toPosixPath(section.relativePath)}) — ${section.lineCount} lines, ${formatApproxTokens(section.approxTokens ?? 0)} (source: ${section.source})`),
       '',
     ].join('\n');
     writeTextNormalized(path.join(archiveDir, 'INDEX.md'), toc);
@@ -733,8 +755,6 @@ export class Slot2Service {
       maxDurationMs: this.options.maxDurationMs,
       priority: 'NORMAL',
       toolTimeoutMs: this.options.toolTimeoutMs,
-      maxOutputLines: markdownSections.length > 0 ? 250 : undefined,
-      maxOutputChars: markdownSections.length > 0 ? 10_000 : undefined,
       reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
       reasoningBudgetMessage: this.options.reasoningBudgetMessage,
       repeatPenalty: this.options.repeatPenalty,
@@ -783,8 +803,8 @@ export class Slot2Service {
       res = await runner.run({
         freshSnapshot: snapshot,
         task: taskLines.join('\n'),
-        ...(markdownSections.length > 0 ? { maxOutputLines: 250, maxOutputChars: 10_000 } : {}),
         ...(input.ingestMaxSteps !== undefined ? { maxSteps: input.ingestMaxSteps } : {}),
+        ...(input.ingestMaxDurationMs !== undefined ? { maxDurationMs: input.ingestMaxDurationMs } : {}),
         preserveChangesOnLimit: true,
         signal: input.signal,
         onProgress: input.onProgress,

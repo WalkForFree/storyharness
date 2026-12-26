@@ -9,6 +9,9 @@ reasoning:
   slot1_tool_budget_tokens: 1024
   slot1_non_tool_enable_thinking: false
   slot2_tool_budget_tokens: 512
+  thinking_tags:
+    start: "<|channel>thought"
+    end: "<channel|>"
   budget_message: |
     
 

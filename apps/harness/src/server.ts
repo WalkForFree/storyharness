@@ -43,6 +43,7 @@ export function deriveStoryEngineOptions(profile: ModelProfile) {
       enableThinking: profile.reasoning.slot0_enable_thinking,
       thinkingBudgetTokens: resolveThinkingBudget(profile.reasoning.slot0_enable_thinking, profile.reasoning.slot0_thinking_budget_tokens),
       budgetMessage: profile.reasoning.budget_message,
+      ...(profile.reasoning.thinking_tags ? { thinkingTags: profile.reasoning.thinking_tags } : {}),
     },
     slot1: {
       ctxLimit: budgets.slotCtx,
@@ -212,6 +213,8 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     skipZrokInterstitial: opts.skipZrokInterstitial ?? (process.env.LLAMA_SKIP_ZROK_INTERSTITIAL === '1'),
     onTelemetry: opts.onTelemetry,
     onTrace: traceLogger.record,
+    // Without this, writeTrace() (Slot 2 run/tool events, rendered prompt tails, errors) goes nowhere.
+    traceLogger: traceLogger.recordEntry,
   });
   let modelProfile = opts.modelProfile ?? loadModelProfile();
   const defaultProfilePath = process.env.MODEL_PROFILE ? path.resolve(process.cwd(), process.env.MODEL_PROFILE) : path.resolve(import.meta.dir, '../../../profiles/gemma4_26b.yaml');

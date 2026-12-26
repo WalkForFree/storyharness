@@ -192,6 +192,8 @@ export const ModelProfileSchema = z.object({
       slot1_non_tool_thinking_budget_tokens: z.number().int().min(-1).optional(),
       slot2_tool_budget_tokens: z.number().int().min(-1).default(128),
       budget_message: z.string().default('\n\nI have enough to act now.\n'),
+      /** Reasoning tags for raw /completion; omit for <think> / </think> models. */
+      thinking_tags: z.object({ start: z.string().min(1), end: z.string().min(1) }).optional(),
     })
     .default({}),
   samplers: z

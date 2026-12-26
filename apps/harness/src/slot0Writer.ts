@@ -6,6 +6,7 @@ import {
   SlotScheduler,
   type ChatMessage,
   type LlamaTimings,
+  type ThinkingTags,
   runtimeContextLimit,
 } from '@story-harness/llm';
 import { resolveThinkingBudget } from '@story-harness/shared';
@@ -55,6 +56,8 @@ export interface Slot0WriterOptions {
   /** Used when thinking is enabled: -1 (default) unrestricted, 0 off, > 0 capped. */
   thinkingBudgetTokens?: number;
   budgetMessage?: string;
+  /** Model-specific reasoning tags (profile reasoning.thinking_tags). */
+  thinkingTags?: ThinkingTags;
 }
 
 export interface Slot0StandingSet {
@@ -155,8 +158,14 @@ class ThinkingMarkupFilter {
   private pending = '';
   private inThinkingBlock = false;
   private output = '';
+  private readonly opens: string[];
+  private readonly closes: string[];
 
-  constructor(private readonly onText?: (text: string) => void) {}
+  // <think> is always stripped; a profile's own tags are stripped alongside it.
+  constructor(private readonly onText?: (text: string) => void, tags?: ThinkingTags) {
+    this.opens = ['<think>', ...(tags ? [tags.start.toLowerCase()] : [])];
+    this.closes = ['</think>', ...(tags ? [tags.end.toLowerCase()] : [])];
+  }
 
   push(chunk: string): void {
     this.pending += chunk;
@@ -167,7 +176,7 @@ class ThinkingMarkupFilter {
     if (!this.inThinkingBlock) {
       // Do not leak a partial opening tag if the stream ends mid-token.
       const lower = this.pending.toLowerCase();
-      if (!'<think>'.startsWith(lower)) this.emit(this.pending);
+      if (!this.opens.some((open) => open.startsWith(lower))) this.emit(this.pending);
     }
     this.pending = '';
     return this.output;
@@ -176,22 +185,21 @@ class ThinkingMarkupFilter {
   private process(): void {
     while (this.pending.length > 0) {
       const lower = this.pending.toLowerCase();
-      const marker = this.inThinkingBlock ? '</think>' : '<think>';
-      const markerIndex = lower.indexOf(marker);
-      const strayCloseIndex = this.inThinkingBlock ? -1 : lower.indexOf('</think>');
-      if (strayCloseIndex >= 0 && (markerIndex < 0 || strayCloseIndex < markerIndex)) {
-        this.emit(this.pending.slice(0, strayCloseIndex));
-        this.pending = this.pending.slice(strayCloseIndex + '</think>'.length);
-        continue;
+      // Outside a block a stray closing tag is dropped too.
+      const markers = this.inThinkingBlock ? this.closes : [...this.opens, ...this.closes];
+      let found: { index: number; marker: string } | undefined;
+      for (const marker of markers) {
+        const index = lower.indexOf(marker);
+        if (index >= 0 && (!found || index < found.index)) found = { index, marker };
       }
-      if (markerIndex >= 0) {
-        if (!this.inThinkingBlock) this.emit(this.pending.slice(0, markerIndex));
-        this.pending = this.pending.slice(markerIndex + marker.length);
-        this.inThinkingBlock = !this.inThinkingBlock;
+      if (found) {
+        if (!this.inThinkingBlock) this.emit(this.pending.slice(0, found.index));
+        this.pending = this.pending.slice(found.index + found.marker.length);
+        this.inThinkingBlock = this.opens.includes(found.marker);
         continue;
       }
 
-      const retain = this.longestMarkerPrefixSuffix(lower, marker);
+      const retain = Math.max(...markers.map((marker) => this.longestMarkerPrefixSuffix(lower, marker)));
       const safeLength = this.pending.length - retain;
       if (!this.inThinkingBlock && safeLength > 0) {
         this.emit(this.pending.slice(0, safeLength));
@@ -398,7 +406,7 @@ export class Slot0Writer {
       { role: 'user', content: userMessage },
     ];
     const samplers = { ...this.defaultSamplers, ...(input.samplersOverride ?? {}) };
-    const textFilter = new ThinkingMarkupFilter(input.onToken);
+    const textFilter = new ThinkingMarkupFilter(input.onToken, this.options.thinkingTags);
     const thinkingBudget = resolveThinkingBudget(this.options.enableThinking ?? false, this.options.thinkingBudgetTokens);
     const completion = await this.options.scheduler.run(
       { slotId: 0, priority: input.priority ?? 'HIGH', signal: input.signal },
@@ -409,6 +417,7 @@ export class Slot0Writer {
           suppressThinking: thinkingBudget === 0,
           ...(thinkingBudget !== 0 ? { reasoning_budget_tokens: thinkingBudget } : {}),
           ...(thinkingBudget > 0 ? { reasoning_budget_message: this.options.budgetMessage } : {}),
+          thinkingTags: this.options.thinkingTags,
           cache_prompt: true,
           ...samplers,
           signal: slotSignal,

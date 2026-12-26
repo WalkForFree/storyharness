@@ -629,17 +629,25 @@ export class Slot1Session {
    * Appends a beat-planning request to Slot 1's persistent session, handles any
    * consult_assistant tool calls via Slot 2, and returns a 1..maxBeats unit BeatQueue.
    */
-  async draftArcBeats(
+async draftArcBeats(
     deskDelta?: string,
     direction?: string,
     signal?: AbortSignal
   ): Promise<{ queue: BeatQueue; timings?: LlamaTimings; consultCount: number }> {
     const { maxBeats, chapterMarkers } = this.getBeatQueueConfig();
+    const latest = this.latestUnitBody(); // <-- move here
+
     const promptParts: string[] = [
       `Draft the next 1 to ${maxBeats} unit Beat Queue (\`ordering\`, \`beats\`, \`canon_locks\`) as JSON.`,
       'Plan one coherent dramatic sequence within that cap; stop shorter before major phase shifts or uncertain turning points so you can consult canon first.',
       chapterMarkers
-        ? 'Chapter markers are enabled: set optional `chapter_title` ONLY on a beat that opens a new chapter or major dramatic section; omit it on continuing beats inside the same chapter.'
+        ? [
+            'Chapter markers are enabled (`chapter_title` field on a beat object):',
+            !latest
+              ? '- This is the opening of the story: the FIRST beat MUST include `chapter_title` (e.g. "Chapter 1: Low-Level Ruins").'
+              : '- Set `chapter_title` ONLY on a beat that opens a new chapter or major dramatic section; omit it on continuing beats inside the same chapter.',
+            '- Required shape when starting a chapter: `{ "beat_id": "...", "chapter_title": "Chapter 1: ...", "summary": "...", "canon_locks": [...] }`.',
+          ].join('\n')
         : 'Omit `chapter_title` from all beats.',
       'If a planned beat touches an upcoming phase, mechanic, location, or character not already expanded on your desk, call consult_assistant first instead of guessing.',
     ];
@@ -650,7 +658,6 @@ export class Slot1Session {
       promptParts.push('', '### Author/Reader Direction', direction.trim());
     }
 
-    const latest = this.latestUnitBody();
     const excerpt = latest
       ? `\n\n### Closing Lines of the Latest Unit (continue from this live moment; do not skip past it)\n${closingExcerpt(latest)}`
       : '';

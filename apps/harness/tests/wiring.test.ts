@@ -42,6 +42,7 @@ describe('profile wiring', () => {
         ? (profile.reasoning.slot0_thinking_budget_tokens ?? -1)
         : 0,
       budgetMessage: profile.reasoning.budget_message,
+      thinkingTags: { start: '<|channel>thought', end: '<channel|>' },
     });
     expect(options.slot1).toEqual({
       ctxLimit: 8192,
