@@ -502,6 +502,19 @@ export function lintRepo(repoDir: string, options: LintRepoOptions = {}): LintRe
   for (const err of unitErrors) {
     addError('INVALID_UNIT', err);
   }
+  for (const file of listMarkdownFiles(path.join(repoDir, 'units'), new Set(['TIMELINE.md']))) {
+    const rel = `units/${file}`;
+    const lines = readTextNormalized(path.join(repoDir, 'units', file)).split('\n');
+    const index = lines.findIndex((line) => /^(##\s+(Invariants\s*$|Epoch:)|###\s+(Showrunner|Stage)\s*$)/.test(line));
+    if (index >= 0) {
+      addWarning(
+        'UNIT_ENTITY_HEADING',
+        `${rel}:${index + 1}: "${lines[index]!.trim()}" is an entity heading; units hold narrative, entity notes belong in entities/*.md.`,
+        rel,
+        index + 1
+      );
+    }
+  }
   const { units: stagedUnits, errors: stagedErrors } = loadUnits(repoDir, 'staged');
   for (const err of stagedErrors) {
     addError('INVALID_STAGED_UNIT', err);

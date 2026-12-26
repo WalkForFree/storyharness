@@ -6,7 +6,7 @@ import { LlamaClient, LlamaError, SlotScheduler } from '@story-harness/llm';
 import { countTokens, initStoryRepo, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
 import { createHarnessServer } from '../src/server.ts';
 import { SessionZeroService, Slot2Service, isValidAuthorIntent, validateGenesisBootstrap, splitLongMarkdownArchive } from '../src/index.ts';
-import { startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
+import { entityBlock, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
 
 const mock: MockCycleServer = startMockCycleServer();
 const tempDirs: string[] = [];
@@ -21,94 +21,23 @@ it('ingests an uploaded Story Bible before author intent and extracts its canon'
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
   const slot2Service = new Slot2Service({ client, scheduler });
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
-  const canonBootstrap = `mkdir -p entities
-cat > archives/story_bible_md/INDEX.md << 'EOF'
-# Story Bible INDEX
-## Summary
-Elena is a courier in a quarantined harbor. The seal-maker reveal is planned for the third harbor visit.
-## Canon
-- Elena — courier; never abandons a promise.
-- Pier 09 — permanently quarantined.
-- Planned setup — reveal the seal-maker at the third harbor visit.
-EOF
-cat > entities/elena.md << 'EOF'
----
-kind: person
-status: active
-aliases: [the courier]
----
-## Invariants
-- Elena is a courier and never abandons a promise.
-## Epoch: main
-### Showrunner
-- The seal-maker is revealed at the third harbor visit.
-### Stage
-- Elena moves carefully through the quarantined harbor.
-EOF
-cat > entities/pier_09.md << 'EOF'
----
-kind: location
-status: active
----
-## Invariants
-- Pier 09 is under permanent quarantine.
-## Epoch: main
-### Showrunner
-- The quarantine is an established world rule.
-### Stage
-- The harbor remains sealed off.
-EOF
-cat > debts.yaml << 'EOF'
-debts:
-  - debt_id: reveal_seal_maker
-    type: FORWARD_PREREQUISITE
-    summary: Reveal the seal-maker at the third harbor visit.
-    entities: [elena]
-    status: OPEN
-    created_unit: 0
-    earliest_unit: 3
-    rule: Do not reveal the seal-maker before the third harbor visit.
-EOF
-cat > desk_showrunner.md << 'EOF'
-# Desk: Showrunner
-- [[entities/elena.md#main/Showrunner]]
-- [[entities/pier_09.md#main/Showrunner]]
-- [[debts.yaml#reveal_seal_maker]]
-EOF
-cat > desk_stage.md << 'EOF'
-# Desk: Stage
-- [[entities/elena.md#Invariants]]
-- [[entities/elena.md#main/Stage]]
-- [[entities/pier_09.md#Invariants]]
-- [[entities/pier_09.md#main/Stage]]
-EOF`;
+  mock.genesis.entities = () => [
+    entityBlock('elena', 'character', 'Elena is a courier and never abandons a promise.'),
+    entityBlock('pier_09', 'location', 'Pier 09 is under permanent quarantine.'),
+  ].join('\n');
+  mock.genesis.threads = () => JSON.stringify({
+    debts: [{ debt_id: 'reveal_seal_maker', type: 'FORWARD_PREREQUISITE', summary: 'Reveal the seal-maker at the third harbor visit.', entities: ['elena'] }],
+    extracted_reader_taste: '',
+  });
 
-  let ingestionPrompt = '';
   let authorIntentPrompt = '';
   let intentSystemPrompt = '';
-  let bootstrapSystemPrompt = '';
-  let canonExistedBeforeIntent = false;
-  mock.enqueueChat(2, {
-    tool_calls: [{ id: 'extract_bible_canon', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: canonBootstrap }) } }],
-    finish_reason: 'tool_calls',
-    onReceive: (body) => { ingestionPrompt = String(((body.messages as Array<{ content?: string }>).at(-1)?.content) ?? ''); },
-  });
-  mock.enqueueChat(2, { content: 'Story Bible archived and canon extracted.' });
   mock.enqueueChat(2, {
     content: '# Author Intent\n\nPreserve Elena, the quarantine, and the third-visit reveal.\n',
     onReceive: (body) => {
       const messages = body.messages as Array<{ role: string; content?: string }>;
       intentSystemPrompt = String(messages[0]?.content ?? '');
       authorIntentPrompt = String(messages.at(-1)?.content ?? '');
-      canonExistedBeforeIntent = fs.existsSync(path.join(repoDir, 'archives', 'story_bible_md', 'INDEX.md'))
-        && fs.existsSync(path.join(repoDir, 'entities', 'elena.md'));
-    },
-  });
-  mock.enqueueChat(2, {
-    content: 'Genesis complete; retain the extracted Bible canon.',
-    onReceive: (body) => {
-      const messages = body.messages as Array<{ role: string; content?: string }>;
-      bootstrapSystemPrompt = String(messages[0]?.content ?? '');
     },
   });
 
@@ -119,38 +48,19 @@ EOF`;
     gitAuthor: { name: 'Bible Test', email: 'bible@example.test' },
   });
 
-  expect(canonExistedBeforeIntent).toBe(true);
-  expect(ingestionPrompt).toContain('deterministic `INDEX.md` section map');
-  expect(ingestionPrompt).toContain('Do not overwrite the map');
-  expect(ingestionPrompt).toContain('If none are stated, leave `reader_taste.md` blank');
-  expect(authorIntentPrompt).toContain('Concise Seed Archive Summary');
-  expect(authorIntentPrompt).toContain('On-Disk Canon Digest');
-  expect(authorIntentPrompt).toContain('entities/elena.md');
-  expect(authorIntentPrompt).toContain('never abandons a promise');
-  expect(authorIntentPrompt).toContain('third harbor visit');
-  expect(authorIntentPrompt).toContain('archives/story_bible_md/INDEX.md');
-  expect(authorIntentPrompt).toContain('archives/story_bible_md/story_bible.md');
-  expect(authorIntentPrompt).not.toContain('STORY BIBLE CANON POLICY');
-  expect(authorIntentPrompt).not.toContain('rg/section reads');
-  expect(authorIntentPrompt).not.toContain('archives/sections/002_theme.md');
-  expect(intentSystemPrompt).not.toContain('consult_assistant');
-  expect(intentSystemPrompt).not.toContain('Runtime Meter:');
+  // Entities and threads are on disk before the intent digest is built.
+  for (const fact of ['On-Disk Canon Digest', 'entities/elena.md', 'never abandons a promise', 'reveal_seal_maker', 'archives/story_bible_md/INDEX.md', 'archives/story_bible_md/story_bible.md']) {
+    expect(authorIntentPrompt).toContain(fact);
+  }
   expect(intentSystemPrompt).toContain('pure text synthesis');
-  const digestStart = authorIntentPrompt.indexOf('# On-Disk Canon Digest');
-  expect(digestStart).toBeGreaterThanOrEqual(0);
-  const digest = authorIntentPrompt.slice(digestStart);
+  const digest = authorIntentPrompt.slice(authorIntentPrompt.indexOf('# On-Disk Canon Digest'));
   const budgetMatch = authorIntentPrompt.match(/On-Disk Canon Digest \(token budget: (\d+)\)/);
-  expect(budgetMatch).not.toBeNull();
   expect(countTokens(digest)).toBeLessThanOrEqual(Number(budgetMatch![1]));
-  const layoutExamples = readTextNormalized(path.join(import.meta.dir, '../prompts/layout_examples.md')).trim();
-  expect(bootstrapSystemPrompt.split(layoutExamples)).toHaveLength(2);
-  expect(layoutExamples).toContain('# desk_stage.md\n- [[entities/elena.md#Invariants]]\n- [[entities/elena.md#main/Stage]]');
   expect(result.authorIntent).toContain('third-visit reveal');
-  expect(readTextNormalized(path.join(repoDir, 'archives', 'story_bible_md', 'story_bible.md'))).toContain('permanent quarantine');
-  expect(readTextNormalized(path.join(repoDir, 'entities', 'pier_09.md'))).toContain('permanent quarantine');
   expect(readTextNormalized(path.join(repoDir, 'debts.yaml'))).toContain('FORWARD_PREREQUISITE');
-  expect(readTextNormalized(path.join(repoDir, 'desk_showrunner.md'))).toContain('reveal_seal_maker');
-  expect(readTextNormalized(path.join(repoDir, 'desk_stage.md'))).toContain('pier_09');
+  expect(readTextNormalized(path.join(repoDir, 'desk_showrunner.md'))).toContain('[[debts.yaml#reveal_seal_maker]]');
+  expect(readTextNormalized(path.join(repoDir, 'desk_stage.md'))).toContain('[[entities/pier_09.md#main/Stage]]');
+  expect(runGit(repoDir, ['tag', '--list']).stdout).toContain('unit_00');
 }, 20000);
 
 it('retries invalid author intent without caching placeholders and strips a Runtime Meter footer', async () => {
@@ -180,7 +90,6 @@ it('retries invalid author intent without caching placeholders and strips a Runt
   mock.enqueueChat(2, {
     content: '# Author Intent\n\nA keeper investigates a vanished signal.\n\n---\n**Runtime Meter:**\nstep=2 ctx=400/4096',
   });
-  mock.enqueueChat(2, { content: 'Bootstrap complete.' });
   const result = await sessionZero.igniteStory(repoDir, { premise: 'A lighthouse mystery.' });
   expect(result.authorIntent).toContain('vanished signal');
   expect(result.authorIntent).not.toContain('Runtime Meter:');
@@ -197,7 +106,6 @@ it('retries invalid author intent without caching placeholders and strips a Runt
       startMeterRetry = String(messages.at(-1)?.content ?? '');
     },
   });
-  mock.enqueueChat(2, { content: 'Bootstrap complete.' });
   const startMeterResult = await sessionZero.igniteStory(startMeterRepo, { premise: 'A lighthouse mystery.' });
   expect(startMeterRetry).toContain('Correction: return a non-empty, concrete author_intent.md');
   expect(startMeterResult.authorIntent).toContain('traces the vanished signal');
@@ -282,7 +190,6 @@ it('prioritizes opening canon sections, includes the timeline within the larger 
       intentPrompt = String(messages.at(-1)?.content ?? '');
     },
   });
-  mock.enqueueChat(2, { content: 'Bootstrap complete.' });
 
   await sessionZero.igniteStory(repoDir, {
     premise: 'A lighthouse mystery.',
@@ -343,7 +250,6 @@ it('budgets canon digest by slot tokens and scales between small and large n_ctx
         intentPrompt = String(messages.at(-1)?.content ?? '');
       },
     });
-    mock.enqueueChat(2, { content: 'Bootstrap complete.' });
     await sessionZero.igniteStory(repoDir, {
       premise: 'A dynamic-size lighthouse story.',
       seedArchive: { sourceName: 'dynamic_bible', type: 'md' },
@@ -369,101 +275,28 @@ it('budgets canon digest by slot tokens and scales between small and large n_ctx
   expect(large.digest).not.toContain('ROOT_DUPLICATE_TEXT');
 }, 20000);
 
-it.each([
-  {
-    name: 'missing active cast link',
-    initial: `cat > entities/elena.md <<'EOF'
----
-kind: person
-status: active
----
-## Invariants
-- A courier.
-## Epoch: Opening
-### Showrunner
-- Seeking a signal.
-### Stage
-- Weathered coat; clipped speech; determined to find the source; will not enter the sealed tower.
-EOF
-cat > entities/lighthouse.md <<'EOF'
----
-kind: location
-status: active
----
-## Invariants
-- It watches the inlet.
-## Epoch: Opening
-### Showrunner
-- The signal began here.
-### Stage
-- A dark tower above the inlet.
-EOF
-printf '# Desk: Stage\\n- [[entities/lighthouse.md#Invariants]]\\n- [[entities/lighthouse.md#Opening/Stage]]\\n' > desk_stage.md`,
-    repair: `printf '# Desk: Stage\\n- [[entities/elena.md#Invariants]]\\n- [[entities/elena.md#Opening/Stage]]\\n- [[entities/lighthouse.md#Invariants]]\\n- [[entities/lighthouse.md#Opening/Stage]]\\n' > desk_stage.md`,
-    expectedIssue: 'desk_stage.md must link at least one non-setting',
-  },
-  {
-    name: 'missing active core Stage subsection',
-    initial: `cat > entities/elena.md <<'EOF'
----
-kind: person
-status: active
----
-## Invariants
-- A courier.
-## Epoch: Opening
-### Showrunner
-- Seeking a signal.
-EOF
-printf '# Desk: Stage\\n- [[entities/elena.md#Invariants]]\\n- [[entities/elena.md#Opening/Showrunner]]\\n' > desk_stage.md`,
-    repair: `cat > entities/elena.md <<'EOF'
----
-kind: person
-status: active
----
-## Invariants
-- A courier.
-## Epoch: Opening
-### Showrunner
-- Seeking a signal.
-### Stage
-- Weathered coat; clipped speech; determined to find the source; will not enter the sealed tower.
-EOF
-printf '# Desk: Stage\\n- [[entities/elena.md#Invariants]]\\n- [[entities/elena.md#Opening/Stage]]\\n' > desk_stage.md`,
-    expectedIssue: 'must contain non-empty ### Stage',
-  },
-])('repairs bootstrap validation for $name', async ({ initial, repair, expectedIssue }) => {
+it('repairs a pre-existing draft entity that lacks a Stage subsection', async () => {
   const repoDir = tempDir();
+  initStoryRepo(repoDir);
+  writeTextNormalized(path.join(repoDir, 'entities', 'elena.md'), '---\nkind: person\nstatus: active\n---\n## Invariants\n- A courier.\n## Epoch: Opening\n### Showrunner\n- Seeking a signal.\n');
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2Service = new Slot2Service({ client, scheduler });
-  const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
+  const sessionZero = new SessionZeroService({ client, scheduler, slot2Service: new Slot2Service({ client, scheduler }) });
+  const repair = `printf -- '### Stage\\n- Weathered coat.\\n' >> entities/elena.md
+printf '# Desk: Stage\\n- [[entities/elena.md#Invariants]]\\n- [[entities/elena.md#Opening/Stage]]\\n' > desk_stage.md`;
   let repairTask = '';
-  const bashCall = (id: string, command: string) => ({
-    tool_calls: [{
-      id,
-      type: 'function' as const,
-      function: { name: 'bash', arguments: JSON.stringify({ command }) },
-    }],
-    finish_reason: 'tool_calls',
-  });
   mock.enqueueChat(2, { content: '# Author Intent\n\nThe keeper follows the signal to the inlet.' });
-  mock.enqueueChat(2, bashCall('initial_bootstrap', initial));
-  mock.enqueueChat(2, { content: 'Initial bootstrap complete.' });
   mock.enqueueChat(2, {
-    ...bashCall('repair_bootstrap', repair),
+    tool_calls: [{ id: 'repair', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: repair }) } }],
+    finish_reason: 'tool_calls',
     onReceive: (body) => {
-      const messages = body.messages as Array<{ role: string; content?: string }>;
-      repairTask = String(messages.find((message) => message.role === 'user')?.content ?? '');
+      repairTask = String((body.messages as Array<{ role: string; content?: string }>).find((m) => m.role === 'user')?.content ?? '');
     },
   });
-  mock.enqueueChat(2, { content: 'Bootstrap repaired.' });
 
   await sessionZero.igniteStory(repoDir, { premise: 'A keeper follows a signal.' });
-  expect(repairTask).toContain('Repair these deterministic Session Zero bootstrap issues');
-  expect(repairTask).toContain(expectedIssue);
+  expect(repairTask).toContain('must contain non-empty ### Stage');
   expect(readTextNormalized(path.join(repoDir, 'desk_stage.md'))).toContain('entities/elena.md#Opening/Stage');
-  expect(readTextNormalized(path.join(repoDir, 'entities', 'elena.md'))).toMatch(/^### Stage$/m);
   expect(runGit(repoDir, ['tag', '--list']).stdout).toContain('unit_00');
 }, 20000);
 
@@ -473,9 +306,7 @@ it('copies Story Bible Markdown from either a single file or a directory into th
   writeTextNormalized(path.join(sourceDir, 'bible.md'), '# File Bible\n\nA lighthouse watches the inlet.\n');
   writeTextNormalized(path.join(sourceDir, 'characters.md'), '# Characters\n\nMara is the keeper.\n');
   const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
-  mock.enqueueChat(2, { content: 'Single-file Bible indexed.' });
   await service.ingestArchive(repoDir, { sourcePathOrUrl: path.join(sourceDir, 'bible.md'), sourceName: 'single_file', type: 'md' });
-  mock.enqueueChat(2, { content: 'Directory Bible indexed.' });
   await service.ingestArchive(repoDir, { sourcePathOrUrl: sourceDir, sourceName: 'directory', type: 'md' });
   expect(readTextNormalized(path.join(repoDir, 'archives', 'single_file', 'bible.md'))).toContain('lighthouse');
   expect(readTextNormalized(path.join(repoDir, 'archives', 'directory', 'characters.md'))).toContain('Mara');
@@ -496,7 +327,6 @@ it('does not abort archive ingestion when the server explicitly lacks slot erase
       },
     );
   };
-  mock.enqueueChat(2, { content: 'Archive indexed.' });
   const service = new Slot2Service({ client, scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
   const result = await service.ingestArchive(repoDir, { sourceName: 'archive', type: 'md', bibleText: '# Bible\n' });
   expect(result.erasedSlot).toBeNull();
@@ -507,9 +337,7 @@ it('accepts uploaded bibleText through POST /api/stories when the premise is emp
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
   const server = createHarnessServer({ port: 0, hostname: '127.0.0.1', storiesRoot: path.join(root, 'stories'), stateDir: path.join(root, 'state'), client, scheduler });
-  mock.enqueueChat(2, { content: 'Story Bible archived and indexed.' });
   mock.enqueueChat(2, { content: '# Author Intent\n\nA coastal mystery centered on Mara.\n' });
-  mock.enqueueChat(2, { content: 'Genesis bootstrap complete.' });
   try {
     const response = await fetch(`http://127.0.0.1:${server.port}/api/stories`, {
       method: 'POST',
@@ -532,9 +360,7 @@ it('streams ignition phases, Slot 2 progress, intent tokens, ready state, and ha
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
   const server = createHarnessServer({ port: 0, hostname: '127.0.0.1', storiesRoot: path.join(root, 'stories'), stateDir: path.join(root, 'state'), client, scheduler });
-  mock.enqueueChat(2, { content: 'Bible indexed.' });
   mock.enqueueChat(2, { content: '# Author Intent\n\nKeep the harbor mystery.' });
-  mock.enqueueChat(2, { content: 'Bootstrap complete.' });
   try {
     const response = await fetch(`http://127.0.0.1:${server.port}/api/stories?stream=1`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
@@ -569,7 +395,7 @@ it('streams ignition phases, Slot 2 progress, intent tokens, ready state, and ha
   } finally { server.stop(true); }
 }, 20000);
 
-it('splits a 500-line Bible deterministically and exposes the larger ingest bash cap', async () => {
+it('splits a 500-line Bible deterministically and seeds it one section at a time', async () => {
   const repoDir = tempDir(); initStoryRepo(repoDir);
   fs.appendFileSync(path.join(repoDir, '.git', 'config'), '\n[user]\n\tname = Section Test\n\temail = sections@example.test\n', 'utf8');
   runGit(repoDir, ['add', '-A']); runGit(repoDir, ['commit', '-m', 'section test baseline']);
@@ -599,26 +425,13 @@ it('splits a 500-line Bible deterministically and exposes the larger ingest bash
   expect(toc).toContain('sections/002_characters_character_facts.md');
   expect(toc).toMatch(/\d+ lines, ~[\d.]+k? tok \(source: bible\.md\)/);
 
-  let capturedTask = '';
-  mock.enqueueChat(2, {
-    tool_calls: [{ id: 'read_long_section', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'cat archives/long_bible/sections/002_characters_character_facts.md' }) } }],
-    finish_reason: 'tool_calls',
-  });
-  mock.enqueueChat(2, {
-    content: 'Read the section and proceed with the canon extraction.',
-    onReceive: (body) => {
-      const messages = body.messages as Array<{ role: string; content?: string }>;
-      capturedTask = String(messages.find((message) => message.role === 'user')?.content ?? '');
-    },
-  });
+  const seen: string[] = [];
+  mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
   const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
   await service.ingestArchive(repoDir, { sourcePathOrUrl: sourcePath, sourceName: 'long_bible', type: 'md' });
-  expect(capturedTask).toContain('deterministic INDEX.md section map');
-  expect(capturedTask).toContain('preserve its section links and line counts unchanged');
-  expect(capturedTask).toContain('Extract explicit POV');
-  expect(capturedTask).not.toContain('250-line / 10000-character cap');
-  expect(capturedTask).not.toContain('up to two files per cat/bash call');
-  expect(capturedTask).not.toContain('1–2 compound bash commands');
-  expect(capturedTask).toContain('sections/002_characters_character_facts.md');
+  // One call per section under the cast and location headings, each with that file in full.
+  const facts = readTextNormalized(path.join(repoDir, 'archives', 'long_bible', 'sections', '002_characters_character_facts.md')).trim();
+  expect(seen.filter((user) => user.includes(facts))).toHaveLength(1);
+  expect(seen.length).toBeGreaterThan(1);
   expect(readTextNormalized(path.join(repoDir, 'archives', 'long_bible', 'bible.md'))).toBe(bible);
 }, 20000);

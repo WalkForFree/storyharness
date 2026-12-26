@@ -18,7 +18,7 @@ import {
   Slot1Session,
   Slot2Service,
 } from '../src/index.ts';
-import { startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
+import { entityBlock, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
 
 let mockServer: MockCycleServer;
 const tempDirs: string[] = [];
@@ -133,7 +133,6 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     const input = { premise: 'A harbor story.', seedArchive: { sourceName: 'seed', type: 'md' as const } };
     await expect(service.igniteStory(dir, { ...input, onPhase: (phase) => { if (phase === 'synthesizing_intent') throw new Error('simulated interruption'); } })).rejects.toThrow('simulated interruption');
     mockServer.enqueueChat(2, { content: '# Author Intent\n\nA harbor story.' });
-    mockServer.enqueueChat(2, { content: 'Bootstrap done.' });
     await service.igniteStory(dir, input);
     expect(ingestionCount).toBe(1);
   });
@@ -392,42 +391,10 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     const layoutExamples = readTextNormalized(path.join(import.meta.dir, '../prompts/layout_examples.md')).trim();
     expect(brainstormSystemPrompt.split(layoutExamples)).toHaveLength(2);
 
-    // igniteStory: Slot 2 writes author_intent.md and bootstraps entity + desk pointers
+    // igniteStory: intent synthesis, then one call each for entities, threads and desks
+    mockServer.genesis.entities = () => entityBlock('elena', 'person', 'Hazel eyes.');
     mockServer.enqueueChat(2, {
       content: '# Author Intent\n\nElena hunts for the truth behind the Pier 09 arson.',
-      finish_reason: 'stop',
-    });
-    mockServer.enqueueChat(2, {
-      tool_calls: [
-        {
-          id: 's2_1',
-          type: 'function',
-          function: {
-            name: 'bash',
-            arguments: JSON.stringify({
-              command: `cat << 'EOF' > entities/elena.md
----
-kind: person
-status: active
----
-## Invariants
-- Hazel eyes.
-## Epoch: main
-### Showrunner
-- Searching Pier 09.
-### Stage
-- Grey trench coat.
-EOF
-printf "# Desk: Stage\\n- [[entities/elena.md#Invariants]]\\n- [[entities/elena.md#main/Stage]]\\n" > desk_stage.md
-printf "# Desk: Showrunner\\n- [[entities/elena.md#main/Showrunner]]\\n" > desk_showrunner.md`,
-            }),
-          },
-        },
-      ],
-      finish_reason: 'tool_calls',
-    });
-    mockServer.enqueueChat(2, {
-      content: 'Starter entity elena and both desks initialized.',
       finish_reason: 'stop',
     });
 

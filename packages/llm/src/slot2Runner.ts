@@ -254,10 +254,10 @@ export class Slot2AgentRunner {
     let previousStepToolCalls = new Set<string>();
     const snapshot = revertOnFailure ? snapshotArchive(this.options.repoDir) : undefined;
     const traceRunEnd = (status: string, extra: { error?: string; stepsUsed: number; reverted: boolean }) =>
-      trace({ slot: 2, endpoint: 'run_end', status, ...extra, runElapsedMs: elapsedSince(startedAt), totalWaitMs, totalLlmMs, totalToolMs });
+      trace({ slot: this.options.scheduler.resolveSlot('assistant'), endpoint: 'run_end', status, ...extra, runElapsedMs: elapsedSince(startedAt), totalWaitMs, totalLlmMs, totalToolMs });
 
     trace({
-      slot: 2,
+      slot: this.options.scheduler.resolveSlot('assistant'),
       endpoint: 'run_start',
       maxSteps,
       maxDurationMs,
@@ -286,12 +286,12 @@ export class Slot2AgentRunner {
         let slotStartedAt: number | undefined;
         let llmMs = 0;
         const res = await this.options.scheduler.run(
-          { slotId: 2, priority, signal: req.signal },
-          async (slotSignal) => {
+          { role: 'assistant', priority, signal: req.signal },
+          async (slotSignal, physicalSlotId) => {
             slotStartedAt = performance.now();
             try {
               return await this.options.client.chatCompletions({
-              id_slot: 2,
+              id_slot: physicalSlotId,
               cache_prompt: true,
               temperature,
               ...(repeatPenalty !== undefined ? { repeat_penalty: repeatPenalty } : {}),
@@ -316,7 +316,7 @@ export class Slot2AgentRunner {
           const waitMs = Math.round((slotStartedAt ?? performance.now()) - stepStartedAt);
           totalWaitMs += waitMs;
           totalLlmMs += llmMs;
-          trace({ slot: 2, endpoint: 'step_timing', step, waitMs, llmMs, runElapsedMs: elapsedSince(startedAt) });
+          trace({ slot: this.options.scheduler.resolveSlot('assistant'), endpoint: 'step_timing', step, waitMs, llmMs, runElapsedMs: elapsedSince(startedAt) });
         });
 
         if (res.timings) {
@@ -386,7 +386,7 @@ export class Slot2AgentRunner {
           const toolMs = elapsedSince(toolStartedAt);
           totalToolMs += toolMs;
           trace({
-            slot: 2,
+            slot: this.options.scheduler.resolveSlot('assistant'),
             endpoint: 'tool',
             step,
             tool: tc.function.name,

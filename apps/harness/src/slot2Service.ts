@@ -4,6 +4,7 @@ import {
   LlamaClient,
   LlamaError,
   Slot2AgentRunner,
+  Slot2LimitError,
   SlotScheduler,
   type LlamaTimings,
   type Slot2ProgressEvent,
@@ -28,6 +29,7 @@ import {
   preloadFileBlock,
   preloadOmission,
 } from './preloadBudget.ts';
+import { citedSources, listArchiveSections, seedEntitiesFromFile, selectEntitySections } from './genesisSeeding.ts';
 import { loadPrompt } from './prompts.ts';
 
 export interface Slot2ServiceOptions {
@@ -96,7 +98,7 @@ export interface IngestArchiveInput {
   resumePartial?: boolean;
   /** Per-run continuation budget; the profile default remains unchanged. */
   ingestMaxSteps?: number;
-  /** Per-run duration fuse; a one-time Bible ingest can outlast the live-turn default. */
+  /** Whole-ingest duration fuse; defaults to SLOT2_INGEST_MAX_DURATION_MS or 10 minutes. */
   ingestMaxDurationMs?: number;
   signal?: AbortSignal;
   onProgress?: (ev: Slot2ProgressEvent) => void;
@@ -745,88 +747,85 @@ export class Slot2Service {
 
     input.signal?.throwIfAborted();
     input.onPhase?.('splitting_bible');
-    const markdownSections = splitLongMarkdownArchive(archiveDir);
-    const runner = new Slot2AgentRunner({
-      client: this.options.client,
-      scheduler: this.options.scheduler,
-      repoDir,
-      systemPrompt: this.systemPrompt,
-      maxSteps: this.options.maxSteps,
-      maxDurationMs: this.options.maxDurationMs,
-      priority: 'NORMAL',
-      toolTimeoutMs: this.options.toolTimeoutMs,
-      reasoningBudget: this.options.reasoningBudget ?? Number(process.env.SLOT2_REASONING_BUDGET_TOKENS ?? process.env.SLOT2_REASONING_BUDGET ?? 128),
-      reasoningBudgetMessage: this.options.reasoningBudgetMessage,
-      repeatPenalty: this.options.repeatPenalty,
-      revertOnFailure: true,
-    });
+    const indexFile = path.join(archiveDir, 'INDEX.md');
+    if (!input.resumePartial) {
+      // Sections from an earlier upload must not be seeded as if they were current.
+      fs.rmSync(path.join(archiveDir, 'sections'), { recursive: true, force: true });
+      if (fs.existsSync(indexFile) && readTextNormalized(indexFile).includes('Deterministic section map')) fs.rmSync(indexFile);
+    }
+    splitLongMarkdownArchive(archiveDir);
+    if (!fs.existsSync(indexFile)) {
+      const files = listArchiveSections(repoDir, archiveRelDir);
+      writeTextNormalized(indexFile, [
+        '# Archive INDEX', '', 'Deterministic section map. Source files remain archived unchanged.', '', '## Sections',
+        ...files.map((f) => `- [${f.heading}](./${f.path.slice(archiveRelDir.length + 1)})`), '',
+      ].join('\n'));
+    }
 
-    let res: Awaited<ReturnType<typeof runner.run>>;
-    let erasedSlot: number | null = 2;
+    let stepsUsed = 0;
+    let erasedSlot: number | null = null;
     try {
       input.onPhase?.('ingesting_canon');
-      const entityDir = path.join(repoDir, 'entities');
-      const hasExistingEntities = fs.existsSync(entityDir)
-        && fs.readdirSync(entityDir).some((name) => name.toLowerCase().endsWith('.md') && name.toLowerCase() !== 'index.md');
-      const snapshot = this.buildFreshSnapshot(repoDir);
-      const taskLines = [
-        ...(input.resumePartial && hasExistingEntities ? [
-          'This ingestion was previously paused before completion. Inspect existing files in entities/ and finish only what is still missing or incomplete; preserve completed work and do not redo it.',
-        ] : []),
-        `An external archive was placed in "${archiveRelDir}/".`,
-        ...(markdownSections.length > 0 ? [
-          'A deterministic INDEX.md section map has already been generated. Preserve its section links and line counts; do not replace the TOC with a whole-bible summary.',
-          'Keep the full source bible preserved under archives/ as searchable canon. Do not transcribe or summarize it all into entities/; use targeted rg and section reads for opening-unit facts only.',
-          'Seed active cast and facts directly involved in the starting phase, the primary opening setting and immediately relevant rule, and explicit standing hooks in debts.yaml. Leave later cast, factions, history, and lore in archives/ until they enter play.',
-        ] : [
-          `Create "${archiveRelDir}/INDEX.md" as a concise navigation aid, not a whole-archive synopsis; bootstrap only opening-unit seed entities in "entities/" if appropriate.`,
-        ]),
-        ...(input.type === 'md' ? [
-          loadPrompt('genesis_bible_policy', this.options.promptsDir),
-        ] : []),
-        'Do NOT run git commit.',
-      ];
-
-      const indexRel = `${archiveRelDir}/INDEX.md`;
-      const indexFile = path.join(archiveDir, 'INDEX.md');
-      if (fs.existsSync(indexFile)) {
-        const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx);
-        const preload = createPreload(derivePreloadBudget(
-          slotCtx,
-          [this.systemPrompt, snapshot, ...taskLines].join('\n'),
-          this.options.compactionWarnRatio ?? DEFAULT_COMPACTION_WARN_RATIO
-        ));
-        preload.add(preloadFileBlock(indexRel, readTextNormalized(indexFile)), preloadOmission(indexRel));
-        taskLines.push('', preload.text());
-      }
-
-      res = await runner.run({
-        freshSnapshot: snapshot,
-        task: taskLines.join('\n'),
-        ...(input.ingestMaxSteps !== undefined ? { maxSteps: input.ingestMaxSteps } : {}),
-        ...(input.ingestMaxDurationMs !== undefined ? { maxDurationMs: input.ingestMaxDurationMs } : {}),
-        preserveChangesOnLimit: true,
-        signal: input.signal,
-        onProgress: input.onProgress,
-        traceMeta: {
-          storyId: path.basename(repoDir),
-          phase: 'slot2_ingest',
-        },
-      });
+      await this.seedArchiveEntities(repoDir, archiveRelDir, input, (step) => { stepsUsed = step; });
     } finally {
+      // Resolved here: the first run() above is what may learn the server's slot count.
+      const assistantSlot = this.options.scheduler.resolveSlot('assistant');
       try {
-        await this.options.client.eraseSlot(2);
+        await this.options.client.eraseSlot(assistantSlot);
+        erasedSlot = assistantSlot;
       } catch (error) {
         if (!isUnsupportedSlotErase(error)) throw error;
-        erasedSlot = null;
       }
     }
 
     return {
       archiveDir: archiveRelDir,
       indexPath: `${archiveRelDir}/INDEX.md`,
-      stepsUsed: res.stepsUsed,
+      stepsUsed,
       erasedSlot,
     };
+  }
+
+  /** One small call per selected opening section, under one step and duration budget. */
+  private async seedArchiveEntities(
+    repoDir: string,
+    archiveRelDir: string,
+    input: IngestArchiveInput,
+    onStep: (step: number) => void
+  ): Promise<void> {
+    const envDuration = Number(process.env.SLOT2_INGEST_MAX_DURATION_MS ?? 600_000);
+    const maxDurationMs = input.ingestMaxDurationMs ?? (Number.isFinite(envDuration) && envDuration >= 0 ? envDuration : 600_000);
+    const maxSteps = input.ingestMaxSteps ?? this.options.maxSteps ?? 25;
+    const done = input.resumePartial ? citedSources(repoDir) : new Set<string>();
+    const sections = selectEntitySections(listArchiveSections(repoDir, archiveRelDir))
+      .filter((section) => !done.has(section.path));
+    const created: Parameters<typeof seedEntitiesFromFile>[3] = new Map();
+    const startedAt = performance.now();
+    const deadline = AbortSignal.timeout(Math.min(maxDurationMs, 2 ** 31 - 1));
+    const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
+    let step = 0;
+    const limit = (reason: 'max_steps' | 'max_duration') => new Slot2LimitError({
+      reason, stepsUsed: step, maxSteps, elapsedMs: performance.now() - startedAt, maxDurationMs,
+    });
+
+    for (const section of sections) {
+      input.signal?.throwIfAborted();
+      if (performance.now() - startedAt >= maxDurationMs) throw limit('max_duration');
+      if (step >= maxSteps) throw limit('max_steps');
+      step += 1;
+      input.onProgress?.({ type: 'step_start', step, maxSteps: sections.length });
+      onStep(step);
+      try {
+        await seedEntitiesFromFile(
+          { client: this.options.client, scheduler: this.options.scheduler, promptsDir: this.options.promptsDir, signal, storyId: path.basename(repoDir) },
+          repoDir,
+          section.path,
+          created
+        );
+      } catch (error) {
+        if (deadline.aborted && !input.signal?.aborted) throw limit('max_duration');
+        throw error;
+      }
+    }
   }
 }

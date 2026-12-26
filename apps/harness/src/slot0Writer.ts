@@ -25,6 +25,7 @@ import type { NarrativeProfile } from '@story-harness/shared';
 import { formatInboundContext } from './inboundFormatter.ts';
 import { loadPrompt } from './prompts.ts';
 import type { Beat } from './slot1Session.ts';
+import { GENESIS_UNIT_ID } from './genesisSeeding.ts';
 
 export interface Slot0Samplers {
   temperature?: number;
@@ -290,7 +291,7 @@ export class Slot0Writer {
     for (const id of storyId ? [storyId] : [...this.sets.keys()]) {
       this.saveSet(id, { setId: randomUUID(), signature: '', messages: [], deskSnapshot: [] });
     }
-    try { await this.options.client.eraseSlot(0); }
+    try { await this.options.client.eraseSlot(this.options.scheduler.resolveSlot('writer')); }
     catch (error) { console.warn('[Slot0] slot erase failed', error instanceof Error ? error.message : error); }
   }
 
@@ -311,9 +312,9 @@ export class Slot0Writer {
   }
 
   async polishText(repoDir: string, text: string, instruction: string, signal?: AbortSignal): Promise<string> {
-    const res = await this.options.scheduler.run({ slotId: 0, priority: 'HIGH', signal }, (slotSignal) =>
+    const res = await this.options.scheduler.run({ role: 'writer', priority: 'HIGH', signal }, (slotSignal, physicalSlotId) =>
       this.options.client.applyTemplateAndComplete({
-        id_slot: 0,
+        id_slot: physicalSlotId,
         messages: [
           { role: 'system', content: loadPrompt('slot0_taste_polish', this.options.promptsDir) },
           { role: 'user', content: `Reader taste instruction:\n${instruction}\n\nExisting staged passage:\n${text}` },
@@ -326,7 +327,8 @@ export class Slot0Writer {
   private latestCommittedUnit(repoDir: string): { unitId: string; body: string } | undefined {
     const files = sortUnitFilesByNumber(listMarkdownFiles(path.join(repoDir, 'units'), new Set(['TIMELINE.md'])));
     const file = files.at(-1);
-    if (!file) return undefined;
+    // The genesis anchor is a summary, not prose to continue from.
+    if (!file || file === `${GENESIS_UNIT_ID}.md`) return undefined;
     let body = '';
     try { body = parseUnitMarkdown(file, readTextNormalized(path.join(repoDir, 'units', file))).body.trim(); }
     catch { /* an unparseable unit gives no seam bridge */ }
@@ -409,10 +411,10 @@ export class Slot0Writer {
     const textFilter = new ThinkingMarkupFilter(input.onToken, this.options.thinkingTags);
     const thinkingBudget = resolveThinkingBudget(this.options.enableThinking ?? false, this.options.thinkingBudgetTokens);
     const completion = await this.options.scheduler.run(
-      { slotId: 0, priority: input.priority ?? 'HIGH', signal: input.signal },
-      (slotSignal) =>
+      { role: 'writer', priority: input.priority ?? 'HIGH', signal: input.signal },
+      (slotSignal, physicalSlotId) =>
         this.options.client.applyTemplateAndComplete({
-          id_slot: 0,
+          id_slot: physicalSlotId,
           messages,
           suppressThinking: thinkingBudget === 0,
           ...(thinkingBudget !== 0 ? { reasoning_budget_tokens: thinkingBudget } : {}),

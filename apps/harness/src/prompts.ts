@@ -15,6 +15,9 @@ export type PromptName =
   | 'freehand_runtime'
   | 'slot1_author_intent'
   | 'genesis_bible_policy'
+  | 'genesis_entities'
+  | 'genesis_threads'
+  | 'genesis_desks'
   | 'freehand_genesis'
   | 'freehand_turn'
   | 'slot1_act_consolidate';

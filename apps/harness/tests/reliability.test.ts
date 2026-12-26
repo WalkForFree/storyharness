@@ -24,23 +24,16 @@ const services = () => {
   return { client, scheduler, slot2: new Slot2Service({ client, scheduler }) };
 };
 
-it('ingestArchive no longer caps tool output at 10,000 chars', async () => {
+it('ingestArchive preloads dense sections in full', async () => {
   const dir = tempDir();
   initStoryRepo(dir);
   const bible = `# Bible\n${Array.from({ length: 180 }, (_, i) => `Fact ${i}: ${'x'.repeat(60)}`).join('\n')}\n`;
   expect(bible.length).toBeGreaterThan(12_000);
-  let toolOutput = '';
-  mock.enqueueChat(2, {
-    tool_calls: [{ id: 'r', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: 'cat archives/dense/dense.md' }) } }],
-    finish_reason: 'tool_calls',
-  });
-  mock.enqueueChat(2, {
-    content: 'done',
-    onReceive: (body) => { toolOutput = (body.messages as Array<{ role: string; content: string }>).find((m) => m.role === 'tool')!.content; },
-  });
+  const seen: string[] = [];
+  mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
   await services().slot2.ingestArchive(dir, { sourceName: 'dense', type: 'md', bibleText: bible });
-  expect(toolOutput).toContain('Fact 179:');
-  expect(toolOutput).not.toContain('[TRUNCATED:');
+  expect(seen.join('\n')).toContain('Fact 179:');
+  expect(seen.join('\n')).not.toContain('[TRUNCATED:');
 });
 
 it('ingestArchive forwards ingestMaxDurationMs', async () => {

@@ -48,7 +48,7 @@ source: "[[archives/bible/sections/001_cast.md]]"
 
 ## Workflow
 - Search vs read: use `rg -n -C 3` for keyword or phase lookups (e.g. `\[P[12]\]`) and research during play. Never `rg` a character's name inside their own section, since the bullets there use pronouns. Read core opening sections in full, one file per call, or slice them with `sed -n`.
-- Thinking and editing: keep your planning brief (5 bullets at most); never draft full file bodies while planning. Prefer `str_replace` (when available) for targeted edits over rewriting a whole file with `cat <<EOF` or using `sed -i`.
+- Thinking and editing: Keep your planning brief (≤5 bullets); never draft full file bodies while planning. Prefer `str_replace` (when available) for targeted edits over rewriting a whole file with `cat <<EOF` or using `sed -i`.
 
 ## Canon and Desk Rules
 - `source:` backlinks: when `consult_assistant`, phase prep, or `reconcile` needs a detail the entity summary lacks, follow the entity's `source:` link with `rg` / `sed -n` instead of stopping at `entities/*.md`. When helpful, link a compact `#Heading` or `:start-end` archive pointer on `desk_showrunner.md` (or `desk_stage.md` for world and active-cast rules).

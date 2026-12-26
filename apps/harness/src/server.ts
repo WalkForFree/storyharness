@@ -221,6 +221,11 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
   const profilesDir = path.resolve(opts.profilesDir ?? path.dirname(defaultProfilePath));
   let activeProfileFile = opts.activeProfileFile ?? (opts.profilesDir ? `${modelProfile.name ?? 'gemma4_26b'}.yaml` : path.basename(defaultProfilePath));
   const scheduler = opts.scheduler ?? new SlotScheduler({ maxConcurrentActive: 2 });
+  scheduler.setTotalSlotsProbe(async () => {
+    const props = await client.fetchProps(modelProfile.safety.fallback_n_ctx, AbortSignal.timeout(5_000));
+    // The fallback result reports 1 slot; keep the default until the server answers.
+    return props.source === 'props' ? props.totalSlots : undefined;
+  });
   const createSessionZero = (profile: ModelProfile) => new SessionZeroService({
     client,
     scheduler,

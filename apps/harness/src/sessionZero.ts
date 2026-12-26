@@ -23,12 +23,23 @@ import type { NarrativeProfile } from '@story-harness/shared';
 import type { GenesisStep, GenesisStepStatus } from '@story-harness/shared';
 import {
   createPreload,
-  DEFAULT_COMPACTION_WARN_RATIO,
   derivePreloadBudget,
   fetchSlotCtx,
   preloadFileBlock,
   preloadOmission,
 } from './preloadBudget.ts';
+import {
+  GENESIS_UNIT_ID,
+  isSettingKind,
+  listArchiveSections,
+  renderGenesisUnit,
+  seedDesks,
+  seedEntitiesFromFile,
+  seedThreadsAndTaste,
+  selectThreadSections,
+  writeReaderTaste,
+  type GenesisCallContext,
+} from './genesisSeeding.ts';
 import { cleanAuthorIntent, isValidAuthorIntent } from './authorIntent.ts';
 import { loadPrompt } from './prompts.ts';
 export { cleanAuthorIntent, isValidAuthorIntent };
@@ -54,6 +65,8 @@ export interface SessionZeroOptions {
 export interface IgniteStoryInput {
   premise: string;
   narrativeProfile?: Partial<NarrativeProfile>;
+  /** User-written prose preferences; kept as is in reader_taste.md. */
+  readerTaste?: string;
   seedArchive?: IngestArchiveInput;
   ingestAction?: 'continue' | 'skip';
   ingestMaxSteps?: number;
@@ -80,7 +93,7 @@ export interface IgniteStoryResult {
  * Handles Session Zero (Story Genesis):
  * - Interactive multi-turn brainstorm with Slot 1
  * - igniteStory(): repo init, optional archive ingestion, author_intent.md synthesis (Slot 2),
- *   starter entities & desks bootstrap (Slot 2), and genesis commit tagged unit_00.
+ *   single-job seeding calls (see genesisSeeding.ts), and genesis commit tagged unit_00.
  */
 export class SessionZeroService {
   private readonly options: SessionZeroOptions;
@@ -103,7 +116,7 @@ export class SessionZeroService {
     if (cleaned === content) return cleaned;
     this.options.onTrace?.({
       ts: new Date().toISOString(),
-      slot: 2,
+      slot: this.options.scheduler.resolveSlot('assistant'),
       storyId,
       phase: 'postprocess',
       elapsedMs: 0,
@@ -138,10 +151,10 @@ export class SessionZeroService {
           ];
 
     const res = await this.options.scheduler.run(
-      { slotId: 1, priority: 'HIGH', signal },
-      (slotSignal) =>
+      { role: 'showrunner', priority: 'HIGH', signal },
+      (slotSignal, physicalSlotId) =>
         this.options.client.chatCompletions({
-          id_slot: 1,
+          id_slot: physicalSlotId,
           cache_prompt: true,
           temperature: 0.7,
           messages,
@@ -190,6 +203,7 @@ export class SessionZeroService {
     try {
       initStoryRepo(repoDir, { profile: input.narrativeProfile });
       input.onCheckpoint?.('repo', 'done');
+      if (input.readerTaste?.trim()) writeReaderTaste(repoDir, input.readerTaste);
       if (input.gitAuthor) {
         const fs = await import('node:fs');
         fs.appendFileSync(
@@ -209,7 +223,7 @@ export class SessionZeroService {
         && (input.ingestAction === 'continue' || input.ingestCompleted === false || ignition.ingest_done !== true);
       if (input.ingestAction === 'skip') {
         const message = 'Skipped remaining ingestion; kept existing entities.';
-        ignition = { ...ignition, ingest_done: true, ingestCompleted: true, indexes_done: false, bootstrap_done: true };
+        ignition = { ...ignition, ingest_done: true, ingestCompleted: true, indexes_done: false, bootstrap_done: false };
         saveIgnition();
         input.onIngestionComplete?.(true);
         input.onCheckpoint?.('archives', 'skipped', message);
@@ -283,6 +297,23 @@ export class SessionZeroService {
         saveIgnition();
       }
 
+      const genesis: GenesisCallContext = {
+        client: this.options.client,
+        scheduler: this.options.scheduler,
+        promptsDir: this.options.promptsDir,
+        signal: input.signal,
+        storyId,
+      };
+      const seedThreads = async () => {
+        if (ignition.bootstrap_done === true || ignition.threads_done === true) return;
+        const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, input.signal);
+        await seedThreadsAndTaste(genesis, repoDir, buildThreadContext(repoDir, input.premise, slotCtx));
+        ignition = { ...ignition, threads_done: true };
+        saveIgnition();
+      };
+      // With archive entities already on disk, threads go first so the intent digest sees them.
+      if (hasEntities(repoDir)) await seedThreads();
+
       // 1. Slot 2 drafts author_intent.md so Slot 1 stays a persistent Author session.
       setPhase('synthesizing_intent');
       input.onCheckpoint?.('intent', ignition.intent_done === true ? 'skipped' : 'running');
@@ -327,9 +358,9 @@ export class SessionZeroService {
           ] : []),
         ].join('\n');
         const requestIntent = async (content: string, phase: 'genesis_intent' | 'genesis_intent_retry') => this.options.scheduler.run(
-          { slotId: 2, priority: 'HIGH', signal: input.signal },
-          (slotSignal) => this.options.client.chatCompletions({
-            id_slot: 2,
+          { role: 'assistant', priority: 'HIGH', signal: input.signal },
+          (slotSignal, physicalSlotId) => this.options.client.chatCompletions({
+            id_slot: physicalSlotId,
             cache_prompt: true,
             temperature: 0.5,
             chat_template_kwargs: { enable_thinking: false },
@@ -373,82 +404,59 @@ export class SessionZeroService {
         writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
       }
 
-      // 2. Slot 2 creates starter entities/*.md and populates desk_showrunner.md & desk_stage.md
-      const runnerSystemPrompt = `${this.slot2AssistantPrompt}\n\n${this.genesisPrompt}`;
-      const runner = new Slot2AgentRunner({
-        client: this.options.client,
-        scheduler: this.options.scheduler,
-        repoDir,
-        systemPrompt: runnerSystemPrompt,
-        priority: 'NORMAL',
-        revertOnFailure: true,
-        maxSteps: this.options.maxSteps,
-        maxDurationMs: this.options.maxDurationMs,
-        reasoningBudget: this.options.reasoningBudget,
-        reasoningBudgetMessage: this.options.reasoningBudgetMessage,
-      });
-
+      // 2. Single-job seeding: entities (if ingestion left none), open threads, then desks.
       if (ignition.bootstrap_done !== true) {
         input.onCheckpoint?.('entities', 'running');
-        const snapshot = this.options.slot2Service.buildFreshSnapshot(repoDir);
-        const taskLines = [
-          'Bootstrap starter entities/*.md and initial desk_showrunner.md / desk_stage.md pointers based on author_intent.md below. Preserve any Story Bible canon already extracted; do not overwrite or contradict it.',
-          'Respect each existing opening Epoch name from ingestion (for example ## Epoch: Opening or ## Epoch: main). Do not add a mismatched ## Epoch: main; use an existing opening epoch, and use main only for a new entity with no established epoch.',
-          'Every active core entity must have a concrete ### Stage subsection in its opening epoch covering visible appearance, voice/speech habits, current phase stance, and immediate boundaries. Keep secrets and non-visible facts in ### Showrunner.',
-          'Check that unmet or off-stage characters are not on desk_stage.md (or are labeled OFF-STAGE), and follow each entity\'s source: backlink when its summary lacks a detail you need.',
-          'desk_stage.md must link the active opening cast, not only world/setting entities, with both [[entities/<slug>.md#Invariants]] and [[entities/<slug>.md#<epoch>/Stage]] pointers.',
-          'Preserve existing valid canon and populate each standing debts.yaml debt/bargain already in force at the starting phase with entities: [...] using valid entity slugs.',
-          'If reader_taste.md is missing or empty, extract explicit tone, POV, tense, or prose-style rules stated in the premise or Story Bible; do not invent preferences if none are stated.',
-          ...(starterArchiveIndexPath ? [
-            `Include a relevant Story Bible archive pointer in desk_showrunner.md, such as [[${starterArchiveIndexPath}]] and a timeline section pointer when one exists. Actual archive directory: ${starterArchiveDir}.`,
-          ] : []),
-          'When entities/*.md already exist on disk, inspect them and patch them in place with str_replace, preserving existing invariants, epochs, aliases, and traits. Do NOT overwrite an existing entity file with `cat >`.',
-          'Only create files or sections that are actually missing (such as ### Stage, desk_showrunner.md or desk_stage.md pointers, or a missing core entity like the setting/world).',
-          'Never `touch` or overwrite existing files under archives/; check the Archives listing in the snapshot first.',
-          'Do NOT run git commit.',
-          '',
-          authorIntent,
-        ];
-        const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, input.signal);
-        const preload = buildBootstrapPreload(
-          repoDir,
-          derivePreloadBudget(
-            slotCtx,
-            [runnerSystemPrompt, snapshot, ...taskLines].join('\n'),
-            this.options.compactionWarnRatio ?? DEFAULT_COMPACTION_WARN_RATIO
-          )
-        );
-        await runner.run({
-          freshSnapshot: snapshot,
-          task: [...taskLines, ...(preload ? ['', preload] : [])].join('\n'),
-          signal: input.signal,
-          onProgress: input.onProgress,
-          traceMeta: {
-            storyId,
-            phase: 'slot2_bootstrap',
-          },
-        });
-        ignition = { ...ignition, bootstrap_done: true };
+        if (!hasEntities(repoDir)) {
+          await seedEntitiesFromFile(genesis, repoDir, 'author_intent.md', new Map(), { citeSource: false });
+        }
+        rebuildEntityIndex(repoDir);
+        await seedThreads();
+        const { offStage } = await seedDesks(genesis, repoDir);
+        ignition = { ...ignition, bootstrap_done: true, off_stage: offStage };
         saveIgnition();
         input.onCheckpoint?.('entities', 'done');
       } else {
         input.onCheckpoint?.('entities', 'skipped');
       }
 
-      let bootstrapIssues = validateGenesisBootstrap(repoDir);
-      if (bootstrapIssues.length > 0) {
+      const unitPath = path.join(repoDir, 'units', `${GENESIS_UNIT_ID}.md`);
+      if (!fs.existsSync(unitPath)) writeTextNormalized(unitPath, renderGenesisUnit(authorIntent));
+
+      // Only reached when the deterministic output still fails a check (e.g. hand-edited drafts).
+      const repair = async (task: string, phase: string) => {
+        const runner = new Slot2AgentRunner({
+          client: this.options.client,
+          scheduler: this.options.scheduler,
+          repoDir,
+          systemPrompt: `${this.slot2AssistantPrompt}\n\n${this.genesisPrompt}`,
+          priority: 'NORMAL',
+          revertOnFailure: true,
+          maxSteps: this.options.maxSteps,
+          maxDurationMs: this.options.maxDurationMs,
+          reasoningBudget: this.options.reasoningBudget,
+          reasoningBudgetMessage: this.options.reasoningBudgetMessage,
+          ctxLimit: await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, input.signal),
+        });
         await runner.run({
           freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
-          task: [
-            'Repair these deterministic Session Zero bootstrap issues without running git commit:',
-            ...bootstrapIssues.map((issue) => `- ${issue}`),
-            'Preserve established canon and Epoch names. Keep active core cast linked from desk_stage.md with valid #<epoch>/Stage pointers and concrete ### Stage subsections.',
-          ].join('\n'),
+          task,
           signal: input.signal,
           onProgress: input.onProgress,
-          traceMeta: { storyId, phase: 'slot2_bootstrap_repair' },
+          traceMeta: { storyId, phase },
         });
-        bootstrapIssues = validateGenesisBootstrap(repoDir);
+      };
+
+      const offStage = Array.isArray(ignition.off_stage) ? ignition.off_stage.map(String) : [];
+      let bootstrapIssues = validateGenesisBootstrap(repoDir, offStage);
+      if (bootstrapIssues.length > 0) {
+        await repair([
+          'Repair these deterministic Session Zero bootstrap issues without running git commit:',
+          ...bootstrapIssues.map((issue) => `- ${issue}`),
+          'Preserve established canon and Epoch names. Keep active core cast linked from desk_stage.md with valid #<epoch>/Stage pointers and concrete ### Stage subsections.',
+          ...(offStage.length > 0 ? [`Keep these off-stage entities OFF desk_stage.md: ${offStage.join(', ')}.`] : []),
+        ].join('\n'), 'slot2_bootstrap_repair');
+        bootstrapIssues = validateGenesisBootstrap(repoDir, offStage);
         if (bootstrapIssues.length > 0) {
           throw new Error(`Genesis bootstrap validation failed after repair: ${bootstrapIssues.join('; ')}`);
         }
@@ -461,13 +469,7 @@ export class SessionZeroService {
         const errs = commitRes.errors
           .map((e) => `- [${e.code}] ${e.file ?? ''} ${e.message}`.trim())
           .join('\n');
-        await runner.run({
-          freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
-          task: `Genesis commitUnit("unit_00") failed lintRepo:\n${errs}\nFix these issues without running git commit.`,
-          signal: input.signal,
-          onProgress: input.onProgress,
-          traceMeta: { storyId, phase: 'slot2_genesis_lint_repair' },
-        });
+        await repair(`Genesis commitUnit("unit_00") failed lintRepo:\n${errs}\nFix these issues without running git commit.`, 'slot2_genesis_lint_repair');
         commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });
         if (!commitRes.ok) {
           throw new Error(
@@ -494,7 +496,7 @@ export class SessionZeroService {
   }
 }
 
-export function validateGenesisBootstrap(repoDir: string): string[] {
+export function validateGenesisBootstrap(repoDir: string, offStage: string[] = []): string[] {
   const issues: string[] = [];
   const intentPath = path.join(repoDir, 'author_intent.md');
   if (!fs.existsSync(intentPath) || !isValidAuthorIntent(readTextNormalized(intentPath))) {
@@ -524,8 +526,8 @@ export function validateGenesisBootstrap(repoDir: string): string[] {
     }
   }
 
-  const isCore = (entity: { kind: string; isRedirect: boolean }) =>
-    !entity.isRedirect && !['setting', 'world', 'location', 'rule'].includes(entity.kind);
+  const isCore = (entity: { slug: string; kind: string; isRedirect: boolean }) =>
+    !entity.isRedirect && !isSettingKind(entity.kind) && !offStage.includes(entity.slug);
   const coreEntities = entities.filter(isCore);
   const deskPath = path.join(repoDir, 'desk_stage.md');
   const desk = fs.existsSync(deskPath) ? readTextNormalized(deskPath) : '';
@@ -644,29 +646,22 @@ function buildCanonDigest(
   return blocks.join('\n\n').trim();
 }
 
-/** Existing entities (so bootstrap patches rather than overwrites) and archive indexes. */
-function buildBootstrapPreload(repoDir: string, budgetTokens: number): string {
-  const entityDir = path.join(repoDir, 'entities');
-  const entityFiles = fs.existsSync(entityDir)
-    ? fs.readdirSync(entityDir)
-      .filter((name) => /\.md$/i.test(name) && name.toLowerCase() !== 'index.md')
-      .sort((a, b) => a.localeCompare(b))
-      .map((name) => `entities/${name}`)
-    : [];
-  const indexFiles = listArchiveDirs(repoDir, '')
-    .map((dir) => `${dir}/INDEX.md`)
-    .filter((file) => fs.existsSync(path.join(repoDir, file)));
-  const files = [...entityFiles, ...indexFiles];
-  if (files.length === 0) return '';
+function hasEntities(repoDir: string): boolean {
+  const dir = path.join(repoDir, 'entities');
+  return fs.existsSync(dir) && fs.readdirSync(dir).some((name) => /\.md$/i.test(name) && name.toLowerCase() !== 'index.md');
+}
 
-  const preload = createPreload(budgetTokens);
+/** Premise, then intro/theme/timeline files (author_intent.md when there is no archive). */
+function buildThreadContext(repoDir: string, premise: string, slotCtx: number): string {
+  const sections = listArchiveDirs(repoDir, '').flatMap((dir) => selectThreadSections(listArchiveSections(repoDir, dir)));
+  const files = sections.length > 0 ? sections.map((s) => s.path) : ['author_intent.md'];
+  const preload = createPreload(derivePreloadBudget(slotCtx, premise));
+  if (premise.trim()) preload.require(`#### Premise\n${premise.trim()}`);
   for (const file of files) {
-    preload.add(
-      preloadFileBlock(file, readTextNormalized(path.join(repoDir, file))),
-      entityFiles.includes(file) ? `${preloadOmission(file)} Do so before editing it.` : preloadOmission(file)
-    );
+    const full = path.join(repoDir, file);
+    if (fs.existsSync(full)) preload.add(preloadFileBlock(file, readTextNormalized(full)), `Omitted (does not fit): ${file}`);
   }
-  return ['### Preloaded Files (current on-disk contents)', preload.text()].join('\n\n');
+  return preload.text();
 }
 
 function listArchiveDirs(repoDir: string, preferredDir: string): string[] {

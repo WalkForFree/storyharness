@@ -23,6 +23,7 @@ import {
 } from '@story-harness/repo';
 import { cleanAuthorIntent, isValidAuthorIntent } from './authorIntent.ts';
 import { createPreload, derivePreloadBudget, fetchSlotCtx } from './preloadBudget.ts';
+import { GENESIS_UNIT_ID } from './genesisSeeding.ts';
 import { loadPrompt } from './prompts.ts';
 import { formatArchiveListing, type Slot2Service } from './slot2Service.ts';
 
@@ -483,9 +484,9 @@ export class Slot1Session {
     let res;
     try {
       for (let round = 0; round < 4; round++) {
-        res = await this.options.scheduler.run({ slotId: 1, priority: 'LOW', signal }, (slotSignal) =>
+        res = await this.options.scheduler.run({ role: 'showrunner', priority: 'LOW', signal }, (slotSignal, physicalSlotId) =>
           this.options.client.chatCompletions({
-            id_slot: 1,
+            id_slot: physicalSlotId,
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
             reasoning_budget_tokens: this.toolBudgetTokens,
@@ -538,11 +539,11 @@ export class Slot1Session {
   }
 
   appendSteering(message: string): void { this.bufferNote(message); }
-  preemptBackground(): number { return this.options.scheduler.preemptLow(1); }
+  preemptBackground(): number { return this.options.scheduler.preemptLow('showrunner'); }
 
   async verifyLiveTurn(text: string, worldFacts: string, signal?: AbortSignal): Promise<{ valid: boolean; reason: string }> {
-    const res = await this.options.scheduler.run({ slotId: 2, priority: 'HIGH', signal }, (slotSignal) => this.options.client.chatCompletions({
-      id_slot: 2, cache_prompt: true, temperature: 0,
+    const res = await this.options.scheduler.run({ role: 'assistant', priority: 'HIGH', signal }, (slotSignal, physicalSlotId) => this.options.client.chatCompletions({
+      id_slot: physicalSlotId, cache_prompt: true, temperature: 0,
       ...this.nonToolReasoning(),
       response_format: { type: 'json_schema', json_schema: { name: 'turn_gate', strict: true, schema: { type: 'object', properties: { valid: { type: 'boolean' }, reason: { type: 'string' } }, required: ['valid', 'reason'] } } },
       messages: [
@@ -680,7 +681,7 @@ async draftArcBeats(
   private latestUnitBody(): string | undefined {
     const dir = path.join(this.options.repoDir, 'units');
     const file = sortUnitFilesByNumber(listMarkdownFiles(dir, new Set(['TIMELINE.md']))).at(-1);
-    if (!file) return undefined;
+    if (!file || file === `${GENESIS_UNIT_ID}.md`) return undefined;
     try {
       return parseUnitMarkdown(file, readTextNormalized(path.join(dir, file))).body.trim();
     } catch {
@@ -697,10 +698,10 @@ async draftArcBeats(
 
     for (let round = 0; round < 6; round++) {
       const res = await this.options.scheduler.run(
-        { slotId: 1, priority: 'HIGH', signal },
-        (slotSignal) =>
+        { role: 'showrunner', priority: 'HIGH', signal },
+        (slotSignal, physicalSlotId) =>
           this.options.client.chatCompletions({
-            id_slot: 1,
+            id_slot: physicalSlotId,
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
             reasoning_budget_tokens: this.toolBudgetTokens,
@@ -779,10 +780,10 @@ async draftArcBeats(
       this.pushMessage({ role: 'assistant', content: responseContent });
       this.appendMeteredUser('Now return the final Beat Queue as JSON matching the requested schema. Do not call tools.');
       const finalRes = await this.options.scheduler.run(
-        { slotId: 1, priority: 'HIGH', signal },
-        (slotSignal) =>
+        { role: 'showrunner', priority: 'HIGH', signal },
+        (slotSignal, physicalSlotId) =>
           this.options.client.chatCompletions({
-            id_slot: 1,
+            id_slot: physicalSlotId,
             cache_prompt: true,
             temperature: this.options.temperature ?? 0.5,
             reasoning_budget_tokens: this.toolBudgetTokens,
@@ -874,10 +875,10 @@ async draftArcBeats(
     ];
 
     const res = await this.options.scheduler.run(
-      { slotId: 2, priority: 'HIGH', signal },
-      (slotSignal) =>
+      { role: 'assistant', priority: 'HIGH', signal },
+      (slotSignal, physicalSlotId) =>
         this.options.client.chatCompletions({
-          id_slot: 2,
+          id_slot: physicalSlotId,
           cache_prompt: true,
           temperature: 0.1,
           ...this.nonToolReasoning(process.env.SLOT1_AUDIT_REASONING_BUDGET_TOKENS ?? process.env.SLOT1_AUDIT_REASONING_BUDGET),
@@ -929,10 +930,10 @@ async draftArcBeats(
     };
 
     const res = await this.options.scheduler.run(
-      { slotId: 1, priority: 'NORMAL', signal },
-      (slotSignal) =>
+      { role: 'showrunner', priority: 'NORMAL', signal },
+      (slotSignal, physicalSlotId) =>
         this.options.client.chatCompletions({
-          id_slot: 1,
+          id_slot: physicalSlotId,
           cache_prompt: true,
           temperature: 0.3,
           ...this.nonToolReasoning(),
@@ -979,7 +980,7 @@ async draftArcBeats(
     this.persistMessages();
     this.lastReportedTokens = 0;
     this.pendingActBreak = false;
-    await this.options.client.eraseSlot(1, signal);
+    await this.options.client.eraseSlot(this.options.scheduler.resolveSlot('showrunner'), signal);
 
     return { consolidated: true, tokensBefore };
   }

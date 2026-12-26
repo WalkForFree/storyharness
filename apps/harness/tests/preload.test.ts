@@ -79,36 +79,27 @@ it('lists archives/ paths in the snapshot without preloading prose, or (none)', 
   expect(snapshot).not.toContain('SECTION_PROSE');
 });
 
-it.each([
-  { nCtx: 24576, preloaded: true },
-  { nCtx: 1024, preloaded: false },
-])('ingestArchive preloads INDEX.md only within budget (n_ctx=$nCtx)', async ({ nCtx, preloaded }) => {
+it('ingestArchive sends each selected section in full, without the INDEX or agent tools', async () => {
   const dir = repo();
-  const { slot2Service } = services(nCtx);
+  const { slot2Service } = services();
   const bible = ['# Bible', '## Cast', ...Array.from({ length: 120 }, (_, i) => `fact ${i}`)].join('\n') + '\n';
-  const seen = capture(2, 'Indexed.');
+  const seen: string[] = [];
+  mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
   await slot2Service.ingestArchive(dir, { sourceName: 'long', type: 'md', bibleText: bible });
-  const task = seen.messages.find((m) => m.role === 'user')!.content!;
-  const index = readTextNormalized(path.join(dir, 'archives', 'long', 'INDEX.md')).trim();
-  expect(task.includes(index)).toBe(preloaded);
-  expect(task.includes('cat archives/long/INDEX.md')).toBe(!preloaded);
-  expect(task).toContain('read the split section files listed in `INDEX.md`');
+  const cast = readTextNormalized(path.join(dir, 'archives', 'long', 'sections', '002_cast.md')).trim();
+  expect(seen.some((user) => user.includes(cast))).toBe(true);
+  expect(seen.join('\n')).not.toContain('## Sections');
+  expect(mock.requests.filter((r) => r.body && 'tools' in r.body)).toHaveLength(0);
 });
 
-it('bootstrap preloads existing entities and requires in-place patching', async () => {
+it('genesis leaves existing entity files untouched', async () => {
   const dir = repo();
   const { client, scheduler, slot2Service } = services();
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
   writeTextNormalized(path.join(dir, 'entities', 'mara.md'), ENTITY);
-  writeTextNormalized(path.join(dir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/mara.md#Invariants]]\n- [[entities/mara.md#main/Stage]]\n');
   capture(2, '# Author Intent\n\nMara keeps watch.');
-  const seen = capture(2, 'Bootstrap complete.');
   await sessionZero.igniteStory(dir, { premise: 'A watch.' });
-  const task = seen.messages.find((m) => m.role === 'user')!.content!;
-  expect(task).toContain('#### entities/mara.md');
-  expect(task).toContain('patch them in place with str_replace');
-  expect(task).toContain('Do NOT overwrite an existing entity file with `cat >`');
-  expect(task).toContain('Never `touch` or overwrite existing files under archives/');
+  expect(readTextNormalized(path.join(dir, 'entities', 'mara.md'))).toBe(ENTITY);
 });
 
 it('audit sends a fresh compact payload and keeps Slot 1 history clean', async () => {

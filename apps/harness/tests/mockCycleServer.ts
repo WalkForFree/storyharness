@@ -30,7 +30,41 @@ function encodeSse(obj: Record<string, unknown>): Uint8Array {
   return new TextEncoder().encode(`data: ${JSON.stringify(obj)}\n\n`);
 }
 
+/**
+ * Replies for the single-job genesis calls. They are recognised by prompt, so they never
+ * consume a test's scripted chat queue.
+ */
+export interface GenesisScript {
+  entities: (user: string) => string;
+  threads: (user: string) => string;
+  desks: (user: string) => string;
+}
+
+export function entityBlock(slug: string, kind = 'character', invariant = `${slug} keeps the watch.`): string {
+  return `=== FILE: entities/${slug}.md ===
+---
+kind: ${kind}
+status: active
+source: "[[archives/wrong/path.md]]"
+---
+## Invariants
+- ${invariant}
+## Epoch: main
+### Showrunner
+- ${slug} hides a letter.
+### Stage
+- ${slug} stands watch in a weathered coat.`;
+}
+
+const DEFAULT_GENESIS: GenesisScript = {
+  entities: () => entityBlock('mara'),
+  threads: () => JSON.stringify({ debts: [], extracted_reader_taste: '' }),
+  // Everyone in the entity index is on stage.
+  desks: (user) => JSON.stringify({ active_stage: [...user.matchAll(/^- ([a-z0-9_]+) \(/gm)].map((m) => m[1]), off_stage: [] }),
+};
+
 export interface MockCycleServer {
+  genesis: GenesisScript;
   baseUrl: string;
   requests: RecordedCycleRequest[];
   enqueueChat: (slotId: number, step: ScriptedChatResponse) => void;
@@ -46,6 +80,7 @@ export function startMockCycleServer(): MockCycleServer {
   const requests: RecordedCycleRequest[] = [];
   const chatQueues = new Map<number, ScriptedChatResponse[]>();
   const completionQueue: ScriptedCompletionResponse[] = [];
+  const genesis: GenesisScript = { ...DEFAULT_GENESIS };
 
   const server = Bun.serve({
     port: 0,
@@ -109,7 +144,13 @@ export function startMockCycleServer(): MockCycleServer {
 
       if (req.method === 'POST' && url.pathname === '/v1/chat/completions') {
         const queue = chatQueues.get(slotId ?? 1) ?? [];
-        const step: ScriptedChatResponse = queue.shift() ?? {
+        const messages = (body?.messages ?? []) as Array<{ content?: string }>;
+        const system = String(messages[0]?.content ?? '');
+        const user = String(messages[1]?.content ?? '');
+        const job: keyof GenesisScript | undefined = system.startsWith('Extract story entities') ? 'entities'
+          : system.includes('"extracted_reader_taste"') ? 'threads'
+            : system.startsWith("Sort the story's entities") ? 'desks' : undefined;
+        const step: ScriptedChatResponse = job ? { content: genesis[job](user) } : queue.shift() ?? {
           content: 'Done.',
           finish_reason: 'stop',
           cache_n: 120,
@@ -197,6 +238,7 @@ export function startMockCycleServer(): MockCycleServer {
 
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
+    genesis,
     requests,
     enqueueChat: (slotId, step) => {
       const list = chatQueues.get(slotId) ?? [];
@@ -209,6 +251,7 @@ export function startMockCycleServer(): MockCycleServer {
     reset: () => {
       requests.length = 0;
       chatQueues.clear();
+      Object.assign(genesis, DEFAULT_GENESIS);
       completionQueue.length = 0;
     },
     stop: () => {

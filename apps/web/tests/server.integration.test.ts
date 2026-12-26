@@ -7,7 +7,7 @@ import { initStoryRepo, runGit } from '../../../packages/repo/src/index';
 import { createHarnessServer } from '../../harness/src/server';
 import { FreehandEngine } from '../../harness/src/freehandEngine';
 import { loadModelProfile } from '../../harness/src/profile';
-import { startMockCycleServer, type MockCycleServer } from '../../harness/tests/mockCycleServer';
+import { entityBlock, startMockCycleServer, type MockCycleServer } from '../../harness/tests/mockCycleServer';
 
 const servers: ReturnType<typeof createHarnessServer>[] = [];
 const dirs: string[] = [];
@@ -167,10 +167,11 @@ it('maps a genesis Slot 2 max-step failure to a recoverable SSE error and preser
     modelProfile: { ...profile, safety: { ...profile.safety, safety_max_steps: 1 } },
   });
   servers.push(server);
-  mock.enqueueChat(2, { tool_calls: [{ id: 'write_partial', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: "printf -- '---\\nkind: person\\n---\\n## Invariants\\n- Written before the fuse.\\n' > entities/partial.md" }) } }], finish_reason: 'tool_calls' });
+  mock.genesis.entities = () => entityBlock('partial', 'character', 'Written before the fuse.');
+  const bibleText = ['# Canon', '## Cast', ...Array.from({ length: 60 }, (_, i) => `cast fact ${i}`), '## Setting', ...Array.from({ length: 60 }, (_, i) => `setting fact ${i}`)].join('\n') + '\n';
   const response = await fetch(new URL('/api/stories?stream=1&keep=1', server.url), {
     method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify({ id: 'slot2_limit', premise: 'A paused canon story.', seedArchive: { sourceName: 'story_bible', type: 'md', bibleText: '# Canon\n\nA lighthouse keeper waits.\n' } }),
+    body: JSON.stringify({ id: 'slot2_limit', premise: 'A paused canon story.', seedArchive: { sourceName: 'story_bible', type: 'md', bibleText } }),
   });
   expect(response.status).toBe(200);
   const stream = await response.text();
@@ -184,10 +185,10 @@ it('maps a genesis Slot 2 max-step failure to a recoverable SSE error and preser
   expect(JSON.parse(fs.readFileSync(metadataPath, 'utf8'))).toMatchObject({ lastPhase: 'ingesting_canon', lastCode: 'SLOT2_MAX_STEPS', stepsUsed: 1, ingestCompleted: false });
   const listed = await fetch(new URL('/api/stories', server.url)).then((r) => r.json()) as { summaries: Array<Record<string, unknown>> };
   expect(listed.summaries[0]).toMatchObject({ lastCode: 'SLOT2_MAX_STEPS', ingestCompleted: false });
-  mock.enqueueChat(2, { tool_calls: [{ id: 'write_partial_http', type: 'function', function: { name: 'bash', arguments: JSON.stringify({ command: "printf -- '---\\nkind: person\\n---\\n## Invariants\\n- Preserved by the HTTP path.\\n' > entities/partial.md" }) } }], finish_reason: 'tool_calls' });
+  mock.genesis.entities = () => entityBlock('partial', 'character', 'Preserved by the HTTP path.');
   const nonStream = await fetch(new URL('/api/stories', server.url), {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: 'slot2_limit_http', premise: 'A paused canon story.', seedArchive: { sourceName: 'story_bible', type: 'md', bibleText: '# Canon\n\nA lighthouse keeper waits.\n' } }),
+    body: JSON.stringify({ id: 'slot2_limit_http', premise: 'A paused canon story.', seedArchive: { sourceName: 'story_bible', type: 'md', bibleText } }),
   });
   expect(nonStream.status).toBe(409);
   expect(await nonStream.json()).toMatchObject({ error: { code: 'SLOT2_MAX_STEPS', recoverable: true, reason: 'max_steps', stepsUsed: 1, maxSteps: 1, phase: 'ingesting_canon' } });

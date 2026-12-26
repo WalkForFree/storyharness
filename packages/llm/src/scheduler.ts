@@ -2,6 +2,19 @@ import type { SlotId } from './client.ts';
 
 export type TaskPriority = 'HIGH' | 'NORMAL' | 'LOW';
 
+export type LogicalSlotRole = 'writer' | 'showrunner' | 'assistant' | 'chat';
+
+const DEFAULT_TOTAL_SLOTS = 3;
+
+/** Physical `id_slot` for a logical role on a server started with `-np totalSlots`. */
+export function resolvePhysicalSlot(role: LogicalSlotRole, totalSlots: number): number {
+  if (totalSlots <= 1) return 0;
+  if (totalSlots === 2) return role === 'writer' || role === 'assistant' ? 0 : 1;
+  if (role === 'writer') return 0;
+  if (role === 'showrunner') return 1;
+  return role === 'chat' && totalSlots >= 4 ? 3 : 2;
+}
+
 export class PreemptedError extends Error {
   constructor(message = 'Task preempted by higher-priority slot request') {
     super(message);
@@ -9,18 +22,28 @@ export class PreemptedError extends Error {
   }
 }
 
-export interface ScheduledTaskOptions {
-  slotId: SlotId | number;
+/** Name a logical `role` (preferred) or a legacy physical `slotId`. */
+export type ScheduledTaskOptions = (
+  | { role: LogicalSlotRole; slotId?: never }
+  | { slotId: SlotId | number; role?: never }
+) & {
   priority: TaskPriority;
   signal?: AbortSignal;
-}
+};
 
 export interface SlotSchedulerOptions {
   maxConcurrentActive?: number;
+  /** llama-server `-np` value. Defaults to 3. */
+  totalSlots?: number;
 }
+
+/** Reports the server's slot count, or `undefined` when it is not known yet. */
+export type TotalSlotsProbe = () => Promise<number | undefined>;
 
 interface ActiveTaskEntry {
   id: number;
+  role?: LogicalSlotRole;
+  /** Physical slot held for as long as the task is active. */
   slotId: number;
   priority: TaskPriority;
   abortController: AbortController;
@@ -29,7 +52,9 @@ interface ActiveTaskEntry {
 
 interface QueuedTaskEntry {
   id: number;
-  slotId: number;
+  role?: LogicalSlotRole;
+  /** Legacy physical slot; resolved (and clamped) only when the task is considered. */
+  slotId?: number;
   priority: TaskPriority;
   signal?: AbortSignal;
   resolve: (entry: ActiveTaskEntry) => void;
@@ -44,18 +69,70 @@ const PRIORITY_RANK: Record<TaskPriority, number> = {
 };
 
 /**
- * Enforces the <= 2 active slots concurrency invariant across llama-server slots {0, 1, 2},
- * supports task priorities (HIGH / NORMAL / LOW), and preempts LOW background tasks
- * when a HIGH priority live turn needs capacity.
+ * Maps logical roles onto llama-server's physical slots (`-np 1..4+`), runs at most one
+ * task per physical slot and at most `maxConcurrentActive` tasks overall, supports task
+ * priorities (HIGH / NORMAL / LOW), and preempts LOW background tasks when a HIGH
+ * priority live turn needs a slot or capacity.
  */
 export class SlotScheduler {
   readonly maxConcurrentActive: number;
+  private slotCount = DEFAULT_TOTAL_SLOTS;
+  private probe?: TotalSlotsProbe;
+  private probing?: Promise<void>;
   private nextTaskId = 1;
   private readonly active = new Map<number, ActiveTaskEntry>();
   private readonly queue: QueuedTaskEntry[] = [];
 
   constructor(options: SlotSchedulerOptions = {}) {
     this.maxConcurrentActive = options.maxConcurrentActive ?? 2;
+    if (options.totalSlots !== undefined) this.setTotalSlots(options.totalSlots);
+  }
+
+  get totalSlots(): number {
+    return this.slotCount;
+  }
+
+  get effectiveMaxConcurrent(): number {
+    return Math.min(this.maxConcurrentActive, this.slotCount);
+  }
+
+  setTotalSlots(totalSlots: number): void {
+    if (!Number.isFinite(totalSlots)) return;
+    this.slotCount = Math.max(1, Math.floor(totalSlots));
+    this.drainQueue();
+  }
+
+  /**
+   * Registers a slot-count source and queries it right away. Until it returns a number,
+   * each `run()` asks again first, so a server that is still starting is picked up later.
+   */
+  setTotalSlotsProbe(probe: TotalSlotsProbe): void {
+    this.probe = probe;
+    void this.syncTotalSlots();
+  }
+
+  private syncTotalSlots(): Promise<void> {
+    const probe = this.probe;
+    if (!probe) return Promise.resolve();
+    this.probing ??= probe()
+      .then((totalSlots) => {
+        if (totalSlots === undefined) return;
+        this.probe = undefined;
+        this.setTotalSlots(totalSlots);
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.probing = undefined;
+      });
+    return this.probing;
+  }
+
+  resolveSlot(role: LogicalSlotRole): number {
+    return resolvePhysicalSlot(role, this.slotCount);
+  }
+
+  private physicalSlotOf(task: { role?: LogicalSlotRole; slotId?: number }): number {
+    return task.role ? this.resolveSlot(task.role) : Math.min(task.slotId!, this.slotCount - 1);
   }
 
   getActiveCount(): number {
@@ -70,10 +147,17 @@ export class SlotScheduler {
     return this.queue.length;
   }
 
-  preemptLow(slotId?: number): number {
+  /**
+   * Preempts LOW tasks. A role matches only tasks of that role, even when roles share a
+   * physical slot; a number matches the physical slot.
+   */
+  preemptLow(target?: LogicalSlotRole | number): number {
+    const matches = (task: { role?: LogicalSlotRole; slotId?: number }) =>
+      target === undefined ||
+      (typeof target === 'string' ? task.role === target : this.physicalSlotOf(task) === target);
     let count = 0;
     for (const entry of this.active.values()) {
-      if (entry.priority === 'LOW' && (slotId === undefined || entry.slotId === slotId) && !entry.preempted) {
+      if (entry.priority === 'LOW' && matches(entry) && !entry.preempted) {
         entry.preempted = true;
         entry.abortController.abort(new PreemptedError('Low-priority background task preempted by a live turn'));
         count++;
@@ -81,7 +165,7 @@ export class SlotScheduler {
     }
     for (let i = this.queue.length - 1; i >= 0; i--) {
       const queued = this.queue[i]!;
-      if (queued.priority === 'LOW' && (slotId === undefined || queued.slotId === slotId)) {
+      if (queued.priority === 'LOW' && matches(queued)) {
         this.queue.splice(i, 1);
         queued.abortCleanup?.();
         queued.reject(new PreemptedError('Queued low-priority background task preempted by a live turn'));
@@ -93,10 +177,17 @@ export class SlotScheduler {
 
   async run<T>(
     opts: ScheduledTaskOptions,
-    fn: (signal: AbortSignal) => Promise<T>
+    fn: (signal: AbortSignal, physicalSlotId: number) => Promise<T>
   ): Promise<T> {
     if (opts.signal?.aborted) {
       throw opts.signal.reason ?? new DOMException('Aborted', 'AbortError');
+    }
+
+    if (this.probe) {
+      await this.syncTotalSlots();
+      if (opts.signal?.aborted) {
+        throw opts.signal.reason ?? new DOMException('Aborted', 'AbortError');
+      }
     }
 
     const taskId = this.nextTaskId++;
@@ -117,7 +208,7 @@ export class SlotScheduler {
     }
 
     try {
-      return await fn(entry.abortController.signal);
+      return await fn(entry.abortController.signal, entry.slotId);
     } finally {
       if (opts.signal) {
         opts.signal.removeEventListener('abort', externalAbort);
@@ -127,34 +218,11 @@ export class SlotScheduler {
     }
   }
 
-  private createActiveEntry(
-    id: number,
-    slotId: number,
-    priority: TaskPriority
-  ): ActiveTaskEntry {
-    const entry: ActiveTaskEntry = {
-      id,
-      slotId,
-      priority,
-      abortController: new AbortController(),
-      preempted: false,
-    };
-    this.active.set(id, entry);
-    return entry;
-  }
-
   private acquire(taskId: number, opts: ScheduledTaskOptions): Promise<ActiveTaskEntry> {
-    if (this.active.size < this.maxConcurrentActive && this.queue.length === 0) {
-      return Promise.resolve(this.createActiveEntry(taskId, opts.slotId, opts.priority));
-    }
-
-    if (opts.priority === 'HIGH' && this.active.size >= this.maxConcurrentActive) {
-      this.preemptOneLowTask(opts.slotId);
-    }
-
     return new Promise<ActiveTaskEntry>((resolve, reject) => {
       const queued: QueuedTaskEntry = {
         id: taskId,
+        role: opts.role,
         slotId: opts.slotId,
         priority: opts.priority,
         signal: opts.signal,
@@ -191,41 +259,69 @@ export class SlotScheduler {
     this.queue.splice(insertIdx, 0, entry);
   }
 
-  private preemptOneLowTask(preferredSlotId: number): boolean {
-    let candidate: ActiveTaskEntry | undefined;
+  private holderOf(physicalSlotId: number): ActiveTaskEntry | undefined {
     for (const entry of this.active.values()) {
-      if (entry.priority === 'LOW' && !entry.preempted) {
-        if (entry.slotId === preferredSlotId) {
-          candidate = entry;
-          break;
-        }
-        candidate ??= entry;
-      }
+      if (entry.slotId === physicalSlotId) return entry;
     }
-    if (!candidate) return false;
-    candidate.preempted = true;
-    candidate.abortController.abort(new PreemptedError());
-    return true;
+    return undefined;
   }
 
+  private preempt(entry: ActiveTaskEntry): void {
+    entry.preempted = true;
+    entry.abortController.abort(new PreemptedError());
+  }
+
+  /** Admits, in priority order, every queued task that has both capacity and a free slot. */
   private drainQueue(): void {
-    while (this.active.size < this.maxConcurrentActive && this.queue.length > 0) {
-      const next = this.queue.shift()!;
+    let i = 0;
+    while (i < this.queue.length && this.active.size < this.effectiveMaxConcurrent) {
+      const next = this.queue[i]!;
+      const physicalSlotId = this.physicalSlotOf(next);
+      if (!next.signal?.aborted && this.holderOf(physicalSlotId)) {
+        i++;
+        continue;
+      }
+      this.queue.splice(i, 1);
       next.abortCleanup?.();
       if (next.signal?.aborted) {
         next.reject(next.signal.reason ?? new DOMException('Aborted', 'AbortError'));
         continue;
       }
-      const entry = this.createActiveEntry(next.id, next.slotId, next.priority);
+      const entry: ActiveTaskEntry = {
+        id: next.id,
+        role: next.role,
+        slotId: physicalSlotId,
+        priority: next.priority,
+        abortController: new AbortController(),
+        preempted: false,
+      };
+      this.active.set(entry.id, entry);
       next.resolve(entry);
     }
+    this.preemptForWaitingHigh();
+  }
 
-    if (
-      this.active.size >= this.maxConcurrentActive &&
-      this.queue.length > 0 &&
-      this.queue[0]!.priority === 'HIGH'
-    ) {
-      this.preemptOneLowTask(this.queue[0]!.slotId);
+  private preemptForWaitingHigh(): void {
+    // Slots a waiting HIGH task could get by preempting: free ones and LOW-held ones.
+    const wanted = new Set<number>();
+    for (const queued of this.queue) {
+      if (queued.priority !== 'HIGH') continue;
+      const physicalSlotId = this.physicalSlotOf(queued);
+      const holder = this.holderOf(physicalSlotId);
+      if (holder && holder.priority !== 'LOW') continue;
+      wanted.add(physicalSlotId);
+      // Only the holder can free this slot.
+      if (holder && !holder.preempted) this.preempt(holder);
+    }
+
+    if (this.active.size < this.effectiveMaxConcurrent) return;
+    let releasing = [...this.active.values()].filter((t) => t.preempted).length;
+    for (const entry of this.active.values()) {
+      if (releasing >= wanted.size) break;
+      if (entry.priority === 'LOW' && !entry.preempted) {
+        this.preempt(entry);
+        releasing++;
+      }
     }
   }
 }

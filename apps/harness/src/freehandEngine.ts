@@ -200,10 +200,10 @@ export class FreehandEngine {
       opts.onProgress?.({ type: 'step_start', step, maxSteps });
 
       const res = await this.opts.scheduler.run(
-        { slotId: 0, priority: 'HIGH', signal: opts.signal },
-        (slotSignal) =>
+        { role: 'writer', priority: 'HIGH', signal: opts.signal },
+        (slotSignal, physicalSlotId) =>
           this.opts.client.chatCompletions({
-            id_slot: 0,
+            id_slot: physicalSlotId,
             cache_prompt: true,
             temperature: this.opts.profile.samplers.temperature_tool ?? 0.5,
             tools,
