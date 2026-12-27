@@ -272,7 +272,11 @@ export class Slot1Session {
     this.persistMessages();
   }
 
-  private buildInitialMessages(extraRecap?: string): ChatMessage[] {
+  /**
+   * Anchor context, by priority: intent and showrunner desk, then the entity and archive
+   * indexes, then recent prose in whatever room is left below the compaction warn line.
+   */
+  private buildInitialMessages(extraRecap?: string | string[]): ChatMessage[] {
     const intentPath = path.join(this.options.repoDir, 'author_intent.md');
     const authorIntent = fs.existsSync(intentPath)
       ? readTextNormalized(intentPath).trim()
@@ -286,7 +290,15 @@ export class Slot1Session {
         'desk_showrunner.md',
         this.options.deskShowrunnerBudget
       );
-      initContextParts.push('', '## Showrunner Desk', showrunner.expandedText.trim());
+      // The repo map below renders every index, so a desk pointer to one would repeat it.
+      const desk = showrunner.items
+        .filter((item) => !/^\[\[(?:entities|archives\/[^/\]]+)\/INDEX\.md[\]#]/.test(item.resolvedPointer))
+        .map((item) => {
+          if (item.resolvedPointer === '(note)') return item.content;
+          const header = `### ${item.resolvedPointer}${item.sticky ? ` | sticky: ${item.sticky}` : ''}`;
+          return item.content ? `${header}\n${item.content}` : header;
+        });
+      initContextParts.push('', '## Showrunner Desk', desk.join('\n\n').trim());
       if (!showrunner.ok) {
         initContextParts.push(
           '',
@@ -295,15 +307,12 @@ export class Slot1Session {
         );
       }
     }
-    let recap = extraRecap?.trim();
-    if (!recap) {
-      recap = sortUnitFilesByNumber(listMarkdownFiles(path.join(this.options.repoDir, 'units'), new Set(['TIMELINE.md'])))
-        .slice(-2)
-        .map((file) => parseUnitMarkdown(path.basename(file), readTextNormalized(path.join(this.options.repoDir, 'units', file))).body)
-        .join('\n\n');
-    }
+
+    const room = this.compactionWarnTokens - countTokens([this.authorPrompt, ...initContextParts].join('\n'));
+    const repoMap = this.buildRepoMap(room);
+    const recap = this.buildRecap(room - countTokens(repoMap), extraRecap);
     if (recap) initContextParts.push('', '## Recent Published Units', recap);
-    initContextParts.push('', this.buildRepoMap([this.authorPrompt, ...initContextParts].join('\n')));
+    initContextParts.push('', repoMap);
     initContextParts.push(formatRuntimeMeter({ ctxTokens: countTokens(initContextParts.join('\n')), ctxLimit: this.ctxLimit, cacheHitPct: 0, elapsedMs: 0 }));
 
     return [
@@ -313,13 +322,31 @@ export class Slot1Session {
     ];
   }
 
-  /** What exists on disk: archive paths, plus entity and archive indexes while they fit. */
-  private buildRepoMap(fixedText: string): string {
+  /** The newest passages that fit, in story order; older ones are dropped first. */
+  private buildRecap(budget: number, extraRecap?: string | string[]): string {
+    const unitsDir = path.join(this.options.repoDir, 'units');
+    const given = [extraRecap ?? []].flat().filter((text) => text.trim());
+    const passages = given.length > 0
+      ? given.map((text) => ({ text: text.trim(), label: 'an earlier passage' }))
+      : sortUnitFilesByNumber(listMarkdownFiles(unitsDir, new Set(['TIMELINE.md'])))
+        .slice(-2)
+        .map((file) => ({ text: parseUnitMarkdown(path.basename(file), readTextNormalized(path.join(unitsDir, file))).body, label: `units/${file}` }));
+    const kept: string[] = [];
+    let first = passages.length;
+    while (first > 0 && countTokens([passages[first - 1]!.text, ...kept].join('\n\n')) <= budget) {
+      kept.unshift(passages[--first]!.text);
+    }
+    return [
+      ...passages.slice(0, first).map((passage) => `Omitted (token budget): ${passage.label}; use consult_assistant.`),
+      ...kept,
+    ].join('\n\n');
+  }
+
+  /** What exists on disk: archive paths, then the entity and archive indexes while they fit. */
+  private buildRepoMap(budget: number): string {
     const { repoDir } = this.options;
     const listing = ['## Archives', ...formatArchiveListing(repoDir)].join('\n');
-    const map = createPreload(derivePreloadBudget(
-      this.ctxLimit, fixedText, this.compactionWarnTokens / this.ctxLimit
-    ));
+    const map = createPreload(budget);
     map.require(listing);
     const add = (title: string, rel: string, render: (text: string) => string) => {
       const file = path.join(repoDir, rel);
@@ -985,7 +1012,7 @@ async draftArcBeats(
       }
     }
 
-    this.messages = this.buildInitialMessages(recapBlocks.join('\n\n'));
+    this.messages = this.buildInitialMessages(recapBlocks);
     this.persistMessages();
     this.lastReportedTokens = 0;
     this.pendingActBreak = false;

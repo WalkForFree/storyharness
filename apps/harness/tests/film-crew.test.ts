@@ -56,7 +56,7 @@ it('initial context maps entities and archive section titles', () => {
   expect(context).toContain('- archives/bible/INDEX.md');
   expect(context).toContain('- [## Harbor Phase]');
   expect(context).not.toContain('sections/001.md');
-  const small = session(dir, { ctxLimit: 1024 }).getMessages()[1]!.content!;
+  const small = session(dir, { ctxLimit: 16 }).getMessages()[1]!.content!;
   expect(small).not.toContain('ENTITY_INDEX_FACT');
   expect(small).toContain('use consult_assistant');
 });
@@ -153,4 +153,18 @@ it('Cycle A gives Slot 0 and the audit the same merged canon locks', async () =>
   }
   // The stored queue is left as Slot 1 wrote it.
   expect(engine.getActiveBeatQueue()!.beats[0]!.canon_locks).toEqual(['BEAT_LOCK', 'SHARED_LOCK']);
+});
+
+it('keeps every index in the anchor, dropping recent units first and never repeating an index', () => {
+  const dir = repo();
+  writeTextNormalized(path.join(dir, 'entities', 'INDEX.md'), 'ENTITY_INDEX_FACT\n');
+  for (const name of ['bible', 'lore']) writeTextNormalized(path.join(dir, 'archives', name, 'INDEX.md'), `- [${name}_TITLE](./a.md)\n`);
+  writeTextNormalized(path.join(dir, 'desk_showrunner.md'), '- [[archives/bible/INDEX.md]]\n- [[entities/INDEX.md]]\n');
+  writeTextNormalized(path.join(dir, 'units', 'unit_01.md'), `---\nmeaning: m\n---\n${'OLD_PROSE '.repeat(4000)}\n`);
+  writeTextNormalized(path.join(dir, 'units', 'unit_02.md'), '---\nmeaning: m\n---\nNEW_PROSE\n');
+  const context = session(dir, { ctxLimit: 4096 }).getMessages()[1]!.content!;
+  for (const fact of ['ENTITY_INDEX_FACT', 'bible_TITLE', 'lore_TITLE']) expect(context.split(fact)).toHaveLength(2);
+  expect(context).toContain('NEW_PROSE');
+  expect(context).not.toContain('OLD_PROSE');
+  expect(context).toContain('Omitted (token budget): units/unit_01.md');
 });

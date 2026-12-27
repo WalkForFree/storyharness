@@ -448,14 +448,6 @@ export function renderDesks(repoDir: string, tiers: DeskTiers): { showrunner: st
   return { showrunner: `${showrunner.join('\n')}\n`, stage: `${stage.join('\n')}\n` };
 }
 
-/** Archive files (sections and indexes) a desk may point at. */
-function archivePaths(repoDir: string): string[] {
-  return listArchiveDirs(repoDir).flatMap((dir) => [
-    ...(fs.existsSync(path.join(repoDir, dir, 'INDEX.md')) ? [`${dir}/INDEX.md`] : []),
-    ...listArchiveSections(repoDir, dir).map((section) => section.path),
-  ]);
-}
-
 export interface SeededDesks {
   lod0: string[];
   lod1: string[];
@@ -471,12 +463,13 @@ export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promi
   let showrunnerArchives: string[] = [];
   if (entities.length > 0) {
     const cast = entities.filter((e) => !isSettingKind(e.frontmatter.kind ?? '')).map((e) => e.slug);
-    const archives = archivePaths(repoDir);
+    // Section bodies only: Slot 1 always gets every INDEX.md, so none is ever pinned.
+    const archives = listAllArchiveSections(repoDir).map((section) => section.path);
     const user = [
       readTextNormalized(path.join(repoDir, 'entities', 'INDEX.md')).trim(),
       '',
       readTextNormalized(path.join(repoDir, 'author_intent.md')).trim(),
-      ...(archives.length > 0 ? ['', 'Archive paths:', ...archives.map((p) => `- ${p}`)] : []),
+      ...(archives.length > 0 ? ['', 'Archive section paths:', ...archives.map((p) => `- ${p}`)] : []),
     ].join('\n');
     const picked = await callJson(ctx, 'genesis_desks', loadPrompt('genesis_desks', ctx.promptsDir), user, 'genesis_desks', DESKS_JSON_SCHEMA, (value) => {
       const parsed = DesksSchema.parse(value);

@@ -79,7 +79,7 @@ it('serialises threads, renders desks deterministically and writes unit_00', asy
   });
   mock.genesis.desks = () => JSON.stringify({
     lod0_full: ['mara'], lod1_invariants: ['mara', 'world', 'nobody'], lod2_index_only: ['ghost'],
-    showrunner_archives: ['archives/b/sections/004_timeline.md', 'archives/b/missing.md', '../secret.md'],
+    showrunner_archives: ['archives/b/sections/004_timeline.md', 'archives/b/missing.md', '../secret.md', 'archives/b/INDEX.md'],
   });
   mock.enqueueChat(2, { content: '# Author Intent\n\n## Starting Phase\nMara boards the last ferry. The pier is closed.\n\n## Later\nSECRET.' });
 
@@ -98,7 +98,7 @@ it('serialises threads, renders desks deterministically and writes unit_00', asy
   for (const link of ['debts.yaml#ferry_bond', 'archives/b/sections/004_timeline.md']) {
     expect(showrunner).toContain(`[[${link}]]`);
   }
-  for (const link of ['archives/b/INDEX.md', 'missing.md', 'secret.md']) expect(showrunner).not.toContain(link);
+  for (const link of ['INDEX.md', 'missing.md', 'secret.md']) expect(showrunner).not.toContain(link);
   expect(read(dir, 'desk_stage.md')).toBe('# Desk: Stage\n\n- [[entities/mara.md#Invariants]]\n- [[entities/mara.md#main/Stage]]\n- [[entities/world.md#Invariants]]\n');
   const unit = parseUnitMarkdown('unit_00.md', read(dir, 'units/unit_00.md'));
   expect(unit.frontmatter).toMatchObject({ strand: 'main', meaning: 'Story opens: Mara boards the last ferry.' });
