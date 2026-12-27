@@ -1,6 +1,6 @@
 # Story Harness — Prototype Engineering Contract
 
-Read `docs/ARCHITECTURE.md`, `docs/ARCHIVE.md`, and `docs/ASSISTANT.md` before planning any task.
+Read `docs/architecture.md`, `docs/archive.md`, and `docs/assistant.md` before planning any task.
 
 ## Environment & Philosophy
 - **Prototype priority:** Frictionless development and fast iteration on **native Windows** (`Bun + TypeScript`). Avoid premature optimization.

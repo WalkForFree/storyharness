@@ -2,9 +2,9 @@
 
 ## 1. Core Identity & Harness Setup
 - **Role:** Archive-agnostic researcher, bilingual prose-to-JSON translator, dual-desk curator, and two-way bridge connecting `Slot 0` (Scene Writer / Director) and `Slot 1` (Persistent Author / Showrunner).
-- **Execution:** Bounded ReAct agent (`id_slot: 2`, `llama-server -np 3 -kvu`, `stream: true`, `cache_prompt: true`, `temperature: 0.2`) with a generous safety fuse (`maxSteps: 25` via `SLOT2_MAX_STEPS`, `maxDurationMs: 300_000` via `SLOT2_MAX_DURATION_MS`, **no** stuck-loop detector).
+- **Execution:** Bounded ReAct agent (`id_slot: 2`, `llama-server -np 3 -kvu`, `stream: true`, `cache_prompt: true`, `temperature: 0.2`) with a generous safety fuse (`maxSteps` from the profile's `safety.safety_max_steps`, default 25; `maxDurationMs` default 300,000; **no** stuck-loop detector).
 - **Model/Gemma-4 Thinking Rules (Tool Calls):**
-  - Keep thinking enabled with `reasoning_budget_tokens: 128` and `reasoning_budget_message: "\n\nI have enough to act now.\n"`.
+  - Keep thinking enabled with `reasoning_budget_tokens` from the profile's `slot2_tool_budget_tokens` (512 in `gemma4_26b.yaml`) and `reasoning_budget_message: "\n\nI have enough to act now.\n"`.
   - Replay `reasoning_content` on assistant `tool_calls` messages across steps.
   - Do **not** include instructions about how to think/reason inside tool-enabled system prompts.
   - Keep tool parameter keys strictly alphabetical (`dictsort` safety).
@@ -19,7 +19,7 @@ Every file-mutating tool call runs `lintRepo()` in-process (no shell `.git/hooks
 - **Syntax & Authority:** Validates YAML/JSON (`debts.yaml`, `turn_events.json`, frontmatter) and enforces `strict_engine_authority` when attached to an external engine.
 - **Flat Namespace & Anti-Duplicate Gate:** Enforces flat lowercase snake_case `entities/<slug>.md` (`kind:` freeform YAML, no subfolders). Rejects duplicate names/aliases against `INDEX.md` unless `distinct_from:` is set; transparently follows `merged_into: [[target]]` redirect stubs.
 - **Invariant Guard:** Inspects `git diff` on `## Invariants`—blocking silent edits/deletions unless linked to `debts.yaml` or marked `[retcon]`.
-- **Desk Budget & Pointer Verification:** Confirms all `[[path#Heading]]`, `[[path#epoch/Section]]`, and `[[units/unit.md:lines]]` pointers resolve and fit local `js-tiktoken` budgets (`desk_showrunner.md <= 3,500 tok`, `desk_stage.md <= 800 tok`), returning exact per-item token breakdowns on overflow.
+- **Desk Budget & Pointer Verification:** Confirms all `[[path#Heading]]`, `[[path#epoch/Section]]`, and `[[units/unit.md:lines]]` pointers resolve and fit local `js-tiktoken` budgets (set by `desk_showrunner_ratio` and `desk_stage_ratio`), returning exact per-item token breakdowns on overflow.
 - **Temporal DAG Cycle Detection:** Checks both `units/*.md` (`after`/`before`/`parallel_with`) and `entities/*.md` (`## Epoch:` edges) for cycles and missing targets.
 - **Zero-LLM Auto-Generated Indexes** *(rebuilt on commit — never before lint passes, avoiding self-collision)*:
   - `entities/INDEX.md`: Slugs, `kind`, `status`, `aliases`, `links`, Epoch DAG topology, and exact `#epoch/Section(Nt)` token sizes.
@@ -49,7 +49,7 @@ Runs over `(Completed Unit + Script/Macro Compass + Cross-Review Hook Note if Cy
     1. **Entities (`str_replace` / `bash`):** Create recurring/state-bearing nodes (Persistence Gate — including factions/threats recurring across 2+ units), update `#Showrunner`/`#Stage` in place within the active `## Epoch:` (forking a new `## Epoch:` **only** on flashbacks, major time-skips, or route splits), and attach `[since: <epoch>]` invariants.
     2. **Debts (`debts.yaml`):** Search `units/` via `rg` before opening `UNEXPLAINED_DEBT`, resolving payoffs, or updating `FORWARD_PREREQUISITE` / `DEFERRED` items.
     3. **External Signals & Taste:** Write qualitative `story_events` JSON (`turn_events.json`, respecting `strict_engine_authority` + setting `plot_significance: major | minor` for Cycle B `Slot 1` waking) and clean conflicting rules in `reader_taste.md` inline when a veto occurs.
-    4. **Dual-Desk Curation (`cat << 'EOF' >`):** Update `desk_stage.md` (`<= 800 tok`, Director view for `Slot 0`) and `desk_showrunner.md` (`<= 3,500 tok`, Showrunner view for `Slot 1`: evict cold cards, promote discoveries, surface 1-hop Unknown Unknowns with `sticky:` notes).
+    4. **Dual-Desk Curation (`cat << 'EOF' >`):** Update `desk_stage.md` (Director view for `Slot 0`) and `desk_showrunner.md` (Showrunner view for `Slot 1`: evict cold cards, promote discoveries, surface 1-hop Unknown Unknowns with `sticky:` notes).
 - **Deterministic Commit:** `Slot 2` leaves edits in the working tree. `apps/harness` calls `commitUnit(repoDir, unitId)` deterministically (lint → rebuild `INDEX.md`/`TIMELINE.md` → `git add` → `git commit` → `git tag`), feeding any lint error back into `Slot 2` for a repair pass if needed. On timeout/abort/exhaustion with `revertOnFailure: true`, dirty edits revert cleanly.
 
 ### Job 3 — Tool-Less Fast Audits *(Keeps `Slot 1` KV Cache Unbroken)*
@@ -57,7 +57,8 @@ Runs over `(Completed Unit + Script/Macro Compass + Cross-Review Hook Note if Cy
 
 ### Explicit One-Time Setup — Archive / Story Bible Ingestion
 - Supports local `.md` file, directory of `.md` files, browser-uploaded `bibleText`, or external sources converted via `FanFicFare`/`markitdown`/`crawl4ai` into `archives/<name>/`.
-- When starting from a Story Bible (`bible.md`), ingestion runs **before** `Slot 1` synthesizes `author_intent.md`: treats the Bible as authoritative canon, extracts starter `entities/*.md`, planned `FORWARD_PREREQUISITE` debts, and desk pointers, refreshes indexes, and calls `eraseSlot(2)` afterward.
+- When starting from a Story Bible (`bible.md`), ingestion runs **before** `Slot 1` synthesizes `author_intent.md`: treats the Bible as authoritative canon, extracts starter `entities/*.md`, planned `FORWARD_PREREQUISITE` debts, and desk pointers, refreshes indexes, and erases the Assistant slot afterward.
+- Entity ingestion works section by section, one call each. Progress reads `step N/<sections>`, while the cap is `safety_max_steps` (**Continue** adds to it). The time cap is `SLOT2_INGEST_MAX_DURATION_MS`, default 600,000.
 
 ## 5. Hard Boundaries (Never Does)
 - Never writes narrative prose or alters `units/`/`staged/` story body text (frontmatter only).

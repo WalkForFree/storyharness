@@ -6,7 +6,9 @@ Here is the **consolidated, final Story Engine Architecture**—unifying both `s
 
 ### 1. System Boundary & Core Contract
 
-Our scope is strictly the **headless Story Engine Kernel**. Rendering (UI, sprites, display pacing) and deterministic game mechanics (RNG, HP, inventory/affection math) belong exclusively to whatever external consumer attaches to it.
+The core is a **headless Story Engine Kernel**. Game rendering (sprites, display pacing) and deterministic game mechanics (RNG, HP, inventory/affection math) belong to whatever external consumer attaches to it.
+
+The repo ships two consumers, both outside the core packages: `apps/web` (viewer and inspector) and `apps/mcp` (stdio MCP server). `GET /api/stories/:id/events` streams every generation for a story, whoever started it. The harness also proxies `/v1/chat/completions` and `/v1/models` to `llama-server` through the slot scheduler.
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
@@ -54,7 +56,7 @@ llama-server -m your-model.gguf \
 
 #### Per-Slot KV-Cache Layout
 1. **`Slot 0` (Scene Writer — Trailing Replacement):**
-   `[Voice + narrative_profile + reader_taste] + [Rolling Published Units]` *(100% cached prefix!)* followed by **`[CURRENT expanded desk_stage.md (<=800 tok) + Macro Compass / Active Beats + Plain-English world_constraints]`** *(replaced—never stacked—per turn!)* Rolled cleanly at Arc breaks.
+   `[Voice + narrative_profile + reader_taste] + [Rolling Published Units]` *(100% cached prefix!)* followed by **`[CURRENT expanded desk_stage.md + Macro Compass / Active Beats + Plain-English world_constraints]`** *(replaced—never stacked—per turn!)* Rolled cleanly at Arc breaks.
    *KV cache note:* the rolling prose block reliably hits the prefix cache only when it is updated incrementally (appended to) or backed by a matching `llama-server` checkpoint. Dropping the oldest unit to stay within budget changes the prefix and forces re-evaluation.
 2. **`Slot 1` (Persistent Author — Append-Only Mind):**
    Never evicted between scenes. Appends `[Desk Delta]` and `[Hook / Evolution Commit]` at the bottom, consolidating subjective intentions into `author_intent.md` only at Act boundaries (~10–15 scenes).
@@ -126,17 +128,18 @@ The middleware runs **Cycle A** (Script-First) or **Cycle B** (Action-First)—a
     *   `entities/INDEX.md`: Exposes slugs, `kind`, `aliases`, `links`, `status`, Epoch DAG chains, and exact `#Epoch/Section(tok)` costs.
     *   `units/TIMELINE.md`: Grouped by `strand` / `Unanchored`, topologically sorted via relative `after`/`before`/`parallel_with` + optional freeform `time_label`, pairing **`Slot 2`'s causal `meaning:`** with **code-extracted `[entities]`** (retroactively back-linking newly discovered entities across all prior units!).
 *   **Pointer Desks & Bidirectional Debt:**
-    *   `desk_showrunner.md` (`<= 3,500 tok`) & `desk_stage.md` (`<= 800 tok`): Tiny pointer lists expanded **verbatim** by code.
+    *   `desk_showrunner.md` (`desk_showrunner_ratio`, default 15% of slot context) & `desk_stage.md` (`desk_stage_ratio`, default 5%): Tiny pointer lists expanded **verbatim** by code.
     *   `debts.yaml`: Tracks `UNEXPLAINED_DEBT` (macro surprises turned into twists), `DEFERRED`, and `FORWARD_PREREQUISITE` (End-First setup locks).
-*   **Automatic Linter Hooks (Post-Write + `.git/hooks/pre-commit`):** Enforces YAML/JSON syntax, flat slug + alias duplicate check (`distinct_from:` escape hatch), `[[wikilink]]` resolution, `/tokenize` desk budgets, `## Invariants` `git diff` guard, `strict_engine_authority`, and Timeline/Epoch DAG cycle detection.
+*   **Automatic Linter Hooks (in-process, on write and before commit; no Git hooks are installed):** Enforces YAML/JSON syntax, flat slug + alias duplicate check (`distinct_from:` escape hatch), `[[wikilink]]` resolution, desk budgets, `## Invariants` `git diff` guard, `strict_engine_authority`, and Timeline/Epoch DAG cycle detection.
 *   **External Archives (`archives/` & `$PATH` CLIs):** Ingested one-time (`FanFicFare`/`markitdown`/`crawl4ai`), queried via `Slot 2`'s `bash`, governed by strict precedence (`units/ > external wikis > ref fics`).
 
 ---
 
 ### 6. Live User Steering (`Taste`, `Deferral`, `Pivot`)
 
-*   **Taste Veto:** `Slot 2` updates `reader_taste.md` inline (cleaning conflicting rules); `Slot 0` polishes `staged/` in place without re-scripting.
-*   **Soft Plot Deferral:** `Slot 2` marks `DEFERRED` + `earliest_unit` in `debts.yaml`; `Slot 0` surgically rewrites only the affected beat in `staged/` (or `Slot 1` updates `Macro Compass`).
+*   **Taste Veto:** the harness appends the line to `reader_taste.md` and sends `Slot 1` a `[Reader Taste Update]` note. If a unit is staged, `Slot 0` polishes it in place and `Slot 1` audits the result.
+*   **Taste at creation:** `readerTaste` is saved to `reader_taste.md` before `author_intent.md` is drafted, but the intent draft does not read it. `Slot 0` does.
+*   **Soft Plot Deferral:** the harness marks `DEFERRED` + `earliest_unit` in `debts.yaml`; `Slot 0` surgically rewrites only the affected beat in `staged/` (or `Slot 1` updates `Macro Compass`).
 *   **Hard Plot Pivot:** Abort active slots → `git reset --hard unit_{N-1}` → truncate `Slot 1` cleanly to `unit_{N-1}` → rebuild indexes (~2 ms) → regenerate.
 
 ---

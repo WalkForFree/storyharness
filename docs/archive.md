@@ -8,11 +8,11 @@ Designed around **plain Markdown + YAML + Git + `ripgrep` (`rg`)**, it eliminate
 
 ```text
 story-repo/ (.git)
-├── narrative_profile.yaml     # Delivery cadence, agency_lock, strict_engine_authority
+├── narrative_profile.yaml     # Title (display only), delivery cadence, agency_lock, strict_engine_authority
 ├── reader_taste.md            # ~10–15 compact Reader/Player stylistic rules
 ├── author_intent.md           # Author's subjective long-arc notes (Author-owned; read-only to Slot 2)
-├── desk_showrunner.md         # Slot 1 pointer manifest (<= 3,500 tok expanded) + sticky notes
-├── desk_stage.md              # Slot 0 pointer manifest (<= 800 tok expanded) + stage notes
+├── desk_showrunner.md         # Slot 1 pointer manifest (~15% of slot context) + sticky notes
+├── desk_stage.md              # Slot 0 pointer manifest (~5% of slot context) + stage notes
 ├── debts.yaml                 # Bidirectional hooks: UNEXPLAINED_DEBT | DEFERRED | FORWARD_PREREQUISITE
 ├── turn_events.json           # Outbound qualitative story_events JSON for External Game Engines
 │
@@ -103,7 +103,7 @@ links: [[marcus]], [[pier_09]]
    Gives `Slot 2` exact entity slugs, aliases, link hops, status, and exact `#Section(tok)` sizes in one file.
 
 2. **`units/TIMELINE.md` (Solves Tag Rot & 5W1H Intersections):**
-   `Slot 2` writes *only* `strand`, optional `relation`/`time_label`, and causal **`meaning:`** in unit frontmatter. Python deterministically scans the unit text against all entity `aliases` + active `desk_stage.md` pointers to auto-populate **`[entities]`** (even retroactively back-linking newly discovered entities across earlier units!):
+   `Slot 2` writes *only* `strand`, optional `relation`/`time_label`, and causal **`meaning:`** in unit frontmatter. Code deterministically scans the unit text against all entity `aliases` + active `desk_stage.md` pointers to auto-populate **`[entities]`** (even retroactively back-linking newly discovered entities across earlier units!):
    ```markdown
    ## Strand: main
    - [unit_01] ("Rainy night") [marcus, pier_09, vane] — Vane corners Marcus over the harbor arson.
@@ -121,18 +121,18 @@ links: [[marcus]], [[pier_09]]
 
 ### 5. Pointer-Based Desks & `debts.yaml`
 
-*   **Pointer Desks (`desk_showrunner.md` & `desk_stage.md`):** Tiny 5–15 line pointer lists (`- [[entities/elena.md#main/Stage]]`, `- [[debts.yaml#div_04]]`, `- [[units/unit_01.md:40-65]] | sticky: ...`). Middleware expands them **verbatim** via Python—zero LLM paraphrasing, zero loss of micro-traits.
+*   **Pointer Desks (`desk_showrunner.md` & `desk_stage.md`):** Tiny 5–15 line pointer lists (`- [[entities/elena.md#main/Stage]]`, `- [[debts.yaml#div_04]]`, `- [[units/unit_01.md:40-65]] | sticky: ...`). Middleware expands them **verbatim** in code—zero LLM paraphrasing, zero loss of micro-traits.
 *   **Bidirectional `debts.yaml`:** Tracks `UNEXPLAINED_DEBT` (macro divergences turned into future twists), `DEFERRED` (user-postponed reveals with `earliest_unit`), and `FORWARD_PREREQUISITE` (setup required for End-First climaxes). Auto-flags entries untouched `> 8` units.
 
 ---
 
 ### 6. Automatic Linter & External Corpus Boundary
 
-*   **Post-Write & `.git/hooks/pre-commit` Integrity Gate:**
+*   **Post-Write & Pre-Commit Integrity Gate** (run in-process; no Git hooks are installed)**:**
     1. Syntax valid (`YAML`/`JSON`).
     2. Flat `entities/<snake_case>.md` path check + fuzzy slug/alias duplicate gate (`distinct_from:` escape hatch).
     3. `[[wikilink]]` resolution (transparently following `merged_into:` stubs).
-    4. Exact `/tokenize` desk budget check (`<= 3,500` Showrunner, `<= 800` Stage).
+    4. Desk budget check against the profile's desk ratios of slot context (soft: warns, never blocks).
     5. `## Invariants` `git diff` guard (blocks silent edits without `debts.yaml` link or retcon).
     6. DAG cycle check across both `TIMELINE.md` and `entities/*.md` epochs.
 *   **External Sources (`archives/` & `$PATH` CLIs):**
