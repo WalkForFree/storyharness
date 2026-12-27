@@ -248,10 +248,10 @@ describe('POST /api/stories pre-seeding', () => {
     const { post } = harness();
     const res = await post('/api/stories', {
       id: 'p1', premise: 'A lighthouse.', readerTaste: 'Short sentences.',
-      narrativeProfile: { presetId: 'long_form_novel', cycle: 'B', deliveryScope: 'One scene', agencyLock: true, strictEngine: true, beatQueueMax: 3, chapterMarkers: false },
+      narrativeProfile: { presetId: 'long_form_novel', title: 'Salt Harbor', cycle: 'B', deliveryScope: 'One scene', agencyLock: true, strictEngine: true, beatQueueMax: 3, chapterMarkers: false },
     });
     expect(res.status).toBe(201);
-    const expected = { preferred_cycle: 'B', delivery_scope: 'One scene', agency_lock: true, strict_engine_authority: true, beat_queue_max: 3, chapter_markers: false };
+    const expected = { title: 'Salt Harbor', preferred_cycle: 'B', delivery_scope: 'One scene', agency_lock: true, strict_engine_authority: true, beat_queue_max: 3, chapter_markers: false };
     expect(atFirstCall?.profile).toMatchObject(expected);
     expect(atFirstCall?.taste).toBe('# Reader Taste\n\nShort sentences.\n');
     expect(files('p1').profile).toMatchObject(expected);

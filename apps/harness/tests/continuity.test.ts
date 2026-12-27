@@ -194,7 +194,7 @@ test('prompts state the canon, backlink, debt and desk rules', () => {
     "follow the entity's `source:` link with `rg` / `sed -n`",
     'Never edit `units/TIMELINE.md` or `entities/INDEX.md`',
     'binding obligations go in `debts.yaml`',
-    'Never link `#<epoch>/Showrunner` on `desk_stage.md`',
+    'Never put bare `[[entities/slug.md]]` or `#<epoch>/Showrunner` on `desk_stage.md`',
   ]) expect(assistant).toContain(phrase);
   const ingest = loadPrompt('genesis_bible_policy');
   expect(ingest).toContain('source: "[[archives/<name>/sections/<file>.md]]"');

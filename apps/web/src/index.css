@@ -426,6 +426,29 @@ button:disabled {
   box-shadow: var(--shadow);
 }
 
+.live-draft {
+  width: min(100%, 640px);
+  margin-top: 40px;
+  padding-top: 20px;
+  border-top: 1px solid var(--rule);
+}
+
+.live-draft-status {
+  margin-bottom: 14px;
+  color: var(--ink-3);
+  font-size: 12px;
+}
+
+.live-draft-status.failed {
+  color: var(--ink);
+}
+
+.prose p.live-draft-note {
+  color: var(--ink-3);
+  font-size: 14px;
+  font-style: italic;
+}
+
 .prose {
   width: min(100%, 640px);
   font-family: var(--font-prose);

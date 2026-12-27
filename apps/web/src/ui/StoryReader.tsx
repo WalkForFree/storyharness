@@ -1,7 +1,9 @@
-import { Suspense, lazy, useEffect, useState, type ReactNode } from 'react';
+import { Suspense, lazy, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ArrowUpRight, ChevronDown, ChevronUp, Code2, Feather, LoaderCircle, Sparkles } from 'lucide-react';
 import { api, type StoryState } from '../api/client';
 import { postSse, type SseFrame } from '../api/sse';
+import type { LiveDraft } from '../api/liveStream';
+import { useWorkspace } from '../store';
 
 const MarkdownEditor = lazy(() => import('./MarkdownEditor'));
 
@@ -62,7 +64,32 @@ function renderSafeMarkdown(markdown: string): ReactNode[] {
   });
 }
 
+/** Text and progress from a generation started elsewhere, such as through apps/mcp. */
+export function LiveDraftSection({ draft }: { draft: LiveDraft }) {
+  const ref = useRef<HTMLElement>(null);
+  const visible = Boolean(draft.text || draft.status);
+  // Bring it into view once when it appears, then leave the reader's scroll alone.
+  useEffect(() => {
+    if (visible) ref.current?.scrollIntoView({ block: 'nearest' });
+  }, [visible]);
+  if (!visible) return null;
+  return (
+    <section className="live-draft" ref={ref} aria-label="Live draft">
+      <div className={`live-draft-status${draft.failed ? ' failed' : ''}`} role="status">{draft.status}</div>
+      {draft.text && (
+        <div className={`prose${draft.failed ? '' : ' streaming'}`}>
+          {draft.partial && <p className="live-draft-note">Joined partway through. The full text appears when it is finished.</p>}
+          {draft.kind === 'intent' && <p className="live-draft-note">Author intent (setup notes, not story prose)</p>}
+          {renderSafeMarkdown(draft.text)}
+          {!draft.failed && <span className="cursor" />}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function StoryReader({ storyId, state, unitId, initialText, refresh, onStatus }: Props) {
+  const liveDraft = useWorkspace((s) => s.liveDraft);
   const [text, setText] = useState(initialText);
   const [liveChapterTitle, setLiveChapterTitle] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
@@ -209,7 +236,7 @@ export function StoryReader({ storyId, state, unitId, initialText, refresh, onSt
                 {renderSafeMarkdown(readingText)}
               </>
             )
-          ) : (
+          ) : !streaming && liveDraft.text ? null : (
             <div className="reader-empty">
               <div className="ornament">✳</div>
               <h2>A blank page, full of possibility.</h2>
@@ -218,6 +245,7 @@ export function StoryReader({ storyId, state, unitId, initialText, refresh, onSt
           )}
           {streaming && <span className="cursor" />}
         </article>
+        {!streaming && <LiveDraftSection draft={liveDraft} />}
       </div>
 
       <footer className="reader-footer">

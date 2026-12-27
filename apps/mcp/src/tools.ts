@@ -129,7 +129,7 @@ export function createTools(options: ToolOptions) {
     const slug = title?.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '').slice(0, 40);
     const id = str(args, 'story_id') ?? (slug ? `${slug}_${Date.now().toString(36).slice(-4)}` : `story_${Date.now()}`);
     const narrative = {
-      ...(title ? { deliveryScope: title } : {}),
+      ...(title ? { title } : {}),
       ...(str(args, 'cycle') ? { cycle: args.cycle } : {}),
       ...(str(args, 'preset_id') ? { presetId: args.preset_id } : {}),
     };

@@ -21,6 +21,8 @@ export interface StoryRecoveryState {
  * and preferred execution cycle ('A' = Script-First, 'B' = Action-First).
  */
 export const NarrativeProfileSchema = z.object({
+  /** Display name only; it does not steer the prose. */
+  title: z.string().optional(),
   delivery_scope: z.string().min(1),
   agency_lock: z.boolean(),
   strict_engine_authority: z.boolean(),

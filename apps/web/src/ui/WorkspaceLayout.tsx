@@ -67,7 +67,7 @@ export function WorkspaceLayout({
         <div className="topbar-divider" />
         <div className="story-switch-wrap">
           <button className="story-switch" onClick={() => setSwitcher((open) => !open)}>
-            {state.narrative_profile?.delivery_scope || story.id.replaceAll('-', ' ')}
+            {state.narrative_profile?.title || story.id.replaceAll('-', ' ')}
             <ChevronDown size={14} />
           </button>
           {switcher && (

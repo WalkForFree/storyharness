@@ -195,7 +195,8 @@ describe('against the real harness', () => {
 
     mock.enqueueChat(2, { content: '# Author Intent\n\nA lighthouse keeper waits.' });
     const created = await ok('story_create', { story_id: 'real', title: 'The Light', premise: 'A lighthouse.', reader_taste: 'Plain prose.', cycle: 'A' });
-    expect(created.narrative_profile).toMatchObject({ delivery_scope: 'The Light', preferred_cycle: 'A' });
+    expect(created.narrative_profile).toMatchObject({ title: 'The Light', preferred_cycle: 'A' });
+    expect(created.narrative_profile.delivery_scope).toBe('scene');
     expect(created.reader_taste).toContain('Plain prose.');
     expect(created.latest_unit.unit_id).toBe('unit_00');
 

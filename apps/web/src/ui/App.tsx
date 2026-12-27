@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { LoaderCircle } from 'lucide-react';
 import { api, unitId, type StoryRef } from '../api/client';
 import { useWorkspace } from '../store';
@@ -7,6 +7,8 @@ import { HomeView } from './HomeView';
 import { WorkspaceLayout } from './WorkspaceLayout';
 import { ModelProfileModal } from './ModelProfileModal';
 import { postSse, type SseFrame } from '../api/sse';
+import { resolveDeepLink, storyIdFromSearch, withStoryParam } from '../api/deepLink';
+import { pickUnit, subscribeStoryEvents, type AnnouncedUnit } from '../api/liveStream';
 
 export function App() {
   const stories = useWorkspace((s) => s.stories);
@@ -27,6 +29,7 @@ export function App() {
   const closeStory = useWorkspace((s) => s.closeStory);
   const loadProfiles = useWorkspace((s) => s.loadProfiles);
   const loadNarrativePresets = useWorkspace((s) => s.loadNarrativePresets);
+  const setLiveDraft = useWorkspace((s) => s.setLiveDraft);
 
   const [newStory, setNewStory] = useState(false);
   const [text, setText] = useState('');
@@ -34,6 +37,11 @@ export function App() {
   const [error, setError] = useState('');
   const [status, setStatus] = useState<'idle' | 'scripting' | 'writing' | 'reconciling'>('idle');
   const [dark, setDark] = useState(false);
+  const [deepLinking, setDeepLinking] = useState(() => storyIdFromSearch(window.location.search) !== null);
+  const booted = useRef(false);
+  const statusRef = useRef(status);
+  statusRef.current = status;
+  const syncSeq = useRef(0);
 
   useEffect(() => {
     document.documentElement.dataset.theme = dark ? 'dark' : 'light';
@@ -44,6 +52,7 @@ export function App() {
       const result = await api.stories();
       setStories(result.stories);
       setStorySummaries(result.summaries ?? []);
+      return result.stories;
     } catch (e) {
       setError((e as Error).message);
     }
@@ -96,9 +105,59 @@ export function App() {
     [activeId, selected, selectUnit, updateState]
   );
 
+  // First load: a `?story=<id>` link goes straight to the workspace.
   useEffect(() => {
-    void loadStories();
-  }, [loadStories]);
+    if (booted.current) return;
+    booted.current = true;
+    const search = window.location.search;
+    void (async () => {
+      const listed = await loadStories();
+      const linked = listed ? resolveDeepLink(search, listed) : null;
+      if (linked) await open(linked);
+      else if (listed && storyIdFromSearch(search)) setError(`Story "${storyIdFromSearch(search)}" was not found.`);
+      setDeepLinking(false);
+    })();
+  }, [loadStories, open]);
+
+  // Keep the address bar on the open story so reload and sharing land in the same place.
+  useEffect(() => {
+    if (activeId) window.history.replaceState(null, '', withStoryParam(window.location.href, activeId));
+  }, [activeId]);
+
+  /** Reload after a passive event. Reads the store directly so the subscription never goes stale. */
+  const syncFromStream = useCallback(
+    async (storyId: string, announced?: AnnouncedUnit) => {
+      // This tab's own turn streams and refreshes by itself.
+      if (statusRef.current !== 'idle') return;
+      const seq = ++syncSeq.current;
+      const stale = () => seq !== syncSeq.current || useWorkspace.getState().activeId !== storyId;
+      try {
+        const next = await api.state(storyId);
+        if (stale()) return;
+        const before = useWorkspace.getState();
+        const id = pickUnit(before.state ?? {}, before.selectedUnit, next, announced?.unitId);
+        updateState(next);
+        if (id !== before.selectedUnit) selectUnit(id);
+        if (!id) return setText('');
+        const body = await api.unit(storyId, id).catch((e: Error) => {
+          if (id === announced?.unitId && announced.text !== undefined) return announced.text;
+          throw e;
+        });
+        if (!stale() && useWorkspace.getState().selectedUnit === id) setText(body);
+      } catch (e) {
+        if (!stale()) setError((e as Error).message);
+      }
+    },
+    [selectUnit, updateState]
+  );
+
+  useEffect(() => {
+    if (!activeId) return;
+    return subscribeStoryEvents(activeId, {
+      onDraft: setLiveDraft,
+      onRefresh: (announced) => void syncFromStream(activeId, announced),
+    });
+  }, [activeId, setLiveDraft, syncFromStream]);
   useEffect(() => { void loadProfiles(); void loadNarrativePresets(); }, [loadProfiles, loadNarrativePresets]);
 
   const select = async (id: string) => {
@@ -139,7 +198,8 @@ export function App() {
         {
           id: data.id || undefined,
           ...(!data.resume || data.saveInputs ? { premise: data.premise, narrative_profile: {
-            delivery_scope: data.title || data.deliveryScope || 'Long-form narrative',
+            title: data.title.trim() || undefined,
+            delivery_scope: data.deliveryScope || 'Long-form narrative',
             style_notes: data.style || undefined,
             preferred_cycle: data.cycle,
             agency_lock: data.agencyLock,
@@ -186,7 +246,8 @@ export function App() {
     }
   };
 
-  if (busy && !activeId && !newStory) {
+  // Never replace an open Genesis dialog (new or resume): it holds the setup progress and errors.
+  if ((busy || deepLinking) && !activeId && !newStory && !genesisModalState.open) {
     return (
       <div className="loading-screen">
         <LoaderCircle className="spin" />
@@ -232,6 +293,7 @@ export function App() {
           onHome={() => {
             closeStory();
             setText('');
+            window.history.replaceState(null, '', withStoryParam(window.location.href, null));
           }}
         />
       ) : (

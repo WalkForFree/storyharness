@@ -34,6 +34,7 @@ const SSE_KEEPALIVE_MS = 5_000;
 
 /** camelCase profile overrides accepted by POST /api/stories. */
 const ProfileOverridesSchema = z.object({
+  title: NarrativeProfileSchema.shape.title,
   cycle: NarrativeProfileSchema.shape.preferred_cycle,
   deliveryScope: NarrativeProfileSchema.shape.delivery_scope,
   agencyLock: z.boolean(),
@@ -49,6 +50,7 @@ function resolveGenesisProfile(profilesDir: string, saved: unknown, snakeCase: u
   const preset = overrides.presetId === undefined ? undefined : listNarrativePresets(profilesDir).find((p) => p.id === overrides.presetId);
   if (overrides.presetId !== undefined && !preset) throw new HarnessHttpError(400, 'VALIDATION_ERROR', `Unknown narrative preset: ${overrides.presetId}`);
   const explicit = Object.fromEntries(Object.entries({
+    title: overrides.title,
     preferred_cycle: overrides.cycle,
     delivery_scope: overrides.deliveryScope,
     agency_lock: overrides.agencyLock,

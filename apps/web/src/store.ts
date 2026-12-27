@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { NARRATIVE_PROFILE_PRESETS, type ModelProfile, type NarrativeProfile } from '@story-harness/shared';
 import { api } from './api/client';
+import { EMPTY_DRAFT, type LiveDraft } from './api/liveStream';
 import type { IngestionResumeOptions, ModelProfileEntry, NarrativePresetItem, StoryRef, StoryState, StorySummary } from './api/client';
 
 export interface GenesisModalState { open: boolean; mode: 'create' | 'resume'; resumeTarget?: StorySummary; recoveryOptions?: IngestionResumeOptions }
@@ -10,6 +11,8 @@ interface WorkspaceStore {
   storySummaries: StorySummary[]; genesisModalState: GenesisModalState;
   profiles: ModelProfileEntry[]; activeProfileFile: string | null; modelProfileModalOpen: boolean; profilesLoading: boolean; profilesError: string | null; profileNotice: string | null;
   narrativePresets: NarrativePresetItem[];
+  liveDraft: LiveDraft;
+  setLiveDraft: (draft: LiveDraft) => void;
   setStories: (stories: StoryRef[]) => void; openStory: (id: string, state: StoryState) => void;
   setStorySummaries: (summaries: StorySummary[]) => void; openResumeModal: (summary: StorySummary) => void; setGenesisRecoveryOptions: (options?: IngestionResumeOptions) => void; closeGenesisModal: () => void; discardStory: (id: string) => Promise<void>;
   updateState: (state: StoryState) => void; selectUnit: (id: string | null) => void; closeStory: () => void;
@@ -24,14 +27,16 @@ export const useWorkspace = create<WorkspaceStore>((set) => ({
   stories: [], storySummaries: [], genesisModalState: { open: false, mode: 'create' }, activeId: null, state: null, selectedUnit: null,
   profiles: [], activeProfileFile: null, modelProfileModalOpen: false, profilesLoading: false, profilesError: null, profileNotice: null,
   narrativePresets: NARRATIVE_PROFILE_PRESETS.map((p) => ({ ...p, builtIn: true })),
+  liveDraft: EMPTY_DRAFT,
+  setLiveDraft: (liveDraft) => set({ liveDraft }),
   setStories: (stories) => set({ stories }),
   setStorySummaries: (storySummaries) => set({ storySummaries }),
   openResumeModal: (resumeTarget) => set({ genesisModalState: { open: true, mode: 'resume', resumeTarget } }),
   setGenesisRecoveryOptions: (recoveryOptions) => set((current) => ({ genesisModalState: { ...current.genesisModalState, recoveryOptions } })),
   closeGenesisModal: () => set({ genesisModalState: { open: false, mode: 'create' } }),
   discardStory: async (id) => { await api.deleteStory(id); const result = await api.stories(); set({ stories: result.stories, storySummaries: result.summaries ?? [] }); },
-  openStory: (id, state) => set({ activeId: id, state, selectedUnit: state.units?.at(-1)?.id ?? state.units?.at(-1)?.unitId ?? state.units?.at(-1)?.unit_id ?? null }),
-  updateState: (state) => set({ state }), selectUnit: (selectedUnit) => set({ selectedUnit }), closeStory: () => set({ activeId: null, state: null, selectedUnit: null }),
+  openStory: (id, state) => set({ activeId: id, state, liveDraft: EMPTY_DRAFT, selectedUnit: state.units?.at(-1)?.id ?? state.units?.at(-1)?.unitId ?? state.units?.at(-1)?.unit_id ?? null }),
+  updateState: (state) => set({ state }), selectUnit: (selectedUnit) => set({ selectedUnit }), closeStory: () => set({ activeId: null, state: null, selectedUnit: null, liveDraft: EMPTY_DRAFT }),
   updateNarrativeProfile: async (patch) => {
     const activeId = useWorkspace.getState().activeId;
     if (!activeId) throw new Error('No active story selected.');

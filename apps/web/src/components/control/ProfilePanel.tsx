@@ -57,7 +57,8 @@ export function ProfilePanel({ storyId, state }: { storyId: string; state: Story
 
   useEffect(() => {
     setDraft(draftFrom(serverProfile));
-  }, [storyId, serverProfile]);
+    // Keyed on the values, not the object: live refreshes must not discard unsaved edits.
+  }, [storyId, baseline]);
 
   useEffect(() => {
     setError('');
