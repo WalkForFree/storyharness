@@ -79,13 +79,14 @@ it('lists archives/ paths in the snapshot without preloading prose, or (none)', 
   expect(snapshot).not.toContain('SECTION_PROSE');
 });
 
-it('ingestArchive sends each selected section in full, without the INDEX or agent tools', async () => {
+it('entity seeding sends each section in full, without the INDEX or agent tools', async () => {
   const dir = repo();
   const { slot2Service } = services();
   const bible = ['# Bible', '## Cast', ...Array.from({ length: 120 }, (_, i) => `fact ${i}`)].join('\n') + '\n';
   const seen: string[] = [];
   mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
   await slot2Service.ingestArchive(dir, { sourceName: 'long', type: 'md', bibleText: bible });
+  await slot2Service.seedArchiveEntities(dir);
   const cast = readTextNormalized(path.join(dir, 'archives', 'long', 'sections', '002_cast.md')).trim();
   expect(seen.some((user) => user.includes(cast))).toBe(true);
   expect(seen.join('\n')).not.toContain('## Sections');

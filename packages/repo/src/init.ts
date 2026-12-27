@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
@@ -21,6 +22,24 @@ const DEFAULT_PROFILE: NarrativeProfile = {
   strict_engine_authority: false,
   preferred_cycle: 'B',
 };
+
+// Inside .git, so it is never committed, survives reset --hard, and dies with the repo.
+const repoIdFile = (repoDir: string) => path.join(repoDir, '.git', 'storyharness-id');
+
+export function readRepoId(repoDir: string): string | undefined {
+  try { return fs.readFileSync(repoIdFile(repoDir), 'utf8').trim() || undefined; }
+  catch { return undefined; }
+}
+
+/** The repo's immutable identity, minted on first use; undefined when there is no git repo. */
+export function ensureRepoId(repoDir: string): string | undefined {
+  if (!fs.existsSync(path.join(repoDir, '.git'))) return undefined;
+  const existing = readRepoId(repoDir);
+  if (existing) return existing;
+  const id = randomUUID();
+  writeTextNormalized(repoIdFile(repoDir), `${id}\n`);
+  return id;
+}
 
 /**
  * Initializes a Story Archive repository on disk with standard directories,
@@ -71,6 +90,8 @@ export function initStoryRepo(
       throw new Error(`git init failed in ${repoDir}: ${gitRes.stderr || gitRes.stdout}`);
     }
   }
+
+  ensureRepoId(repoDir);
 
   rebuildEntityIndex(repoDir);
   rebuildTimeline(repoDir);

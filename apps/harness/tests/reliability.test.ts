@@ -24,22 +24,26 @@ const services = () => {
   return { client, scheduler, slot2: new Slot2Service({ client, scheduler }) };
 };
 
-it('ingestArchive preloads dense sections in full', async () => {
+it('entity seeding preloads dense sections in full', async () => {
   const dir = tempDir();
   initStoryRepo(dir);
   const bible = `# Bible\n${Array.from({ length: 180 }, (_, i) => `Fact ${i}: ${'x'.repeat(60)}`).join('\n')}\n`;
   expect(bible.length).toBeGreaterThan(12_000);
   const seen: string[] = [];
   mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
-  await services().slot2.ingestArchive(dir, { sourceName: 'dense', type: 'md', bibleText: bible });
+  const { slot2 } = services();
+  await slot2.ingestArchive(dir, { sourceName: 'dense', type: 'md', bibleText: bible });
+  await slot2.seedArchiveEntities(dir);
   expect(seen.join('\n')).toContain('Fact 179:');
   expect(seen.join('\n')).not.toContain('[TRUNCATED:');
 });
 
-it('ingestArchive forwards ingestMaxDurationMs', async () => {
+it('entity seeding honours ingestMaxDurationMs', async () => {
   const dir = tempDir();
   initStoryRepo(dir);
-  await expect(services().slot2.ingestArchive(dir, { sourceName: 'b', type: 'md', bibleText: '# B\n', ingestMaxDurationMs: 0 }))
+  const { slot2 } = services();
+  await slot2.ingestArchive(dir, { sourceName: 'b', type: 'md', bibleText: '# B\n' });
+  await expect(slot2.seedArchiveEntities(dir, { ingestMaxDurationMs: 0 }))
     .rejects.toThrow('maxDurationMs (0)');
 });
 

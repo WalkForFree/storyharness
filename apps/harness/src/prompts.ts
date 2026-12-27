@@ -18,6 +18,7 @@ export type PromptName =
   | 'genesis_entities'
   | 'genesis_threads'
   | 'genesis_desks'
+  | 'genesis_select'
   | 'freehand_genesis'
   | 'freehand_turn'
   | 'slot1_act_consolidate';

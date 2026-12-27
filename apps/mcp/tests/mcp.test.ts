@@ -71,6 +71,20 @@ describe('schemas', () => {
   });
 });
 
+describe('story_create', () => {
+  test('reports a taken id as an error without offering to overwrite it', async () => {
+    const { call, calls } = fake({
+      'POST /api/stories': () => Response.json({ error: { code: 'STORY_EXISTS', message: 'exists' } }, { status: 409 }),
+    });
+    const result = await call('story_create', { story_id: 's1', premise: 'A lighthouse.' });
+    expect(result.isError).toBe(true);
+    expect(result.data.error).toContain('STORY_EXISTS');
+    expect(result.data.error).toContain('was not changed');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.body.onConflict).toBeUndefined();
+  });
+});
+
 describe('story_open', () => {
   test('lists stories, and builds the full briefing with the latest committed unit', async () => {
     const { call } = fake({

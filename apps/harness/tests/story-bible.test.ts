@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LlamaClient, LlamaError, SlotScheduler } from '@story-harness/llm';
-import { countTokens, initStoryRepo, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
+import { countTokens, initStoryRepo, readTextNormalized, runGit, writeTextNormalized, readRepoId } from '@story-harness/repo';
 import { createHarnessServer } from '../src/server.ts';
 import { SessionZeroService, Slot2Service, isValidAuthorIntent, validateGenesisBootstrap, splitLongMarkdownArchive } from '../src/index.ts';
 import { entityBlock, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
@@ -48,14 +48,12 @@ it('ingests an uploaded Story Bible before author intent and extracts its canon'
     gitAuthor: { name: 'Bible Test', email: 'bible@example.test' },
   });
 
-  // Entities and threads are on disk before the intent digest is built.
-  for (const fact of ['On-Disk Canon Digest', 'entities/elena.md', 'never abandons a promise', 'reveal_seal_maker', 'archives/story_bible_md/INDEX.md', 'archives/story_bible_md/story_bible.md']) {
+  // Intent sees the premise and archive only; nothing is seeded before T0 is chosen.
+  for (const fact of ['archives/story_bible_md/INDEX.md', 'archives/story_bible_md/story_bible.md', 'Elena is a courier']) {
     expect(authorIntentPrompt).toContain(fact);
   }
+  expect(authorIntentPrompt).not.toContain('entities/elena.md');
   expect(intentSystemPrompt).toContain('pure text synthesis');
-  const digest = authorIntentPrompt.slice(authorIntentPrompt.indexOf('# On-Disk Canon Digest'));
-  const budgetMatch = authorIntentPrompt.match(/On-Disk Canon Digest \(token budget: (\d+)\)/);
-  expect(countTokens(digest)).toBeLessThanOrEqual(Number(budgetMatch![1]));
   expect(result.authorIntent).toContain('third-visit reveal');
   expect(readTextNormalized(path.join(repoDir, 'debts.yaml'))).toContain('FORWARD_PREREQUISITE');
   expect(readTextNormalized(path.join(repoDir, 'desk_showrunner.md'))).toContain('[[debts.yaml#reveal_seal_maker]]');
@@ -71,7 +69,8 @@ it('retries invalid author intent without caching placeholders and strips a Runt
   const slot2Service = new Slot2Service({ client, scheduler });
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service, stateDir });
   const runtimePath = path.join(stateDir, `${path.basename(repoDir)}.json`);
-  writeTextNormalized(runtimePath, JSON.stringify({ ignition: { intent_done: false } }));
+  initStoryRepo(repoDir);
+  writeTextNormalized(runtimePath, JSON.stringify({ repoId: readRepoId(repoDir), ignition: { intent_done: false } }));
   let retryPrompt = '';
   mock.enqueueChat(2, { content: '# Author Intent\n\n[pending without colon]\n' });
   mock.enqueueChat(2, {
@@ -154,125 +153,48 @@ status: active
   expect(validateGenesisBootstrap(repoDir)).toEqual([]);
 });
 
-it('prioritizes opening canon sections, includes the timeline within the larger digest cap, and skips combined root archives', async () => {
+const PHASES = ['## Theme', 'SECTION_THEME_FACT', '## Timeline', ...Array.from({ length: 4 }, (_, i) => `### Phase ${i + 1} ${'fact '.repeat(260)}`)];
+
+async function intentRun(nCtx: number, picks: string[]) {
   const repoDir = tempDir();
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
+  client.fetchProps = async () => ({ nCtx, totalSlots: 1, source: 'props' });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
   const slot2Service = new Slot2Service({ client, scheduler });
   slot2Service.ingestArchive = async (targetDir) => {
-    const archiveDir = path.join(targetDir, 'archives', 'opening_bible');
-    fs.mkdirSync(path.join(archiveDir, 'sections'), { recursive: true });
-    writeTextNormalized(path.join(archiveDir, 'INDEX.md'), '# Story Bible\n\n## Summary\nA lighthouse mystery unfolds in four phases.\n');
-    writeTextNormalized(path.join(archiveDir, 'bible.md'), [
-      '# Root combined Bible',
-      '## Theme',
-      'ROOT_ARCHIVE_COPY_SHOULD_BE_SKIPPED',
-      '## Timeline',
-      'ROOT_TIMELINE_COPY_SHOULD_BE_SKIPPED',
-    ].join('\n'));
-    writeTextNormalized(path.join(archiveDir, 'sections', '001_opening.md'), [
-      '# Opening Sections',
-      '## Theme',
-      'SECTION_THEME_FACT',
-      '## Timeline',
-      ...Array.from({ length: 4 }, (_, index) => `### [P${index + 1}] Phase ${index + 1}: TIMELINE_PHASE_${index + 1}_${'fact '.repeat(260)}`),
-      '## Premise',
-      'SECTION_PREMISE_FACT',
-    ].join('\n'));
-    return { archiveDir: 'archives/opening_bible', indexPath: 'archives/opening_bible/INDEX.md', stepsUsed: 1, erasedSlot: null };
+    const archiveDir = path.join(targetDir, 'archives', 'bible');
+    writeTextNormalized(path.join(archiveDir, 'INDEX.md'), '# Archive INDEX\n- [A](./sections/001_a.md)\n- [B](./sections/002_b.md)\n');
+    writeTextNormalized(path.join(archiveDir, 'sections', '001_a.md'), `${PHASES.join('\n')}\n`);
+    writeTextNormalized(path.join(archiveDir, 'sections', '002_b.md'), 'SECTION_PREMISE_FACT\n');
+    return { archiveDir: 'archives/bible', indexPath: 'archives/bible/INDEX.md' };
   };
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
+  let selectorCalls = 0;
+  mock.genesis.entities = () => 'NONE';
+  mock.genesis.select = () => { selectorCalls++; return JSON.stringify({ sections: picks }); };
   let intentPrompt = '';
   mock.enqueueChat(2, {
-    content: '# Author Intent\n\nThe keeper follows all four phases.',
-    onReceive: (body) => {
-      const messages = body.messages as Array<{ role: string; content?: string }>;
-      intentPrompt = String(messages.at(-1)?.content ?? '');
-    },
+    content: '# Author Intent\n\nThe keeper waits.',
+    onReceive: (body) => { intentPrompt = String((body.messages as Array<{ content?: string }>).at(-1)?.content ?? ''); },
   });
+  // Every section replies NONE, so entities fall back to author_intent.md.
+  mock.genesis.entities = (user) => user.includes('(none: omit the source line)') ? entityBlock('mara') : 'NONE';
+  await sessionZero.igniteStory(repoDir, { premise: 'A lighthouse mystery.', seedArchive: { sourceName: 'bible', type: 'md' } });
+  return { intentPrompt, selectorCalls };
+}
 
-  await sessionZero.igniteStory(repoDir, {
-    premise: 'A lighthouse mystery.',
-    seedArchive: { sourceName: 'opening_bible', type: 'md' },
-  });
-
-  const digestStart = intentPrompt.indexOf('# On-Disk Canon Digest');
-  const digest = intentPrompt.slice(digestStart);
-  expect(digestStart).toBeGreaterThanOrEqual(0);
-  const budgetMatch = intentPrompt.match(/On-Disk Canon Digest \(token budget: (\d+)\)/);
-  expect(budgetMatch).not.toBeNull();
-  expect(countTokens(digest)).toBeLessThanOrEqual(Number(budgetMatch![1]));
-  expect(digest).toContain('SECTION_PREMISE_FACT');
-  expect(digest).toContain('TIMELINE_PHASE_1_');
-  expect(digest).toContain('TIMELINE_PHASE_2_');
-  expect(digest).toContain('TIMELINE_PHASE_3_');
-  expect(digest).toContain('TIMELINE_PHASE_4_');
-  expect(digest).toContain('SECTION_THEME_FACT');
-  expect(digest).not.toContain('ROOT_ARCHIVE_COPY_SHOULD_BE_SKIPPED');
-  expect(digest.indexOf('SECTION_PREMISE_FACT')).toBeLessThan(digest.indexOf('TIMELINE_PHASE_1_'));
-  expect(digest.indexOf('TIMELINE_PHASE_4_')).toBeLessThan(digest.indexOf('SECTION_THEME_FACT'));
+it('passes a fitting archive in document order without a selector call', async () => {
+  const { intentPrompt, selectorCalls } = await intentRun(16384, []);
+  expect(selectorCalls).toBe(0);
+  expect(intentPrompt.indexOf('SECTION_THEME_FACT')).toBeGreaterThan(0);
+  expect(intentPrompt.indexOf('SECTION_THEME_FACT')).toBeLessThan(intentPrompt.indexOf('SECTION_PREMISE_FACT'));
 }, 20000);
 
-it('budgets canon digest by slot tokens and scales between small and large n_ctx', async () => {
-  async function runAtNCtx(nCtx: number) {
-    mock.reset();
-    const repoDir = tempDir();
-    const client = new LlamaClient({ baseUrl: mock.baseUrl });
-    client.fetchProps = async () => ({ nCtx, totalSlots: 1, source: 'props' });
-    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
-    const slot2Service = new Slot2Service({ client, scheduler });
-    slot2Service.ingestArchive = async (targetDir) => {
-      const archiveDir = path.join(targetDir, 'archives', 'dynamic_bible');
-      fs.mkdirSync(path.join(archiveDir, 'sections'), { recursive: true });
-      writeTextNormalized(path.join(archiveDir, 'INDEX.md'), '# Story Bible');
-      writeTextNormalized(path.join(archiveDir, 'bible.md'), [
-        '# Combined Bible',
-        '## Theme',
-        'ROOT_DUPLICATE_TEXT',
-      ].join('\n'));
-      writeTextNormalized(path.join(archiveDir, 'sections', '001_opening.md'), [
-        '# Opening',
-        '## Premise',
-        'PREMISE_FULL_FACT',
-        '## Timeline',
-        ...Array.from({ length: 6 }, (_, index) => `### [P${index + 1}] TIMELINE_FULL_PHASE_${index + 1} ${'phase fact '.repeat(80)}`),
-        '## Theme',
-        'THEME_FULL_FACT',
-      ].join('\n'));
-      return { archiveDir: 'archives/dynamic_bible', indexPath: 'archives/dynamic_bible/INDEX.md', stepsUsed: 1, erasedSlot: null };
-    };
-    const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
-    let intentPrompt = '';
-    mock.enqueueChat(2, {
-      content: '# Author Intent\n\nThe opening phases remain concrete.',
-      onReceive: (body) => {
-        const messages = body.messages as Array<{ role: string; content?: string }>;
-        intentPrompt = String(messages.at(-1)?.content ?? '');
-      },
-    });
-    await sessionZero.igniteStory(repoDir, {
-      premise: 'A dynamic-size lighthouse story.',
-      seedArchive: { sourceName: 'dynamic_bible', type: 'md' },
-    });
-    const digestStart = intentPrompt.indexOf('# On-Disk Canon Digest');
-    const budgetMatch = intentPrompt.match(/On-Disk Canon Digest \(token budget: (\d+)\)/);
-    expect(digestStart).toBeGreaterThanOrEqual(0);
-    expect(budgetMatch).not.toBeNull();
-    const digest = intentPrompt.slice(digestStart);
-    return { nCtx, budget: Number(budgetMatch![1]), digest, prompt: intentPrompt };
-  }
-
-  const small = await runAtNCtx(1024);
-  const large = await runAtNCtx(16384);
-
-  expect(large.budget).toBeGreaterThan(small.budget);
-  expect(countTokens(small.digest)).toBeLessThanOrEqual(small.budget);
-  expect(countTokens(large.digest)).toBeLessThanOrEqual(large.budget);
-  expect(small.digest).toContain('Omitted:');
-  expect(small.digest).toContain('archives/dynamic_bible/sections/001_opening.md');
-  expect(small.digest).not.toContain('ROOT_DUPLICATE_TEXT');
-  expect(large.digest).toContain('TIMELINE_FULL_PHASE');
-  expect(large.digest).not.toContain('ROOT_DUPLICATE_TEXT');
+it('asks the selector when the archive exceeds the budget and drops unknown paths', async () => {
+  const { intentPrompt, selectorCalls } = await intentRun(1024, ['archives/bible/sections/002_b.md', 'archives/bible/sections/999.md']);
+  expect(selectorCalls).toBe(1);
+  expect(intentPrompt).toContain('SECTION_PREMISE_FACT');
+  expect(intentPrompt).not.toContain('SECTION_THEME_FACT');
 }, 20000);
 
 it('repairs a pre-existing draft entity that lacks a Stage subsection', async () => {
@@ -328,7 +250,8 @@ it('does not abort archive ingestion when the server explicitly lacks slot erase
     );
   };
   const service = new Slot2Service({ client, scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
-  const result = await service.ingestArchive(repoDir, { sourceName: 'archive', type: 'md', bibleText: '# Bible\n' });
+  await service.ingestArchive(repoDir, { sourceName: 'archive', type: 'md', bibleText: '# Bible\n' });
+  const result = await service.seedArchiveEntities(repoDir);
   expect(result.erasedSlot).toBeNull();
 }, 15000);
 
@@ -429,7 +352,8 @@ it('splits a 500-line Bible deterministically and seeds it one section at a time
   mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
   const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
   await service.ingestArchive(repoDir, { sourcePathOrUrl: sourcePath, sourceName: 'long_bible', type: 'md' });
-  // One call per section under the cast and location headings, each with that file in full.
+  await service.seedArchiveEntities(repoDir);
+  // One call per section, each with that file in full.
   const facts = readTextNormalized(path.join(repoDir, 'archives', 'long_bible', 'sections', '002_characters_character_facts.md')).trim();
   expect(seen.filter((user) => user.includes(facts))).toHaveLength(1);
   expect(seen.length).toBeGreaterThan(1);

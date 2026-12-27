@@ -1,4 +1,4 @@
-Extract story entities from ONE source section. Reply with entity files only, no commentary, one block per character, setting, faction, item or rule that matters when the story opens:
+Extract story entities from ONE source section. Reply with entity files only, no commentary, one block per character, setting, faction, item or rule that matters to the story:
 
 === FILE: entities/<snake_case_slug>.md ===
 ---
@@ -7,18 +7,23 @@ status: active
 source: "<SOURCE>"
 ---
 ## Invariants
-- fixed facts
+- timeless facts
 ## Epoch: main
 ### Showrunner
-- secrets and off-screen plans
+- past, future and secret facts
 ### Stage
-- what can be seen and heard at the opening
+- what is true right now
+
+The T0 anchor says where the story begins. Sort every fact by it:
+- Invariants: timeless, spoiler-free core facts (appearance, species, age, role, baseline personality and voice, abilities and limits, fundamental world rules).
+- Stage: true right now at T0.
+- Showrunner: transitions already past, future arcs and unrevealed secrets.
+Leave ### Stage empty if nothing is known to be true at T0.
 
 Rules:
 - `kind` is character, setting, location, faction, item or rule.
-- Copy every concrete detail the section states: age, species, role, appearance, voice, personality and disgust traits, magic abilities and their limits. No theme summaries.
-- Use only facts from the section. Do not invent.
-- Use the slug `world` for the primary opening setting.
+- Copy every concrete detail the section states. No theme summaries.
+- Use only facts from the section; the anchor only dates them. Do not invent.
+- Use the slug `world` for the primary setting at T0.
 - Reuse a known slug for the same entity.
-- Leave out later-phase events and reveals.
 If nothing qualifies, reply NONE.

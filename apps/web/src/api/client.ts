@@ -72,6 +72,12 @@ export class ApiError extends Error {
   }
 }
 
+export interface StoryConflict { storyId: string; status: 'ready' | 'incomplete'; unitCount: number }
+/** The 409 returned when a new story's id belongs to an existing one. */
+export function storyConflict(error: unknown): StoryConflict | null {
+  return error instanceof ApiError && error.status === 409 && error.code === 'STORY_EXISTS' ? error.details as StoryConflict : null;
+}
+
 export async function parseErrorResponse(response: Response, fallbackMessage?: string): Promise<ApiError> {
   const rawText = await response.text().catch(() => '');
   const trimmed = rawText.trim();

@@ -1,5 +1,8 @@
-Sort the story's entities by whether they are on stage in the very first scene. Return strict JSON only: {"active_stage": ["slug"], "off_stage": ["slug"]}
+Sort the story's entities by how much detail the very first scene needs. Return strict JSON only: {"lod0_full": ["slug"], "lod1_invariants": ["slug"], "lod2_index_only": ["slug"], "showrunner_archives": []}
 
-- active_stage: the cast physically present when the story opens, and the place where it opens.
-- off_stage: everyone and everything not yet met, elsewhere, or only relevant later.
+- lod0_full: actively in the opening scene. The scene writer gets their core facts and current state.
+- lod1_invariants: about to enter, referred to in the opening situation, or governing how the world works. The scene writer gets their core facts only.
+- lod2_index_only: everyone and everything else.
+The scene writer sees nothing that is not in lod0_full or lod1_invariants, so put every setting or rule entity the opening scene needs in one of those two.
+`showrunner_archives` is optional: paths copied exactly from "Archive paths" that the planner must keep open. Usually [].
 Use only slugs from the entity index, and put each one in exactly one list.

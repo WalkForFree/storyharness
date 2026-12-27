@@ -16,6 +16,7 @@ import {
   expandDesk,
   listMarkdownFiles,
   parseUnitMarkdown,
+  readRepoId,
   readTextNormalized,
   writeTextNormalized,
   type DeskItemSnapshot,
@@ -49,6 +50,8 @@ export interface Slot0WriterOptions {
   /** Directory outside the story repo where the standing set is persisted; in memory only when omitted. */
   stateDir?: string;
   storyId?: string;
+  /** The story's repo, used to reject a tape stamped by another one; otherwise learned from generateUnit. */
+  repoDir?: string;
   /** The set is struck before a turn that would take the tape past this many tokens. */
   compactionWarnTokens?: number;
   samplers?: Slot0Samplers;
@@ -62,6 +65,8 @@ export interface Slot0WriterOptions {
 }
 
 export interface Slot0StandingSet {
+  /** Identity of the repo this tape was written for. */
+  repoId?: string;
   setId: string;
   signature: string;
   messages: ChatMessage[];
@@ -237,6 +242,7 @@ export class Slot0Writer {
   private readonly compactionWarnTokens: number;
   private readonly defaultSamplers: Slot0Samplers;
   private readonly sets = new Map<string, Slot0StandingSet>();
+  private readonly repoDirs = new Map<string, string>();
 
   constructor(options: Slot0WriterOptions) {
     this.options = options;
@@ -259,22 +265,31 @@ export class Slot0Writer {
     return this.options.stateDir ? path.join(this.options.stateDir, `${storyId}.slot0.json`) : undefined;
   }
 
+  private repoId(storyId: string): string | undefined {
+    const repoDir = this.repoDirs.get(storyId) ?? this.options.repoDir;
+    return repoDir ? readRepoId(repoDir) : undefined;
+  }
+
   private loadSet(storyId: string): Slot0StandingSet {
+    const repoId = this.repoId(storyId);
+    const foreign = (candidate: Slot0StandingSet) => repoId !== undefined && candidate.repoId !== repoId;
     let set = this.sets.get(storyId);
-    if (set) return set;
+    if (set && !foreign(set)) return set;
+    set = undefined;
     const file = this.setFile(storyId);
     try {
       if (file && fs.existsSync(file)) {
         const saved = JSON.parse(readTextNormalized(file)) as Slot0StandingSet;
-        if (Array.isArray(saved.messages) && Array.isArray(saved.deskSnapshot)) set = saved;
+        if (Array.isArray(saved.messages) && Array.isArray(saved.deskSnapshot) && !foreign(saved)) set = saved;
       }
     } catch { /* a corrupt tape just opens a fresh set */ }
-    set ??= { setId: randomUUID(), signature: '', messages: [], deskSnapshot: [] };
+    set ??= { repoId, setId: randomUUID(), signature: '', messages: [], deskSnapshot: [] };
     this.sets.set(storyId, set);
     return set;
   }
 
-  private saveSet(storyId: string, set: Slot0StandingSet): void {
+  private saveSet(storyId: string, next: Slot0StandingSet): void {
+    const set = { ...next, repoId: this.repoId(storyId) ?? next.repoId };
     this.sets.set(storyId, set);
     const file = this.setFile(storyId);
     if (!file) return;
@@ -284,6 +299,11 @@ export class Slot0Writer {
 
   getStandingSet(storyId = this.options.storyId): Slot0StandingSet | undefined {
     return storyId ? this.loadSet(storyId) : undefined;
+  }
+
+  /** Replaces whatever is on file with an empty set stamped for this repo. */
+  anchorFreshSet(storyId: string, repoId: string): void {
+    this.saveSet(storyId, { repoId, setId: randomUUID(), signature: '', messages: [], deskSnapshot: [] });
   }
 
   /** Strikes the set: clears the tape and any uncommitted turn, and erases slot 0 (best effort). */
@@ -307,7 +327,7 @@ export class Slot0Writer {
     if (!opening && set.messages.length === 0) return false;
     const messages: ChatMessage[] = opening ? [{ role: 'system', content: source.systemMessage! }] : [...set.messages];
     messages.push({ role: 'user', content: source.userMessage }, { role: 'assistant', content: finalProse.trim() });
-    this.saveSet(storyId, { setId: set.setId, signature: source.signature, messages, deskSnapshot: source.deskSnapshot, lastUnitId: unitId });
+    this.saveSet(storyId, { repoId: set.repoId, setId: set.setId, signature: source.signature, messages, deskSnapshot: source.deskSnapshot, lastUnitId: unitId });
     return true;
   }
 
@@ -337,6 +357,7 @@ export class Slot0Writer {
 
   async generateUnit(input: GenerateUnitInput): Promise<GenerateUnitResult> {
     const storyId = this.options.storyId ?? path.basename(input.repoDir);
+    this.repoDirs.set(storyId, input.repoDir);
     const tastePath = path.join(input.repoDir, 'reader_taste.md');
     const readerTaste = fs.existsSync(tastePath)
       ? readTextNormalized(tastePath).trim()

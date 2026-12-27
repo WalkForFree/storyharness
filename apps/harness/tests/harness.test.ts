@@ -8,7 +8,7 @@ import {
   initStoryRepo,
   readTextNormalized,
   runGit,
-  writeTextNormalized,
+  writeTextNormalized, readRepoId
 } from '@story-harness/repo';
 import {
   CycleAEngine,
@@ -127,7 +127,7 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
       ingestionCount++;
       fs.mkdirSync(path.join(repoDir, 'archives', 'seed'), { recursive: true });
       writeTextNormalized(path.join(repoDir, 'archives', 'seed', 'INDEX.md'), '# Seed\n\nCanon fact.\n');
-      return { archiveDir: 'archives/seed', indexPath: 'archives/seed/INDEX.md', stepsUsed: 1, erasedSlot: null };
+      return { archiveDir: 'archives/seed', indexPath: 'archives/seed/INDEX.md', };
     };
     const service = new SessionZeroService({ client, scheduler, slot2Service: slot2, stateDir });
     const input = { premise: 'A harbor story.', seedArchive: { sourceName: 'seed', type: 'md' as const } };
@@ -146,7 +146,7 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
     writeTextNormalized(path.join(dir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#Invariants]]\n- [[entities/partial.md#main/Stage]]\n');
     writeTextNormalized(path.join(dir, 'author_intent.md'), '# Author Intent\n\nA continuing story.\n');
     const runtimePath = path.join(stateDir, `${path.basename(dir)}.json`);
-    writeTextNormalized(runtimePath, JSON.stringify({ ignition: { ingest_done: true, ingestCompleted: false, indexes_done: true, intent_done: true, authorIntent: '# Author Intent\n\nA continuing story.\n', bootstrap_done: true } }));
+    writeTextNormalized(runtimePath, JSON.stringify({ repoId: readRepoId(dir), ignition: { ingest_done: true, ingestCompleted: false, indexes_done: true, intent_done: true, authorIntent: '# Author Intent\n\nA continuing story.\n', bootstrap_done: true } }));
     const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
     const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
     const slot2 = new Slot2Service({ client, scheduler, stateDir });
@@ -156,7 +156,7 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
       expect(fs.existsSync(partialPath)).toBe(true);
       fs.mkdirSync(path.join(repoDir, 'archives', 'seed'), { recursive: true });
       writeTextNormalized(path.join(repoDir, 'archives', 'seed', 'INDEX.md'), '# Seed\n\nCanon retained.\n');
-      return { archiveDir: 'archives/seed', indexPath: 'archives/seed/INDEX.md', stepsUsed: 7, erasedSlot: null };
+      return { archiveDir: 'archives/seed', indexPath: 'archives/seed/INDEX.md', };
     };
     const service = new SessionZeroService({ client, scheduler, slot2Service: slot2, stateDir });
     await service.igniteStory(dir, { premise: 'A continuing story.', seedArchive: { sourceName: 'seed', type: 'md' }, ingestAction: 'continue', ingestCompleted: false, ingestMaxSteps: 40, gitAuthor: { name: 'Test Author', email: 'test@example.com' } });

@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LlamaClient, SlotScheduler } from '@story-harness/llm';
-import { initStoryRepo, lintRepo, loadDebts, parseUnitMarkdown, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
+import { initStoryRepo, lintRepo, loadDebts, parseUnitMarkdown, readRepoId, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { SessionZeroService, Slot2Service } from '../src/index.ts';
-import { renderGenesisUnit, selectEntitySections } from '../src/genesisSeeding.ts';
+import { listAllArchiveSections, renderGenesisUnit } from '../src/genesisSeeding.ts';
 import { loadPrompt } from '../src/prompts.ts';
 import { entityBlock, startMockCycleServer } from './mockCycleServer.ts';
 
@@ -29,19 +29,25 @@ const BIBLE = ['# Bible', '## Introduction', ...Array(40).fill('intro'), '## Cha
   '## Timeline', ...Array(40).fill('when'), '## Theme', 'mood'].join('\n') + '\n';
 const seed = { sourceName: 'b', type: 'md' as const, bibleText: BIBLE };
 
-it('selects cast sections and always the timeline, which comes last', () => {
-  const sections = ['Timeline', 'Introduction', 'Characters', 'Theme'].map((heading) => ({ heading, path: heading }));
-  expect(selectEntitySections(sections).map((s) => s.heading)).toEqual(['Characters', 'Timeline']);
-  const named = ['Elena', 'World Rules', 'Theme'].map((heading) => ({ heading, path: heading }));
-  expect(selectEntitySections(named).map((s) => s.heading)).toEqual(['Elena', 'World Rules']);
+it('lists every section in document order, including short files beside split ones', async () => {
+  const { dir, slot2Service } = setup();
+  const source = path.join(dir, 'src_bible');
+  fs.mkdirSync(source);
+  writeTextNormalized(path.join(source, 'a_cast.md'), '# Cast\nMara.\n');
+  writeTextNormalized(path.join(source, 'b_world.md'), `## Timeline\n${'when\n'.repeat(120)}## Theme\nmood\n`);
+  await slot2Service.ingestArchive(dir, { sourceName: 'b', type: 'md', sourcePathOrUrl: source });
+  expect(listAllArchiveSections(dir).map((s) => s.path.replace('archives/b/', ''))).toEqual([
+    'a_cast.md', 'sections/001_timeline.md', 'sections/002_theme.md',
+  ]);
 });
 
 it('forces source: to the preloaded section, merges repeats and keeps the prompt entity-only', async () => {
   const { dir, slot2Service } = setup();
   mock.genesis.entities = (user) => entityBlock('mara', 'character', user.includes('when') ? 'From the timeline.' : 'From the cast.');
   await slot2Service.ingestArchive(dir, seed);
+  await slot2Service.seedArchiveEntities(dir);
   const mara = read(dir, 'entities/mara.md');
-  expect(mara).toContain('source: "[[archives/b/sections/003_characters.md]]"');
+  expect(mara).toContain('source: "[[archives/b/sections/001_b_introduction.md]]"');
   expect(mara).not.toContain('archives/wrong');
   expect(mara).toContain('- From the cast.\n- From the timeline.');
   expect(lintRepo(dir).errors).toEqual([]);
@@ -71,7 +77,10 @@ it('serialises threads, renders desks deterministically and writes unit_00', asy
     ],
     extracted_reader_taste: 'Present tense.',
   });
-  mock.genesis.desks = () => JSON.stringify({ active_stage: ['mara'], off_stage: ['ghost'] });
+  mock.genesis.desks = () => JSON.stringify({
+    lod0_full: ['mara'], lod1_invariants: ['mara', 'world', 'nobody'], lod2_index_only: ['ghost'],
+    showrunner_archives: ['archives/b/sections/004_timeline.md', 'archives/b/missing.md', '../secret.md'],
+  });
   mock.enqueueChat(2, { content: '# Author Intent\n\n## Starting Phase\nMara boards the last ferry. The pier is closed.\n\n## Later\nSECRET.' });
 
   await sessionZero.igniteStory(dir, { premise: 'A ferry.', seedArchive: seed });
@@ -86,10 +95,11 @@ it('serialises threads, renders desks deterministically and writes unit_00', asy
     expect(showrunner).toContain(`[[entities/${slug}.md#Invariants]]`);
     expect(showrunner).toContain(`[[entities/${slug}.md#main/Showrunner]]`);
   }
-  for (const link of ['debts.yaml#ferry_bond', 'archives/b/INDEX.md', 'archives/b/sections/004_timeline.md']) {
+  for (const link of ['debts.yaml#ferry_bond', 'archives/b/sections/004_timeline.md']) {
     expect(showrunner).toContain(`[[${link}]]`);
   }
-  expect(read(dir, 'desk_stage.md')).toBe('# Desk: Stage\n\n- [[entities/mara.md#Invariants]]\n- [[entities/mara.md#main/Stage]]\n- [[entities/world.md#Invariants]]\n- [[entities/world.md#main/Stage]]\n');
+  for (const link of ['archives/b/INDEX.md', 'missing.md', 'secret.md']) expect(showrunner).not.toContain(link);
+  expect(read(dir, 'desk_stage.md')).toBe('# Desk: Stage\n\n- [[entities/mara.md#Invariants]]\n- [[entities/mara.md#main/Stage]]\n- [[entities/world.md#Invariants]]\n');
   const unit = parseUnitMarkdown('unit_00.md', read(dir, 'units/unit_00.md'));
   expect(unit.frontmatter).toMatchObject({ strand: 'main', meaning: 'Story opens: Mara boards the last ferry.' });
   expect(unit.body).not.toContain('SECRET');
@@ -116,3 +126,58 @@ it('warns, without blocking, when a unit carries entity headings', () => {
   expect(result.ok).toBe(true);
   expect(result.warnings.map((w) => w.code)).toContain('UNIT_ENTITY_HEADING');
 });
+
+it('conditions seeding on T0, anchors fresh sessions after the commit and wipes orphaned state', async () => {
+  const { dir } = setup();
+  fs.rmSync(dir, { recursive: true, force: true });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'genesis-state-'));
+  dirs.push(stateDir);
+  const id = path.basename(dir);
+  const stateFile = path.join(stateDir, `${id}.json`);
+  writeTextNormalized(stateFile, JSON.stringify({ repoId: 'gone', slot1Messages: ['STALE'], ignition: { intent_done: true, bootstrap_done: true } }));
+  const client = new LlamaClient({ baseUrl: mock.baseUrl });
+  const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+  const sessionZero = new SessionZeroService({ client, scheduler, slot2Service: new Slot2Service({ client, scheduler }), stateDir });
+  const seen: Record<string, string> = {};
+  mock.genesis.entities = (user) => { seen.entities = user; return [entityBlock('mara'), entityBlock('ghost')].join('\n'); };
+  mock.genesis.threads = (user) => { seen.threads = user; return JSON.stringify({ debts: [], extracted_reader_taste: '' }); };
+  mock.genesis.desks = () => JSON.stringify({ lod0_full: ['mara'], lod1_invariants: [], lod2_index_only: [] });
+  mock.enqueueChat(2, { content: '# Author Intent\n\n## T0\n### Established Prior State\n\nThe pier burned.\n### Active Right Now\n\nMara boards the ferry.\n\n## Premise\nOUTSIDE_ANCHOR' });
+
+  await sessionZero.igniteStory(dir, { premise: 'A ferry.', gitAuthor: { name: 'T', email: 't@example.test' } });
+
+  expect(seen.entities).toContain('T0 anchor:\n## T0');
+  expect(seen.entities!.slice(0, seen.entities!.indexOf('SOURCE:'))).not.toContain('OUTSIDE_ANCHOR');
+  expect(seen.threads).toContain('Mara boards the ferry.');
+  expect(seen.threads).toContain('# Entity Index');
+  expect(read(dir, 'desk_stage.md')).not.toContain('ghost');
+  expect(read(dir, 'units/unit_00.md')).toContain('Story opens: Mara boards the ferry.');
+  const state = JSON.parse(readTextNormalized(stateFile));
+  const repoId = readRepoId(dir)!;
+  expect(state.repoId).toBe(repoId);
+  expect(state.slot1Messages).toHaveLength(3);
+  expect(state.checkpoints.unit_00).toBeDefined();
+  expect(JSON.parse(readTextNormalized(path.join(stateDir, `${id}.slot0.json`)))).toMatchObject({ repoId, messages: [] });
+}, 20000);
+
+it('resumes paused entity seeding without repeating intent or finished sections', async () => {
+  const { dir, slot2Service } = setup();
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'genesis-state-'));
+  dirs.push(stateDir);
+  const client = new LlamaClient({ baseUrl: mock.baseUrl });
+  const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+  const sessionZero = new SessionZeroService({ client, scheduler, slot2Service, stateDir });
+  let calls = 0;
+  // Sections that yield nothing must still count as done.
+  mock.genesis.entities = () => { calls++; return 'NONE'; };
+  mock.enqueueChat(2, { content: '# Author Intent\n\nMara waits.' });
+  await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: seed, ingestMaxSteps: 1 })).rejects.toThrow('maxSteps (1)');
+  expect(calls).toBe(1);
+  const total = listAllArchiveSections(dir).length;
+  mock.genesis.entities = (user) => { calls++; return user.includes('(none: omit') ? entityBlock('mara') : 'NONE'; };
+  // The server's resume can rename the source; the chunked archive must not be duplicated.
+  await sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: { ...seed, sourceName: 'story_bible' }, ingestAction: 'continue', ingestCompleted: false, ingestMaxSteps: total });
+  expect(fs.readdirSync(path.join(dir, 'archives'))).toEqual(['b']);
+  // Each section once, then the author_intent.md fallback.
+  expect(calls).toBe(total + 1);
+}, 20000);

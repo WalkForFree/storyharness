@@ -3,8 +3,8 @@ import path from 'node:path';
 import YAML from 'yaml';
 import { z, ZodError } from 'zod';
 import { LlamaClient, LlamaError, runtimeContextLimit, Slot2LimitError, SlotScheduler, type LlamaTelemetryEvent } from '@story-harness/llm';
-import { expandDesk, listMarkdownFiles, loadDebts, loadEntities, loadUnits, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
-import { deriveContextBudgets, NarrativeProfileSchema, resolveThinkingBudget, TurnRequestSchema, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
+import { expandDesk, listMarkdownFiles, loadDebts, loadEntities, loadUnits, readRepoId, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
+import { deriveContextBudgets, NarrativeProfileSchema, resolveThinkingBudget, TurnRequestSchema, type DerivedContextBudgets, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
 import { CycleAEngine } from './cycleAEngine.ts';
 import { CycleBEngine } from './cycleBEngine.ts';
 import { StoryEventHub } from './eventHub.ts';
@@ -26,7 +26,7 @@ import { Slot1Session } from './slot1Session.ts';
 import { Slot2Service } from './slot2Service.ts';
 import { SteeringService } from './steeringService.ts';
 import { readArchiveIndex, readStoryFile, searchStory, StoryFileError } from './storyFiles.ts';
-import { StoryManager } from './storyManager.ts';
+import { reconcileStoryState, StoryManager, wipeStoryState } from './storyManager.ts';
 import { createTraceLogger } from './traceLogger.ts';
 import type { ModelProfile, NarrativeProfile } from '@story-harness/shared';
 
@@ -114,7 +114,7 @@ export interface HarnessServerOptions {
   profilesDir?: string;
   activeProfileFile?: string;
 }
-interface StoryRuntime { id: string; repoDir: string; modelProfile: ModelProfile; slot0: Slot0Writer; slot1: Slot1Session; slot2: Slot2Service; cycleA: CycleAEngine; cycleB: CycleBEngine; freehand?: FreehandEngine; steering: SteeringService; busy: Promise<unknown> | null; controllers: Set<AbortController>; activeRuns: Set<Promise<unknown>>; brainstorm: import('@story-harness/llm').ChatMessage[]; consulting?: Promise<unknown>; }
+interface StoryRuntime { id: string; repoDir: string; repoId: string | undefined; modelProfile: ModelProfile; slot0: Slot0Writer; slot1: Slot1Session; slot2: Slot2Service; cycleA: CycleAEngine; cycleB: CycleBEngine; freehand?: FreehandEngine; steering: SteeringService; busy: Promise<unknown> | null; controllers: Set<AbortController>; activeRuns: Set<Promise<unknown>>; brainstorm: import('@story-harness/llm').ChatMessage[]; consulting?: Promise<unknown>; }
 
 interface StructuredErrorInfo {
   status: number;
@@ -134,11 +134,13 @@ interface StructuredErrorInfo {
 class HarnessHttpError extends Error {
   readonly status: number;
   readonly code: string;
-  constructor(status: number, code: string, message: string) {
+  readonly details?: unknown;
+  constructor(status: number, code: string, message: string, details?: unknown) {
     super(message);
     this.name = 'HarnessHttpError';
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -165,7 +167,7 @@ function classifyError(error: unknown): StructuredErrorInfo {
     return { status: error.status, code: error.status === 404 ? 'NOT_FOUND' : 'VALIDATION_ERROR', message: error.message, phase };
   }
   if (error instanceof HarnessHttpError) {
-    return { status: error.status, code: error.code, message: error.message, phase };
+    return { status: error.status, code: error.code, message: error.message, phase, details: error.details };
   }
   if (error instanceof Slot2LimitError) {
     return {
@@ -278,6 +280,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     compactionWarnRatio: profile.ratios.compaction_warn_ratio,
     maxSteps: profile.safety.safety_max_steps,
     ...deriveStoryEngineOptions(profile).slot2,
+    slot1: deriveStoryEngineOptions(profile).slot1,
   });
   let sessionZero = createSessionZero(modelProfile);
   const stories = new Map<string, StoryRuntime>();
@@ -285,13 +288,55 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
   const activeIgnitions = new Map<string, { controller: AbortController; done: Promise<unknown> }>();
   const hub = new StoryEventHub(keepaliveMs);
   const safeId = (s: string) => /^[a-zA-Z0-9_-]+$/.test(s) ? s : null;
-  const loadStory = (id: string): StoryRuntime => {
-    const existing = stories.get(id); if (existing) return existing;
+  /** Ids being wiped or ignited outside activeIgnitions, so requests cannot overlap them. */
+  const claimed = new Set<string>();
+  /** Ids whose story is being deleted: its engines must not take on new work. */
+  const removing = new Set<string>();
+  /** Unloads a story and waits for its work to stop, so nothing writes to it afterwards. */
+  const retireStory = async (id: string) => {
+    const runtime = stories.get(id);
+    if (!runtime) return;
+    for (const controller of runtime.controllers) controller.abort();
+    await Promise.allSettled([...runtime.activeRuns]);
+    await Promise.allSettled([runtime.slot1.preemptBackgroundAndWait(), runtime.cycleA.waitForCommit(), runtime.cycleB.waitForCommit()]);
+    stories.delete(id);
+  };
+  const removeStory = async (id: string) => {
+    removing.add(id);
+    try {
+      await retireStory(id);
+      fs.rmSync(manager.storyDir(id), { recursive: true, force: true });
+      wipeStoryState(stateDir, id);
+    } finally {
+      removing.delete(id);
+    }
+  };
+  const tagged = (repoDir: string) => fs.existsSync(repoDir) && runGit(repoDir, ['tag', '--list', 'unit_00']).stdout.trim().length > 0;
+  /** Removes a cancelled ignition that never reached its genesis commit. */
+  const discardUncommitted = (id: string) => {
     const repoDir = manager.storyDir(id);
-    if (!manager.exists(id)) throw new HarnessHttpError(404, 'NOT_FOUND', `Story ${id} was not found.`);
+    if (!fs.existsSync(repoDir) || tagged(repoDir)) return;
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    wipeStoryState(stateDir, id);
+  };
+  const loadStory = (id: string): StoryRuntime => {
+    const repoDir = manager.storyDir(id);
+    if (removing.has(id)) throw new HarnessHttpError(409, 'CONFLICT', `Story ${id} is being deleted.`);
+    const existing = stories.get(id);
+    if (existing) {
+      if (manager.exists(id) && readRepoId(repoDir) === existing.repoId) return existing;
+      // The repo was deleted or replaced on disk underneath the loaded engines.
+      for (const controller of existing.controllers) controller.abort();
+      stories.delete(id);
+    }
+    if (!manager.exists(id)) {
+      wipeStoryState(stateDir, id);
+      throw new HarnessHttpError(404, 'NOT_FOUND', `Story ${id} was not found.`);
+    }
+    reconcileStoryState(stateDir, id, repoDir);
     const engineOptions = deriveStoryEngineOptions(modelProfile);
     const slot2 = new Slot2Service({ client, scheduler, stateDir, compactionWarnRatio: modelProfile.ratios.compaction_warn_ratio, fallbackNCtx: modelProfile.safety.fallback_n_ctx, ...engineOptions.slot2 });
-    const slot0 = new Slot0Writer({ client, scheduler, stateDir, storyId: id, ...engineOptions.slot0 });
+    const slot0 = new Slot0Writer({ client, scheduler, stateDir, storyId: id, repoDir, ...engineOptions.slot0 });
     const slot1 = new Slot1Session({
       client,
       scheduler,
@@ -307,11 +352,17 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
         ? new FreehandEngine({ client, scheduler, repoDir, stateDir, storyId: id, profile: modelProfile })
         : undefined;
     cycleA.setExternalBarrier(() => cycleB.waitForCommit());
-    const runtime: StoryRuntime = { id, repoDir, modelProfile, slot0, slot1, slot2, cycleA, cycleB, freehand, steering: undefined as never, busy: null, controllers: new Set(), activeRuns: new Set(), brainstorm: [] };
+    const runtime: StoryRuntime = { id, repoDir, repoId: readRepoId(repoDir), modelProfile, slot0, slot1, slot2, cycleA, cycleB, freehand, steering: undefined as never, busy: null, controllers: new Set(), activeRuns: new Set(), brainstorm: [] };
     runtime.steering = new SteeringService({ repoDir, slot0, slot1, slot2, cycleA, cycleB, abortStory: () => { for (const c of runtime.controllers) c.abort(); }, waitForActive: async () => { await Promise.allSettled([...runtime.activeRuns]); } });
     stories.set(id, runtime); return runtime;
   };
   const response = (body: unknown, status = 200) => Response.json(body, { status, headers: corsHeaders });
+  const deskBudgets = async (profile: ModelProfile) => {
+    const props = await client.fetchProps(profile.safety.fallback_n_ctx, AbortSignal.timeout(5_000));
+    // The fallback reports one slot, which would overstate split-slot budgets.
+    const slots = props.source === 'props' ? props.totalSlots : profile.execution_mode === 'freehand_single' ? 1 : 3;
+    return deriveContextBudgets(profile, props.nCtx, slots);
+  };
   return Bun.serve({ port: opts.port ?? 0, hostname: opts.hostname ?? '127.0.0.1', idleTimeout: 255, fetch: async (req, server) => {
     const url = new URL(req.url); const parts = url.pathname.split('/').filter(Boolean);
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
@@ -375,6 +426,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
         const ids = manager.list().map((story) => story.id);
         const summaries: StorySummary[] = ids.map((id) => {
           const dir = manager.storyDir(id);
+          if (!activeIgnitions.has(id) && !claimed.has(id)) reconcileStoryState(stateDir, id, dir);
           const metadataFile = path.join(stateDir, id, 'genesis_state.json');
           let metadata: Record<string, unknown> = {};
           try { metadata = JSON.parse(readTextNormalized(metadataFile)) as Record<string, unknown>; } catch { /* first run or committed story */ }
@@ -389,20 +441,49 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
         return response({ stories: ids, summaries });
       }
       if (url.pathname === '/api/stories' && req.method === 'POST') {
-        const body = await req.json() as { id?: string; premise?: string; pitch?: string; narrative_profile?: unknown; bibleText?: string; resume?: boolean; archivePaths?: string[]; biblePath?: string; seedArchive?: Parameters<SessionZeroService['igniteStory']>[1]['seedArchive']; ingestAction?: unknown; extraSteps?: unknown; readerTaste?: unknown; narrativeProfile?: unknown };
+        const body = await req.json() as { id?: string; premise?: string; pitch?: string; narrative_profile?: unknown; bibleText?: string; resume?: boolean; archivePaths?: string[]; biblePath?: string; seedArchive?: Parameters<SessionZeroService['igniteStory']>[1]['seedArchive']; ingestAction?: unknown; extraSteps?: unknown; readerTaste?: unknown; narrativeProfile?: unknown; onConflict?: unknown };
         if (body.readerTaste !== undefined && typeof body.readerTaste !== 'string') return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'readerTaste must be a string.' }), 400);
         if (body.ingestAction !== undefined && body.ingestAction !== 'continue' && body.ingestAction !== 'skip') return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'ingestAction must be continue or skip.' }), 400);
         if (body.extraSteps !== undefined && (typeof body.extraSteps !== 'number' || !Number.isFinite(body.extraSteps) || !Number.isInteger(body.extraSteps) || body.extraSteps <= 0)) return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'extraSteps must be a finite positive integer.' }), 400);
+        if (body.onConflict !== undefined && body.onConflict !== 'replace') return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'onConflict must be replace.' }), 400);
+        if (body.onConflict === 'replace' && body.resume === true) return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'onConflict cannot be combined with resume.' }), 400);
         const ingestAction = body.ingestAction as 'continue' | 'skip' | undefined;
         const extraSteps = ingestAction === 'continue' ? Math.max(5, Math.min(100, typeof body.extraSteps === 'number' ? body.extraSteps : 25)) : undefined;
         const ingestMaxSteps = extraSteps === undefined ? undefined : modelProfile.safety.safety_max_steps + extraSteps;
         const id = safeId(body.id ?? `story_${Date.now()}`); if (!id) return response(errorBody({ status: 400, code: 'INVALID_ID', message: 'Invalid story id.' }), 400);
         const repoDir = manager.storyDir(id);
-        if (activeIgnitions.has(id)) return response(errorBody({ status: 409, code: 'CONFLICT', message: 'Story setup is already running.' }), 409);
+        if (activeIgnitions.has(id) || claimed.has(id)) return response(errorBody({ status: 409, code: 'CONFLICT', message: 'Story setup is already running.' }), 409);
         const draftDir = path.resolve(stateDir, id);
         if (!draftDir.startsWith(`${stateDir}${path.sep}`)) return response(errorBody({ status: 400, code: 'INVALID_ID', message: 'Invalid story id.' }), 400);
         const genesisFile = path.join(draftDir, 'genesis_state.json');
         const resume = body.resume === true;
+        const replace = body.onConflict === 'replace';
+        if (!resume && !replace && fs.existsSync(repoDir)) {
+          const committed = tagged(repoDir);
+          throw new HarnessHttpError(409, 'STORY_EXISTS', `A story with id "${id}" already exists. Choose a different id, or send onConflict: 'replace' to permanently delete it first.`, {
+            storyId: id,
+            status: committed ? 'ready' : 'incomplete',
+            unitCount: listMarkdownFiles(path.join(repoDir, 'units'), new Set(['TIMELINE.md'])).length,
+            options: ['rename', 'replace'],
+          });
+        }
+        if (replace) {
+          // Reject a request that cannot ignite before anything is deleted.
+          resolveGenesisProfile(profilesDir, undefined, body.narrative_profile, body.narrativeProfile);
+          const source = body.seedArchive?.sourcePathOrUrl ?? body.biblePath;
+          const inlineBible = body.seedArchive?.bibleText ?? body.bibleText;
+          if (!(body.premise ?? body.pitch)?.trim() && !body.seedArchive && !body.archivePaths?.length) throw new HarnessHttpError(400, 'VALIDATION_ERROR', 'Replacing a story requires a premise or a seed archive.');
+          if (body.seedArchive && !inlineBible && source && !/^https?:\/\//i.test(source) && !fs.existsSync(source)) throw new HarnessHttpError(400, 'VALIDATION_ERROR', `Seed path not found: ${source}`);
+          claimed.add(id);
+          try {
+            await removeStory(id);
+          } finally {
+            claimed.delete(id);
+          }
+        }
+        // Before reading any saved draft: it must belong to the repo on disk, if there is one.
+        reconcileStoryState(stateDir, id, repoDir);
+        if (resume && !fs.existsSync(repoDir) && !body.premise && !body.pitch && !body.seedArchive) throw new HarnessHttpError(404, 'NOT_FOUND', `Story ${id} has no setup to resume.`);
         let saved: Record<string, unknown> = {};
         try { saved = JSON.parse(readTextNormalized(genesisFile)) as Record<string, unknown>; } catch { /* no metadata yet */ }
         const premise = body.premise ?? body.pitch ?? (resume && typeof saved.premise === 'string' ? saved.premise : '');
@@ -410,15 +491,6 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
         if (resume && !seedArchive && typeof saved.bibleTempPath === 'string' && fs.existsSync(saved.bibleTempPath)) seedArchive = { sourcePathOrUrl: typeof saved.biblePath === 'string' ? saved.biblePath : undefined, sourceName: 'story_bible', type: 'md', bibleText: readTextNormalized(saved.bibleTempPath) };
         if (resume && !seedArchive && typeof saved.biblePath === 'string') seedArchive = { sourcePathOrUrl: saved.biblePath, sourceName: 'story_bible', type: 'md', bibleText: undefined };
         if (resume && !seedArchive && Array.isArray(saved.archivePaths) && typeof saved.archivePaths[0] === 'string') seedArchive = { sourcePathOrUrl: saved.archivePaths[0], sourceName: 'story_archive', type: 'local', bibleText: undefined };
-        if (!resume && fs.existsSync(repoDir)) {
-          const runtimePath = path.join(stateDir, `${id}.json`);
-          let resumableIgnition = false;
-          try {
-            const runtimeState = JSON.parse(readTextNormalized(runtimePath)) as { ignition?: Record<string, unknown> };
-            resumableIgnition = !!runtimeState.ignition && runGit(repoDir, ['tag', '--list', 'unit_00']).stdout.trim().length === 0;
-          } catch { /* no recoverable ignition checkpoint */ }
-          if (!resumableIgnition) return response(errorBody({ status: 409, code: 'CONFLICT', message: 'Story already exists.' }), 409);
-        }
         const profile = resolveGenesisProfile(profilesDir, resume ? saved.narrative_profile : undefined, body.narrative_profile, body.narrativeProfile);
         const readerTaste = typeof body.readerTaste === 'string' ? body.readerTaste : resume && typeof saved.readerTaste === 'string' ? saved.readerTaste : undefined;
         // initStoryRepo never overwrites an existing profile, so a resumed draft is updated here.
@@ -445,7 +517,10 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
           const callbacks = {
             onPhase: (phase: 'splitting_bible' | 'ingesting_canon' | 'refreshing_indexes' | 'synthesizing_intent' | 'committing_genesis') => {
               const freehandStep: GenesisStep = phase === 'committing_genesis' ? 'unit_00' : 'intent';
-              const step: GenesisStep = modelProfile.execution_mode !== 'freehand_single' && (phase === 'splitting_bible' || phase === 'ingesting_canon' || phase === 'refreshing_indexes') ? 'archives' : freehandStep;
+              const step: GenesisStep = modelProfile.execution_mode === 'freehand_single' ? freehandStep
+                : phase === 'splitting_bible' ? 'archives'
+                : phase === 'ingesting_canon' || phase === 'refreshing_indexes' ? 'entities'
+                : freehandStep;
               saved = { ...saved, lastPhase: phase, lastError: undefined, lastCode: undefined, updatedAt: new Date().toISOString() };
               writeTextNormalized(genesisFile, JSON.stringify(saved, null, 2) + '\n');
               emit('phase', { phase, label: labels[phase] ?? phase, step, status: 'running' });
@@ -470,9 +545,9 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
               });
         };
         const publish = (event: string, data: unknown) => hub.publish(id, event, data);
-        const publishReady = (commitHash: string) => {
+        const publishReady = async (commitHash: string) => {
           if (hub.subscriberCount(id) === 0) return;
-          publish('ready', { storyId: id, state: stateSnapshot(repoDir), commitHash, step: 'unit_00', status: 'done' });
+          publish('ready', { storyId: id, state: stateSnapshot(repoDir, await deskBudgets(modelProfile)), commitHash, step: 'unit_00', status: 'done' });
           hub.stateChanged(id, 'created');
         };
         const streaming = req.headers.get('accept')?.includes('text/event-stream') || url.searchParams.get('stream') === '1';
@@ -501,9 +576,10 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
               const endRun = hub.beginRun(id);
               try {
                 const result = await igniteStory(emit, signal, keepDraft);
+                stories.delete(id);
                 loadStory(id);
                 fs.rmSync(genesisFile, { force: true }); fs.rmSync(bibleTempPath, { force: true });
-                emit('ready', { storyId: id, state: stateSnapshot(repoDir), commitHash: result.commitHash, step: 'unit_00', status: 'done' });
+                emit('ready', { storyId: id, state: stateSnapshot(repoDir, await deskBudgets(modelProfile)), commitHash: result.commitHash, step: 'unit_00', status: 'done' });
                 hub.stateChanged(id, 'created');
               } catch (error) {
                 const info = classifyError(error);
@@ -518,26 +594,29 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
                 stopKeepalive();
                 closed = true;
                 if (activeIgnitions.get(id)?.controller === controller) activeIgnitions.delete(id);
-                if (clientCancelled && !keepDraft && fs.existsSync(repoDir) && runGit(repoDir, ['tag', '--list', 'unit_00']).stdout.trim() === '') { fs.rmSync(repoDir, { recursive: true, force: true }); fs.rmSync(draftDir, { recursive: true, force: true }); }
+                if (clientCancelled && !keepDraft) discardUncommitted(id);
                 try { sink.close(); } catch { /* the client may have cancelled the stream */ }
               }
             })();
             activeIgnitions.set(id, { controller, done: task });
             void task.catch(() => undefined);
-          }, cancel() { closed = true; stopKeepalive(); clientCancelled = true; controller.abort(new DOMException('Client cancelled ignition', 'AbortError')); if (!keepDraft && fs.existsSync(repoDir) && runGit(repoDir, ['tag', '--list', 'unit_00']).stdout.trim() === '') { fs.rmSync(repoDir, { recursive: true, force: true }); fs.rmSync(draftDir, { recursive: true, force: true }); } } });
+          }, cancel() { closed = true; stopKeepalive(); clientCancelled = true; controller.abort(new DOMException('Client cancelled ignition', 'AbortError')); if (!keepDraft) discardUncommitted(id); } });
           return new Response(stream, { headers: { ...corsHeaders, 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' } });
         }
         const endRun = hub.beginRun(id);
+        claimed.add(id);
         try {
           const result = await igniteStory(publish);
           fs.rmSync(genesisFile, { force: true }); fs.rmSync(bibleTempPath, { force: true });
+          stories.delete(id);
           loadStory(id);
-          publishReady(result.commitHash);
+          await publishReady(result.commitHash);
         } catch (error) {
           persistLimitFailure(error);
           publish('error', { ...errorBody(classifyError(error)).error, step: activeStep, status: 'failed' });
           throw error;
         } finally {
+          claimed.delete(id);
           endRun();
         }
         return response({ id, repoDir }, 201);
@@ -552,8 +631,8 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
         const active = activeIgnitions.get(id);
         if (active) { active.controller.abort(new DOMException('Draft discarded', 'AbortError')); await active.done.catch(() => undefined); }
         if (runGit(repoDir, ['tag', '--list', 'unit_00']).stdout.trim() && url.searchParams.get('force') !== '1') return response(errorBody({ status: 409, code: 'CONFLICT', message: 'Committed stories require force=1 to delete.' }), 409);
-        fs.rmSync(repoDir, { recursive: true, force: true }); fs.rmSync(path.resolve(stateDir, id), { recursive: true, force: true }); fs.rmSync(path.join(stateDir, `${id}.json`), { force: true }); fs.rmSync(path.join(stateDir, `${id}.slot0.json`), { force: true });
-        stories.delete(id); hub.closeStory(id); return response({ ok: true, id });
+        await removeStory(id);
+        hub.closeStory(id); return response({ ok: true, id });
       }
       // Deliberately before loadStory: a client may subscribe first, then create the story.
       if (rest.length === 1 && rest[0] === 'events' && req.method === 'GET') return hub.subscribe(id, req.signal, corsHeaders);
@@ -569,7 +648,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
         return response(rest[0] === 'files' ? readStoryFile(repoDir, url.searchParams) : await searchStory(repoDir, url.searchParams));
       }
       const story = loadStory(id);
-      if (rest[0] === 'state' && req.method === 'GET') return response({ ...stateSnapshot(story.repoDir), execution_mode: story.modelProfile.execution_mode, model_profile_name: story.modelProfile.name, recovery: readStoryRecoveryState(id, story.repoDir, stateDir, story.modelProfile.execution_mode) });
+      if (rest[0] === 'state' && req.method === 'GET') return response({ ...stateSnapshot(story.repoDir, await deskBudgets(story.modelProfile)), execution_mode: story.modelProfile.execution_mode, model_profile_name: story.modelProfile.name, recovery: readStoryRecoveryState(id, story.repoDir, stateDir, story.modelProfile.execution_mode) });
       if (rest[0] === 'profile' && req.method === 'PATCH') {
         const incoming = await req.json() as Record<string, unknown>; const profilePath = path.join(story.repoDir, 'narrative_profile.yaml');
         const current = YAML.parse(readTextNormalized(profilePath)) ?? {}; const updated = NarrativeProfileSchema.parse({ ...current, ...incoming });
@@ -658,10 +737,10 @@ export function readStoryRecoveryState(storyId: string, repoDir: string, stateDi
 
 const corsHeaders = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type' };
 function fileResponse(file: string): Response { return fs.existsSync(file) ? new Response(readTextNormalized(file), { headers: { ...corsHeaders, 'Content-Type': 'text/markdown; charset=utf-8' } }) : Response.json(errorBody({ status: 404, code: 'NOT_FOUND', message: 'Not found.' }), { status: 404, headers: corsHeaders }); }
-function stateSnapshot(repoDir: string): Record<string, unknown> {
+function stateSnapshot(repoDir: string, budgets: DerivedContextBudgets): Record<string, unknown> {
   const profileFile = path.join(repoDir, 'narrative_profile.yaml'); const taste = path.join(repoDir, 'reader_taste.md'); const compass = path.join(repoDir, 'macro_compass.md'); const showrunner = path.join(repoDir, 'desk_showrunner.md'); const stage = path.join(repoDir, 'desk_stage.md'); const events = path.join(repoDir, 'turn_events.json');
-  const showrunnerExpanded = expandDesk(repoDir, 'desk_showrunner.md', 3500);
-  const stageExpanded = expandDesk(repoDir, 'desk_stage.md', 800);
+  const showrunnerExpanded = expandDesk(repoDir, 'desk_showrunner.md', budgets.deskShowrunnerTokens);
+  const stageExpanded = expandDesk(repoDir, 'desk_stage.md', budgets.deskStageTokens);
   const units = loadUnits(repoDir).units;
   const staged = loadUnits(repoDir, 'staged').units;
   const unitMeta: Record<string, { chapter_title?: string }> = {};

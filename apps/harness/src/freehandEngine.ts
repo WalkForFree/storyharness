@@ -29,6 +29,7 @@ import {
   type ModelProfile,
   type NarrativeProfile,
 } from '@story-harness/shared';
+import { reconcileStoryState } from './storyManager.ts';
 import { writeReaderTaste } from './genesisSeeding.ts';
 import { formatInboundContext } from './inboundFormatter.ts';
 import { loadPrompt } from './prompts.ts';
@@ -283,6 +284,7 @@ export class FreehandEngine {
 
   async igniteStory(input: FreehandGenesisInput): Promise<{ repoDir: string; unitId: string; tag: string; commitHash: string; authorIntent: string }> {
     initStoryRepo(this.opts.repoDir, { profile: input.narrativeProfile });
+    reconcileStoryState(this.opts.stateDir, this.opts.storyId, this.opts.repoDir);
     input.onCheckpoint?.('repo', 'done');
     if (input.readerTaste?.trim()) writeReaderTaste(this.opts.repoDir, input.readerTaste);
     input.onCheckpoint?.('archives', 'skipped', 'FreeHand genesis does not run a separate archive ingestion checkpoint.');

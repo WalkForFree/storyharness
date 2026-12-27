@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { AlertCircle, ArrowLeft, ArrowRight, BookOpen, Check, Circle, Loader2, LoaderCircle, MessageCircle, Sparkles, X } from 'lucide-react';
 import { NARRATIVE_PROFILE_PRESETS, type NarrativeProfilePreset } from '@story-harness/shared';
-import { api } from '../api/client';
+import { api, storyConflict, type StoryConflict } from '../api/client';
 import type { GenesisSseError, SseFrame } from '../api/sse';
 import type { StorySummary } from '../api/client';
 import { useWorkspace } from '../store';
@@ -27,6 +27,7 @@ export interface GenesisData {
   saveInputs?: boolean;
   ingestAction?: 'continue' | 'skip';
   extraSteps?: number;
+  onConflict?: 'replace';
 }
 
 const DEFAULT_PRESET = NARRATIVE_PROFILE_PRESETS[0]!;
@@ -48,8 +49,8 @@ const initial: GenesisData = {
   seedType: 'md',
 };
 
-const STEP_KEYS = ['splitting_bible', 'ingesting_canon', 'synthesizing_intent', 'committing_genesis'] as const;
-const STEP_LABELS = ['Prepare & Split', 'Extract Canon', 'Author Intent', 'Git Commit'] as const;
+const STEP_KEYS = ['splitting_bible', 'synthesizing_intent', 'ingesting_canon', 'committing_genesis'] as const;
+const STEP_LABELS = ['Prepare & Split', 'Author Intent', 'Extract Canon', 'Git Commit'] as const;
 
 export function GenesisModal({
   onClose,
@@ -92,6 +93,8 @@ export function GenesisModal({
   const [checkpoints, setCheckpoints] = useState<Record<string, string>>({});
   const [paused, setPaused] = useState(false);
   const [discardConfirm, setDiscardConfirm] = useState(false);
+  const [conflict, setConflict] = useState<StoryConflict | null>(null);
+  const idInputRef = useRef<HTMLInputElement | null>(null);
   const discardAfterStop = useRef(false);
 
   useEffect(() => {
@@ -102,7 +105,7 @@ export function GenesisModal({
         ? { code: resumeTarget.lastCode, message: resumeTarget.lastError, phase: resumeTarget.lastPhase, recoverable: true }
         : null);
       setCheckpoints({ repo: resumeTarget.checkpoints.repo ? 'skipped' : 'pending', archives: resumeTarget.checkpoints.archives ? 'skipped' : 'pending', entities: resumeTarget.checkpoints.entities ? 'skipped' : 'pending', intent: resumeTarget.checkpoints.authorIntent ? 'skipped' : 'pending', unit_00: resumeTarget.checkpoints.unit00 ? 'done' : 'pending' });
-      if ((resumeTarget.lastCode === 'SLOT2_MAX_STEPS' || resumeTarget.lastCode === 'SLOT2_MAX_DURATION') && resumeTarget.lastPhase === 'ingesting_canon') setCheckpoints((current) => ({ ...current, archives: 'paused' }));
+      if ((resumeTarget.lastCode === 'SLOT2_MAX_STEPS' || resumeTarget.lastCode === 'SLOT2_MAX_DURATION') && resumeTarget.lastPhase === 'ingesting_canon') setCheckpoints((current) => ({ ...current, entities: 'paused' }));
     }
   }, [setupMode, resumeTarget]);
   useEffect(() => { if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight; }, [activity, intent]);
@@ -179,7 +182,14 @@ export function GenesisModal({
     }
   };
 
-  const ignite = async (recovery?: { ingestAction: 'continue' | 'skip'; extraSteps?: number }) => {
+  const rename = () => {
+    setConflict(null);
+    idInputRef.current?.focus();
+    idInputRef.current?.select();
+  };
+
+  const ignite = async (recovery?: { ingestAction: 'continue' | 'skip'; extraSteps?: number }, onConflict?: 'replace') => {
+    setConflict(null);
     keepRef.current = false;
     setPaused(false);
     const abort = new AbortController();
@@ -193,7 +203,7 @@ export function GenesisModal({
     setFiles([]);
     setIntent('');
     try {
-      await onIgnite({ ...form, resume: setupMode === 'resume' || !!recovery, saveInputs: setupMode === 'resume' && editInputs, ...recovery }, abort.signal, (frame) => {
+      await onIgnite({ ...form, resume: setupMode === 'resume' || !!recovery, saveInputs: setupMode === 'resume' && editInputs, ...recovery, onConflict }, abort.signal, (frame) => {
         const data = frame.data as Record<string, unknown>;
         if (frame.event === 'phase') setPhase(String(data.phase ?? ''));
         if (frame.event === 'phase' && typeof data.step === 'string' && typeof data.status === 'string') setCheckpoints((current) => ({ ...current, [data.step as string]: data.status as string }));
@@ -202,7 +212,7 @@ export function GenesisModal({
           const typedError = data as GenesisSseError;
           if (typedError.recoverable && (typedError.code === 'SLOT2_MAX_STEPS' || typedError.code === 'SLOT2_MAX_DURATION')) {
             setLimitError(typedError);
-            if (typedError.phase === 'ingesting_canon') setCheckpoints((current) => ({ ...current, archives: 'paused' }));
+            if (typedError.phase === 'ingesting_canon') setCheckpoints((current) => ({ ...current, entities: 'paused' }));
           }
           const errMsg = String(data.message ?? 'Ignition failed');
           const prefix = [data.code, data.phase].filter(Boolean).join(' · ');
@@ -245,7 +255,12 @@ export function GenesisModal({
         try { await onDiscard(form.id); onClose(); return; }
         catch (discardError) { setError((discardError as Error).message); }
       }
-      if ((e as Error).name !== 'AbortError') {
+      const taken = storyConflict(e);
+      if (taken) {
+        // Nothing was created or changed: return to the form and let the reader choose.
+        setShowConsole(false);
+        setConflict(taken);
+      } else if ((e as Error).name !== 'AbortError') {
         setError((e as Error).message);
       } else {
         setPaused(keepRef.current);
@@ -303,7 +318,7 @@ export function GenesisModal({
 
         {isLimitPause && !igniting && <div className="resume-error limit-warning" role="status"><strong>{activeLimitCode === 'SLOT2_MAX_STEPS' ? `Ingestion hit the step limit (${maxSteps} steps)` : `Ingestion hit the time limit${maxDurationMs ? ` (${Math.round(maxDurationMs / 1000)} seconds)` : ''}`}</strong><p>Partial canon files written so far are safely saved on disk. You can give Slot 2 another pass to finish, or skip remaining ingestion and continue to Author Intent.</p><div className="modal-actions genesis-footer limit-recovery-actions"><button className="secondary-button" onClick={() => void ignite({ ingestAction: 'skip' })}>Skip Remaining</button><span/><button className="primary-button" onClick={() => void ignite({ ingestAction: 'continue', extraSteps: 25 })}><Sparkles size={14}/> Continue (+25 steps)</button></div></div>}
         {setupMode === 'resume' && error && !igniting && !isLimitPause && <div className="resume-error">{resumeTarget?.lastPhase && `Failed during ${resumeTarget.lastPhase}\n`}{error}</div>}
-        {(setupMode === 'resume' || showConsole) && <div className="resume-checklist">{(['repo', 'archives', 'entities', 'intent', 'unit_00'] as const).map((step) => { const labels: Record<string, string> = { repo: 'Repository', archives: 'Archives', entities: 'Entities', intent: 'Author Intent', unit_00: 'Initial Commit (unit_00)' }; const status = checkpoints[step] ?? 'pending'; const rowClass = status === 'done' || status === 'skipped' ? 'done' : status === 'running' ? 'active' : status === 'failed' ? 'error' : status === 'paused' ? 'paused' : ''; const statusLabel = status === 'paused' ? 'Paused · Limit hit' : status === 'skipped' ? 'Cached' : status; return <div className={`resume-row ${rowClass}`} key={step}>{status === 'running' ? <Loader2 className="spin" size={15}/> : status === 'failed' || status === 'paused' ? <AlertCircle size={15}/> : status === 'done' || status === 'skipped' ? <Check size={15}/> : <Circle size={14}/>}<span>{labels[step]}</span>{status !== 'pending' && <small>{statusLabel}</small>}</div>; })}</div>}
+        {(setupMode === 'resume' || showConsole) && <div className="resume-checklist">{(['repo', 'archives', 'intent', 'entities', 'unit_00'] as const).map((step) => { const labels: Record<string, string> = { repo: 'Repository', archives: 'Archives', entities: 'Entities', intent: 'Author Intent', unit_00: 'Initial Commit (unit_00)' }; const status = checkpoints[step] ?? 'pending'; const rowClass = status === 'done' || status === 'skipped' ? 'done' : status === 'running' ? 'active' : status === 'failed' ? 'error' : status === 'paused' ? 'paused' : ''; const statusLabel = status === 'paused' ? 'Paused · Limit hit' : status === 'skipped' ? 'Cached' : status; return <div className={`resume-row ${rowClass}`} key={step}>{status === 'running' ? <Loader2 className="spin" size={15}/> : status === 'failed' || status === 'paused' ? <AlertCircle size={15}/> : status === 'done' || status === 'skipped' ? <Check size={15}/> : <Circle size={14}/>}<span>{labels[step]}</span>{status !== 'pending' && <small>{statusLabel}</small>}</div>; })}</div>}
         {showConsole ? (
           <section className="ignition-console" aria-live="polite">
             <header>
@@ -414,8 +429,9 @@ export function GenesisModal({
               <label>
                 Story ID
                 <input
+                  ref={idInputRef}
                   value={form.id}
-                  onChange={(e) => set('id', e.target.value)}
+                  onChange={(e) => { setConflict(null); set('id', e.target.value); }}
                   placeholder="e.g. winter-at-the-lake"
                 />
               </label>
@@ -519,6 +535,21 @@ export function GenesisModal({
             )}
 
             {error && <p className="error-message">{error}</p>}
+
+            {conflict && (
+              <div className="resume-error limit-warning" role="alert">
+                <strong>A story with the ID “{conflict.storyId}” already exists</strong>
+                <p>
+                  {conflict.status === 'ready' ? `It has ${conflict.unitCount} committed unit${conflict.unitCount === 1 ? '' : 's'}.` : 'Its setup is unfinished.'}{' '}
+                  Choose another ID, or permanently delete it and start over. Deleting cannot be undone.
+                </p>
+                <div className="modal-actions genesis-footer limit-recovery-actions">
+                  <button className="secondary-button" onClick={rename}>Rename</button>
+                  <span />
+                  <button className="secondary-button" onClick={() => void ignite(undefined, 'replace')}>Delete and replace</button>
+                </div>
+              </div>
+            )}
 
             <div className="modal-actions">
               <button className="text-button" onClick={onClose}>

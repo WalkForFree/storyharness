@@ -150,7 +150,10 @@ export function createTools(options: ToolOptions) {
       if (event === 'phase') { phase = data.label ?? data.message ?? data.phase; context.progress?.(phase); }
       else if (event === 'ready') ready = true;
       else if (event === 'error') failure = [data.code, data.phase, data.message].filter(Boolean).join(' · ');
-    }, context.signal).finally(() => inFlight.delete(id));
+    }, context.signal).catch((error: unknown) => {
+      if (error instanceof HarnessError && error.code === 'STORY_EXISTS') throw new HarnessError(`STORY_EXISTS: a story with id "${id}" already exists and was not changed. Call story_create again with a different story_id, or story_open to continue the existing one.`, 409, error.code);
+      throw error;
+    }).finally(() => inFlight.delete(id));
     work.catch(() => {});
     if (await waitFor(work, options.createTimeoutMs, context, () => phase) === 'timeout') {
       return { data: { story_id: id, viewer_url: viewerUrl(id), status: 'still_running', note: 'Setup continues in the harness. Call story_open later; do not create it again.' } };

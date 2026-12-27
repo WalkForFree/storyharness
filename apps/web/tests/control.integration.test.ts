@@ -5,6 +5,8 @@ import path from 'node:path';
 import { LlamaClient, SlotScheduler } from '../../../packages/llm/src/index';
 import { expandDesk, initStoryRepo, rebuildEntityIndex, rebuildTimeline, runGit, writeTextNormalized } from '../../../packages/repo/src/index';
 import { createHarnessServer } from '../../harness/src/server';
+import { loadModelProfile } from '../../harness/src/profile';
+import { deriveContextBudgets } from '../../../packages/shared/src/index';
 import { startMockCycleServer, type MockCycleServer } from '../../harness/tests/mockCycleServer';
 
 let mock: MockCycleServer | undefined;
@@ -31,7 +33,10 @@ it('serves control-room state and completes defer, pin, taste, profile, and enti
   const request = (route: string, init?: RequestInit) => fetch(`${base}${route}`, { ...init, headers: { 'Content-Type': 'application/json', ...init?.headers } });
 
   let response = await request('/state'); let state = await response.json() as { deskStats: { showrunnerTokens: number; stageTokens: number; showrunnerMax: number; stageMax: number }; timeline: string; debts: Array<{ debt_id: string; status: string }>; entitiesIndex: string; staged: Array<{ unitId: string; body: string }> };
-  expect(state.deskStats).toEqual({ showrunnerTokens: expandDesk(repoDir, 'desk_showrunner.md', 3500).totalTokens, showrunnerMax: 3500, stageTokens: expandDesk(repoDir, 'desk_stage.md', 800).totalTokens, stageMax: 800 });
+  // The mock has no /props, so the profile's fallback context over three slots applies.
+  const profile = loadModelProfile(path.resolve(import.meta.dir, '../../../profiles/gemma4_26b.yaml'));
+  const { deskShowrunnerTokens, deskStageTokens } = deriveContextBudgets(profile, profile.safety.fallback_n_ctx, 3);
+  expect(state.deskStats).toEqual({ showrunnerTokens: expandDesk(repoDir, 'desk_showrunner.md').totalTokens, showrunnerMax: deskShowrunnerTokens, stageTokens: expandDesk(repoDir, 'desk_stage.md').totalTokens, stageMax: deskStageTokens });
   expect(state.timeline).toContain('## Strand: harbor'); expect(state.entitiesIndex).toContain('elena (person | active)');
   const entityResponse = await request('/entities/elena'); expect(await entityResponse.text()).toContain('## Invariants');
 

@@ -8,6 +8,7 @@ import YAML from 'yaml';
 import { z } from 'zod';
 import type { LlamaClient, SlotScheduler } from '@story-harness/llm';
 import {
+  countTokens,
   loadDebts,
   loadEntities,
   parseFrontmatter,
@@ -105,34 +106,70 @@ export function listArchiveSections(repoDir: string, archiveRelDir: string): Arc
     .map((name) => ({ heading: name, path: `${archiveRelDir}/${name}` }));
 }
 
-const TIMELINE_RE = /timeline/i;
-const CAST_RE = /\b(cast|characters?|protagonists?|antagonists?|heroine|hero)\b/i;
-const WORLD_RE = /\b(setting|world|locations?|places?|factions?|magic|rules?|species|creatures?|items?|opening)\b/i;
-const NOT_ENTITY_RE = /\b(theme|tone|style|pov|tense|brainstorm|tbd|ideas?|appendix|history|glossary|later|future|endgame|epilogue)\b/i;
-export const MAX_ENTITY_SECTIONS = 12;
-
-/**
- * Opening sections to seed from. Cast and world headings are preferred; a bible with no
- * cast heading contributes every section that is not clearly something else. The timeline
- * is always included and comes last, so entities are sourced from their own sections.
- */
-export function selectEntitySections(sections: ArchiveSection[]): ArchiveSection[] {
-  const timeline = sections.filter((s) => TIMELINE_RE.test(s.heading));
-  const rest = sections.filter((s) => !TIMELINE_RE.test(s.heading));
-  const hasCast = rest.some((s) => CAST_RE.test(s.heading));
-  const chosen = rest.filter((s) =>
-    CAST_RE.test(s.heading) || WORLD_RE.test(s.heading) || (!hasCast && !NOT_ENTITY_RE.test(s.heading)));
-  if (chosen.length > MAX_ENTITY_SECTIONS) {
-    console.warn('[Genesis] sections left in the archive:', chosen.slice(MAX_ENTITY_SECTIONS).map((s) => s.path));
-  }
-  return [...chosen.slice(0, MAX_ENTITY_SECTIONS), ...timeline];
+/** Every archive's sections, directory by directory, in plain document order. */
+export function listAllArchiveSections(repoDir: string): ArchiveSection[] {
+  return listArchiveDirs(repoDir).flatMap((dir) => listArchiveSections(repoDir, dir));
 }
 
-/** Sections that can state open threads or prose-style rules. */
-export function selectThreadSections(sections: ArchiveSection[]): ArchiveSection[] {
-  const chosen = sections.filter((s) =>
-    /\b(intro(?:duction)?|premise|overview|summary|theme|timeline|opening|tone|style|pov|writing)\b/i.test(s.heading));
-  return chosen.length > 0 ? chosen : sections;
+export function listArchiveDirs(repoDir: string): string[] {
+  const root = path.join(repoDir, 'archives');
+  if (!fs.existsSync(root)) return [];
+  return fs.readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => `archives/${entry.name}`)
+    .sort((a, b) => a.localeCompare(b));
+}
+
+const SectionPicksSchema = z.object({ sections: z.array(z.string()) });
+const SECTION_PICKS_JSON_SCHEMA = {
+  type: 'object',
+  properties: { sections: stringArray },
+  required: ['sections'],
+  additionalProperties: false,
+};
+
+/** Used only when the archive does not fit: the model names the sections needed to fix T0. */
+export async function selectIntentSections(
+  ctx: GenesisCallContext,
+  repoDir: string,
+  premise: string,
+  indexText: string
+): Promise<ArchiveSection[]> {
+  const sections = listAllArchiveSections(repoDir);
+  const user = [
+    `Premise:\n${premise.trim() || '(none)'}`,
+    '',
+    indexText,
+    '',
+    'Section paths:',
+    ...sections.map((section) => `- ${section.path}`),
+  ].join('\n');
+  return callJson(ctx, 'genesis_intent_select', loadPrompt('genesis_select', ctx.promptsDir), user, 'genesis_select', SECTION_PICKS_JSON_SCHEMA, (value) => {
+    const picks = SectionPicksSchema.parse(value).sections.map((p) => p.trim().replace(/^\.\//, ''));
+    const chosen = sections.filter((section) => picks.includes(section.path));
+    if (picks.length > 0 && chosen.length === 0) throw new Error('None of the returned paths exist; copy them exactly from "Section paths".');
+    return chosen;
+  });
+}
+
+const T0_ANCHOR_TOKENS = 600;
+
+/** The `## T0` section of author_intent.md, or its opening lines when there is none. */
+export function extractT0Anchor(authorIntent: string): string {
+  const lines = stripLinks(authorIntent).trim().split('\n');
+  const start = lines.findIndex((line) => /^##\s+T0\b/i.test(line));
+  let block = lines;
+  if (start >= 0) {
+    const end = lines.findIndex((line, i) => i > start && /^#{1,2}\s/.test(line));
+    block = lines.slice(start, end < 0 ? undefined : end);
+  }
+  const kept: string[] = [];
+  for (const line of block) {
+    if (countTokens([...kept, line].join('\n')) > T0_ANCHOR_TOKENS) break;
+    kept.push(line);
+  }
+  // A single very long opening line is cut by characters rather than dropped.
+  return (kept.join('\n') || block.join('\n').slice(0, T0_ANCHOR_TOKENS * 3)).trim();
 }
 
 // ---------------------------------------------------------------------------
@@ -206,7 +243,7 @@ export async function seedEntitiesFromFile(
   repoDir: string,
   relPath: string,
   created: Map<string, SeededEntity>,
-  { citeSource = true } = {}
+  { citeSource = true, t0Anchor = '' } = {}
 ): Promise<void> {
   const source = citeSource ? `[[${relPath}]]` : undefined;
   const entityDir = path.join(repoDir, 'entities');
@@ -214,6 +251,7 @@ export async function seedEntitiesFromFile(
     ? fs.readdirSync(entityDir).filter((n) => /\.md$/i.test(n) && n !== 'INDEX.md').map((n) => n.replace(/\.md$/i, ''))
     : [];
   const user = [
+    ...(t0Anchor ? ['T0 anchor:', t0Anchor, ''] : []),
     `SOURCE: ${source ?? '(none: omit the source line)'}`,
     `Known slugs: ${known.join(', ') || '(none)'}`,
     '',
@@ -224,10 +262,11 @@ export async function seedEntitiesFromFile(
   let entities: SeededEntity[] = [];
   for (let attempt = 0; attempt < 2; attempt++) {
     const reply = await call(ctx, 'genesis_entities', system, attempt === 0 ? user
-      : `${user}\n\nYour last reply was rejected. Use the exact "=== FILE: entities/<slug>.md ===" format with non-empty ## Invariants and ### Stage, or reply NONE.`);
+      : `${user}\n\nYour last reply was rejected. Use the exact "=== FILE: entities/<slug>.md ===" format with a non-empty ## Invariants and a ### Stage heading, or reply NONE.`);
     if (/^\s*NONE\.?\s*$/i.test(reply)) return;
     entities = parseEntityBlocks(reply, source);
-    if (entities.length > 0 && entities.every((e) => e.invariants.length > 0 && e.stage.length > 0)) break;
+    // An entity absent at T0 may legitimately have nothing under ### Stage.
+    if (entities.length > 0 && entities.every((e) => e.invariants.length > 0)) break;
   }
   if (entities.length === 0) throw new Error(`Entity seeding returned no entity files for ${relPath}.`);
 
@@ -341,23 +380,45 @@ export async function seedThreadsAndTaste(ctx: GenesisCallContext, repoDir: stri
 // Desks
 // ---------------------------------------------------------------------------
 
-const DesksSchema = z.object({ active_stage: z.array(z.string()), off_stage: z.array(z.string()) });
+const DesksSchema = z.object({
+  lod0_full: z.array(z.string()),
+  lod1_invariants: z.array(z.string()),
+  lod2_index_only: z.array(z.string()),
+  showrunner_archives: z.array(z.string()).default([]),
+});
 const DESKS_JSON_SCHEMA = {
   type: 'object',
-  properties: { active_stage: stringArray, off_stage: stringArray },
-  required: ['active_stage', 'off_stage'],
+  properties: { lod0_full: stringArray, lod1_invariants: stringArray, lod2_index_only: stringArray, showrunner_archives: stringArray },
+  required: ['lod0_full', 'lod1_invariants', 'lod2_index_only'],
   additionalProperties: false,
 };
 
 export const isSettingKind = (kind: string) => ['setting', 'world', 'location', 'rule'].includes(kind.toLowerCase());
 
-/** The first epoch holding a non-empty section; freshly seeded entities only have `main`. */
-function epochWith(entity: ParsedEntity, section: string): string | undefined {
-  const main = entity.epochs.find((e) => e.id === 'main' && e.sections[section]?.trim());
-  return (main ?? entity.epochs.find((e) => e.sections[section]?.trim()))?.id;
+/** True when a section holds something other than blank lines and "(none)" style placeholders. */
+function hasRealContent(section: string | undefined): boolean {
+  return (section ?? '').split('\n').some((line) => {
+    const text = line.replace(/^\s*(?:[-*+]|\d+\.)(?:\s+|$)/, '').trim();
+    return text !== '' && !/^#/.test(text) && !/^[([]?\s*(?:none(?: yet)?|n\/a|tbd|empty|-+)\s*[)\]]?\.?$/i.test(text);
+  });
 }
 
-export function renderDesks(repoDir: string, activeStage: string[]): { showrunner: string; stage: string } {
+/** The first epoch holding a non-empty section; freshly seeded entities only have `main`. */
+function epochWith(entity: ParsedEntity, section: string): string | undefined {
+  const main = entity.epochs.find((e) => e.id === 'main' && hasRealContent(e.sections[section]));
+  return (main ?? entity.epochs.find((e) => hasRealContent(e.sections[section])))?.id;
+}
+
+export interface DeskTiers {
+  /** #Invariants and #<epoch>/Stage on desk_stage.md. */
+  lod0: string[];
+  /** #Invariants only on desk_stage.md. */
+  lod1: string[];
+  /** Repo-relative archive paths for desk_showrunner.md. */
+  showrunnerArchives?: string[];
+}
+
+export function renderDesks(repoDir: string, tiers: DeskTiers): { showrunner: string; stage: string } {
   const entities = [...loadEntities(repoDir).entities.values()]
     .filter((e) => !e.isRedirect)
     .sort((a, b) => a.slug.localeCompare(b.slug));
@@ -373,59 +434,75 @@ export function renderDesks(repoDir: string, activeStage: string[]): { showrunne
   for (const debt of loadDebts(repoDir).debts) {
     if (debt.status !== 'RESOLVED') showrunner.push(link(`debts.yaml#${debt.debt_id}`));
   }
-  const archiveRoot = path.join(repoDir, 'archives');
-  const archives = fs.existsSync(archiveRoot)
-    ? fs.readdirSync(archiveRoot, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => `archives/${e.name}`).sort()
-    : [];
-  for (const archive of archives) {
-    if (!fs.existsSync(path.join(repoDir, archive, 'INDEX.md'))) continue;
-    showrunner.push(link(`${archive}/INDEX.md`));
-    for (const section of listArchiveSections(repoDir, archive)) {
-      if (TIMELINE_RE.test(section.heading)) showrunner.push(link(section.path));
-    }
-  }
+  for (const archivePath of tiers.showrunnerArchives ?? []) showrunner.push(link(archivePath));
 
   const stage = ['# Desk: Stage', ''];
   for (const entity of entities) {
-    if (entity.slug !== 'world' && !activeStage.includes(entity.slug)) continue;
+    const full = tiers.lod0.includes(entity.slug);
+    if (!full && !tiers.lod1.includes(entity.slug)) continue;
     const file = `entities/${entity.slug}.md`;
     if (entity.invariantsRaw.trim()) stage.push(link(`${file}#Invariants`));
-    const epoch = epochWith(entity, 'Stage');
+    const epoch = full ? epochWith(entity, 'Stage') : undefined;
     if (epoch) stage.push(link(`${file}#${epoch}/Stage`));
   }
   return { showrunner: `${showrunner.join('\n')}\n`, stage: `${stage.join('\n')}\n` };
 }
 
-/** One call picks who is on stage; both desk files are rendered here. */
-export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promise<{ offStage: string[] }> {
+/** Archive files (sections and indexes) a desk may point at. */
+function archivePaths(repoDir: string): string[] {
+  return listArchiveDirs(repoDir).flatMap((dir) => [
+    ...(fs.existsSync(path.join(repoDir, dir, 'INDEX.md')) ? [`${dir}/INDEX.md`] : []),
+    ...listArchiveSections(repoDir, dir).map((section) => section.path),
+  ]);
+}
+
+export interface SeededDesks {
+  lod0: string[];
+  lod1: string[];
+  offStage: string[];
+}
+
+/** One call assigns each entity a level of detail; both desk files are rendered here. */
+export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promise<SeededDesks> {
   const entities = [...loadEntities(repoDir).entities.values()].filter((e) => !e.isRedirect);
-  let activeStage: string[] = [];
-  let offStage: string[] = [];
+  const slugs = entities.map((e) => e.slug);
+  let lod0: string[] = [];
+  let lod1: string[] = [];
+  let showrunnerArchives: string[] = [];
   if (entities.length > 0) {
-    const slugs = entities.map((e) => e.slug);
     const cast = entities.filter((e) => !isSettingKind(e.frontmatter.kind ?? '')).map((e) => e.slug);
+    const archives = archivePaths(repoDir);
     const user = [
       readTextNormalized(path.join(repoDir, 'entities', 'INDEX.md')).trim(),
       '',
       readTextNormalized(path.join(repoDir, 'author_intent.md')).trim(),
+      ...(archives.length > 0 ? ['', 'Archive paths:', ...archives.map((p) => `- ${p}`)] : []),
     ].join('\n');
     const picked = await callJson(ctx, 'genesis_desks', loadPrompt('genesis_desks', ctx.promptsDir), user, 'genesis_desks', DESKS_JSON_SCHEMA, (value) => {
       const parsed = DesksSchema.parse(value);
-      const off = parsed.off_stage.map(toSlug);
-      const active = parsed.active_stage.map(toSlug).filter((s) => slugs.includes(s) && !off.includes(s));
-      if (cast.some((s) => !off.includes(s)) && !active.some((s) => cast.includes(s))) {
-        throw new Error('active_stage must name at least one entity from the cast.');
+      const known = (list: string[]) => [...new Set(list.map(toSlug))].filter((s) => slugs.includes(s));
+      // Higher detail wins when a slug is listed in more than one tier.
+      const full = known(parsed.lod0_full);
+      const invariants = known(parsed.lod1_invariants).filter((s) => !full.includes(s));
+      const indexOnly = known(parsed.lod2_index_only).filter((s) => !full.includes(s) && !invariants.includes(s));
+      if (cast.some((s) => !indexOnly.includes(s)) && !full.some((s) => cast.includes(s))) {
+        throw new Error('lod0_full must name at least one entity from the cast.');
       }
-      return { active, off };
+      return {
+        full,
+        invariants,
+        archives: [...new Set(parsed.showrunner_archives.map((p) => p.trim().replace(/^\.\//, '')))].filter((p) => archives.includes(p)),
+      };
     });
-    activeStage = picked.active;
-    // Anything the model did not place stays off stage, so Slot 0 never sees it early.
-    offStage = slugs.filter((s) => s !== 'world' && !activeStage.includes(s));
+    lod0 = picked.full;
+    lod1 = picked.invariants;
+    showrunnerArchives = picked.archives;
   }
-  const desks = renderDesks(repoDir, activeStage);
+  const desks = renderDesks(repoDir, { lod0, lod1, showrunnerArchives });
   writeTextNormalized(path.join(repoDir, 'desk_showrunner.md'), desks.showrunner);
   writeTextNormalized(path.join(repoDir, 'desk_stage.md'), desks.stage);
-  return { offStage };
+  // Omitted slugs count as index-only, so Slot 0 never sees them early.
+  return { lod0, lod1, offStage: slugs.filter((s) => !lod0.includes(s) && !lod1.includes(s)) };
 }
 
 // ---------------------------------------------------------------------------
@@ -433,15 +510,18 @@ export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promi
 // ---------------------------------------------------------------------------
 
 export function renderGenesisUnit(authorIntent: string): string {
+  let current = '';
   const paragraphs = stripLinks(authorIntent)
     .split(/\n(?=#{1,6}\s)|\n\s*\n/)
     .map((block) => {
-      const heading = block.trim().match(/^#{1,6}\s+(.+)/)?.[1] ?? '';
+      current = block.trim().match(/^#{1,6}\s+(.+)/)?.[1] ?? current;
       const prose = block.replace(/^\s*#{1,6}\s.*$/gm, '').replace(/^\s*(?:[-*]|\d+\.)\s+/gm, '').replace(/\s+/g, ' ').trim();
-      return { heading, prose };
+      return { heading: current, prose };
     })
     .filter((p) => p.prose);
-  const anchor = (paragraphs.find((p) => /opening|starting|premise/i.test(p.heading)) ?? paragraphs[0])?.prose ?? 'The story opens.';
+  const opening = paragraphs.find((p) => /active right now/i.test(p.heading))
+    ?? paragraphs.find((p) => /opening|starting|premise/i.test(p.heading));
+  const anchor = (opening ?? paragraphs[0])?.prose ?? 'The story opens.';
   const clip = (text: string, max: number) => text.length <= max ? text : `${text.slice(0, max).replace(/\s+\S*$/, '')}…`;
   const sentence = anchor.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? anchor;
   const frontmatter = YAML.stringify({ strand: 'main', meaning: `Story opens: ${clip(sentence, 200)}` }, { lineWidth: 0 }).trimEnd();

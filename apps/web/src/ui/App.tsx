@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { LoaderCircle } from 'lucide-react';
-import { api, unitId, type StoryRef } from '../api/client';
+import { api, unitId, type StoryRef, storyConflict } from '../api/client';
 import { useWorkspace } from '../store';
 import { GenesisModal, type GenesisData } from './GenesisModal';
 import { HomeView } from './HomeView';
@@ -210,6 +210,7 @@ export function App() {
           ...(seedArchive ? { seedArchive } : {}),
           ...(data.resume ? { resume: true } : {}),
           ...(recoveryOptions ?? {}),
+          ...(data.onConflict ? { onConflict: data.onConflict } : {}),
         },
         (frame) => {
           onEvent(frame);
@@ -236,7 +237,8 @@ export function App() {
       if (created) await open(created);
     } catch (e) {
       await loadStories();
-      if ((e as Error).name === 'AbortError') throw e;
+      // The dialog asks what to do about a taken id; no app-level error for that.
+      if ((e as Error).name === 'AbortError' || storyConflict(e)) throw e;
       else {
         setError((e as Error).message);
         throw e;

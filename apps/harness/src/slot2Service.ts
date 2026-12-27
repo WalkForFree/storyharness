@@ -29,7 +29,7 @@ import {
   preloadFileBlock,
   preloadOmission,
 } from './preloadBudget.ts';
-import { citedSources, listArchiveSections, seedEntitiesFromFile, selectEntitySections } from './genesisSeeding.ts';
+import { citedSources, listAllArchiveSections, listArchiveSections, seedEntitiesFromFile } from './genesisSeeding.ts';
 import { loadPrompt } from './prompts.ts';
 
 export interface Slot2ServiceOptions {
@@ -98,16 +98,30 @@ export interface IngestArchiveInput {
   resumePartial?: boolean;
   /** Per-run continuation budget; the profile default remains unchanged. */
   ingestMaxSteps?: number;
-  /** Whole-ingest duration fuse; defaults to SLOT2_INGEST_MAX_DURATION_MS or 10 minutes. */
+  signal?: AbortSignal;
+  onProgress?: (ev: Slot2ProgressEvent) => void;
+  onPhase?: (phase: 'splitting_bible') => void;
+}
+
+export interface SeedArchiveEntitiesInput {
+  /** Where the story begins, taken from author_intent.md. */
+  t0Anchor?: string;
+  /** Sections an earlier run already processed, including those that yielded nothing. */
+  done?: Iterable<string>;
+  onSectionSeeded?: (path: string) => void;
+  ingestMaxSteps?: number;
+  /** Whole-pass duration fuse; defaults to SLOT2_INGEST_MAX_DURATION_MS or 10 minutes. */
   ingestMaxDurationMs?: number;
   signal?: AbortSignal;
   onProgress?: (ev: Slot2ProgressEvent) => void;
-  onPhase?: (phase: 'splitting_bible' | 'ingesting_canon') => void;
 }
 
 export interface IngestArchiveResult {
   archiveDir: string;
   indexPath: string;
+}
+
+export interface SeedArchiveEntitiesResult {
   stepsUsed: number;
   erasedSlot: number | null;
 }
@@ -237,7 +251,12 @@ export function splitLongMarkdownArchive(archiveDir: string, lineThreshold = 100
       'Deterministic section map for long Markdown sources. Source files remain archived unchanged.',
       '',
       '## Sections',
-      ...sections.map((section) => `- [${section.heading}](./${toPosixPath(section.relativePath)}) — ${section.lineCount} lines, ${formatApproxTokens(section.approxTokens ?? 0)} (source: ${section.source})`),
+      ...sources.flatMap((source) => {
+        const parts = sections.filter((section) => section.source === source);
+        // A source short enough to stay whole is its own section.
+        if (parts.length === 0) return [`- [${source}](./${source})`];
+        return parts.map((section) => `- [${section.heading}](./${toPosixPath(section.relativePath)}) — ${section.lineCount} lines, ${formatApproxTokens(section.approxTokens ?? 0)} (source: ${section.source})`);
+      }),
       '',
     ].join('\n');
     writeTextNormalized(path.join(archiveDir, 'INDEX.md'), toc);
@@ -642,8 +661,8 @@ export class Slot2Service {
   }
 
   /**
-   * Ingests a local file/directory or external source into archives/<sourceName>/,
-   * runs Slot 2 to build archives/<sourceName>/INDEX.md + starter entities, and erases Slot 2 afterward.
+   * Copies a local file/directory or external source into archives/<sourceName>/ and builds its
+   * INDEX.md deterministically. No model is called; entities are seeded after author intent.
    */
   async ingestArchive(
     repoDir: string,
@@ -762,11 +781,50 @@ export class Slot2Service {
       ].join('\n'));
     }
 
-    let stepsUsed = 0;
+    return {
+      archiveDir: archiveRelDir,
+      indexPath: `${archiveRelDir}/INDEX.md`,
+    };
+  }
+
+  /** One small call per archive section, in document order, under one step and duration budget. */
+  async seedArchiveEntities(repoDir: string, input: SeedArchiveEntitiesInput = {}): Promise<SeedArchiveEntitiesResult> {
+    const envDuration = Number(process.env.SLOT2_INGEST_MAX_DURATION_MS ?? 600_000);
+    const maxDurationMs = input.ingestMaxDurationMs ?? (Number.isFinite(envDuration) && envDuration >= 0 ? envDuration : 600_000);
+    const maxSteps = input.ingestMaxSteps ?? this.options.maxSteps ?? 25;
+    const done = new Set([...citedSources(repoDir), ...(input.done ?? [])]);
+    const sections = listAllArchiveSections(repoDir).filter((section) => !done.has(section.path));
+    const created: Parameters<typeof seedEntitiesFromFile>[3] = new Map();
+    const startedAt = performance.now();
+    const deadline = AbortSignal.timeout(Math.min(maxDurationMs, 2 ** 31 - 1));
+    const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
+    let step = 0;
+    const limit = (reason: 'max_steps' | 'max_duration') => new Slot2LimitError({
+      reason, stepsUsed: step, maxSteps, elapsedMs: performance.now() - startedAt, maxDurationMs,
+    });
+
     let erasedSlot: number | null = null;
     try {
-      input.onPhase?.('ingesting_canon');
-      await this.seedArchiveEntities(repoDir, archiveRelDir, input, (step) => { stepsUsed = step; });
+      for (const section of sections) {
+        input.signal?.throwIfAborted();
+        if (performance.now() - startedAt >= maxDurationMs) throw limit('max_duration');
+        if (step >= maxSteps) throw limit('max_steps');
+        step += 1;
+        input.onProgress?.({ type: 'step_start', step, maxSteps: sections.length });
+        try {
+          await seedEntitiesFromFile(
+            { client: this.options.client, scheduler: this.options.scheduler, promptsDir: this.options.promptsDir, signal, storyId: path.basename(repoDir) },
+            repoDir,
+            section.path,
+            created,
+            { t0Anchor: input.t0Anchor }
+          );
+        } catch (error) {
+          if (deadline.aborted && !input.signal?.aborted) throw limit('max_duration');
+          throw error;
+        }
+        input.onSectionSeeded?.(section.path);
+      }
     } finally {
       // Resolved here: the first run() above is what may learn the server's slot count.
       const assistantSlot = this.options.scheduler.resolveSlot('assistant');
@@ -777,55 +835,6 @@ export class Slot2Service {
         if (!isUnsupportedSlotErase(error)) throw error;
       }
     }
-
-    return {
-      archiveDir: archiveRelDir,
-      indexPath: `${archiveRelDir}/INDEX.md`,
-      stepsUsed,
-      erasedSlot,
-    };
-  }
-
-  /** One small call per selected opening section, under one step and duration budget. */
-  private async seedArchiveEntities(
-    repoDir: string,
-    archiveRelDir: string,
-    input: IngestArchiveInput,
-    onStep: (step: number) => void
-  ): Promise<void> {
-    const envDuration = Number(process.env.SLOT2_INGEST_MAX_DURATION_MS ?? 600_000);
-    const maxDurationMs = input.ingestMaxDurationMs ?? (Number.isFinite(envDuration) && envDuration >= 0 ? envDuration : 600_000);
-    const maxSteps = input.ingestMaxSteps ?? this.options.maxSteps ?? 25;
-    const done = input.resumePartial ? citedSources(repoDir) : new Set<string>();
-    const sections = selectEntitySections(listArchiveSections(repoDir, archiveRelDir))
-      .filter((section) => !done.has(section.path));
-    const created: Parameters<typeof seedEntitiesFromFile>[3] = new Map();
-    const startedAt = performance.now();
-    const deadline = AbortSignal.timeout(Math.min(maxDurationMs, 2 ** 31 - 1));
-    const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
-    let step = 0;
-    const limit = (reason: 'max_steps' | 'max_duration') => new Slot2LimitError({
-      reason, stepsUsed: step, maxSteps, elapsedMs: performance.now() - startedAt, maxDurationMs,
-    });
-
-    for (const section of sections) {
-      input.signal?.throwIfAborted();
-      if (performance.now() - startedAt >= maxDurationMs) throw limit('max_duration');
-      if (step >= maxSteps) throw limit('max_steps');
-      step += 1;
-      input.onProgress?.({ type: 'step_start', step, maxSteps: sections.length });
-      onStep(step);
-      try {
-        await seedEntitiesFromFile(
-          { client: this.options.client, scheduler: this.options.scheduler, promptsDir: this.options.promptsDir, signal, storyId: path.basename(repoDir) },
-          repoDir,
-          section.path,
-          created
-        );
-      } catch (error) {
-        if (deadline.aborted && !input.signal?.aborted) throw limit('max_duration');
-        throw error;
-      }
-    }
+    return { stepsUsed: step, erasedSlot };
   }
 }

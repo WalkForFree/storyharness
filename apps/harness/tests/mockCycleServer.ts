@@ -38,6 +38,7 @@ export interface GenesisScript {
   entities: (user: string) => string;
   threads: (user: string) => string;
   desks: (user: string) => string;
+  select: (user: string) => string;
 }
 
 export function entityBlock(slug: string, kind = 'character', invariant = `${slug} keeps the watch.`): string {
@@ -60,7 +61,8 @@ const DEFAULT_GENESIS: GenesisScript = {
   entities: () => entityBlock('mara'),
   threads: () => JSON.stringify({ debts: [], extracted_reader_taste: '' }),
   // Everyone in the entity index is on stage.
-  desks: (user) => JSON.stringify({ active_stage: [...user.matchAll(/^- ([a-z0-9_]+) \(/gm)].map((m) => m[1]), off_stage: [] }),
+  desks: (user) => JSON.stringify({ lod0_full: [...user.matchAll(/^- ([a-z0-9_]+) \(/gm)].map((m) => m[1]), lod1_invariants: [], lod2_index_only: [] }),
+  select: () => JSON.stringify({ sections: [] }),
 };
 
 export interface MockCycleServer {
@@ -149,7 +151,8 @@ export function startMockCycleServer(): MockCycleServer {
         const user = String(messages[1]?.content ?? '');
         const job: keyof GenesisScript | undefined = system.startsWith('Extract story entities') ? 'entities'
           : system.includes('"extracted_reader_taste"') ? 'threads'
-            : system.startsWith("Sort the story's entities") ? 'desks' : undefined;
+            : system.startsWith("Sort the story's entities") ? 'desks'
+              : system.startsWith('Choose the archive sections') ? 'select' : undefined;
         const step: ScriptedChatResponse = job ? { content: genesis[job](user) } : queue.shift() ?? {
           content: 'Done.',
           finish_reason: 'stop',

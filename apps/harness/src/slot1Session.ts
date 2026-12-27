@@ -17,6 +17,7 @@ import {
   expandDesk,
   listMarkdownFiles,
   parseUnitMarkdown,
+  readRepoId,
   readTextNormalized,
   runGit,
   writeTextNormalized,
@@ -26,6 +27,7 @@ import { createPreload, derivePreloadBudget, fetchSlotCtx } from './preloadBudge
 import { GENESIS_UNIT_ID } from './genesisSeeding.ts';
 import { loadPrompt } from './prompts.ts';
 import { formatArchiveListing, type Slot2Service } from './slot2Service.ts';
+import { reconcileStoryState } from './storyManager.ts';
 
 export const BeatSchema = z.object({
   beat_id: z.string().min(1),
@@ -248,8 +250,12 @@ export class Slot1Session {
   private readonly checkpoints = new Map<string, Slot1Checkpoint>();
   private readonly backgroundEvolutions = new Set<Promise<string>>();
 
+  private readonly repoId: string | undefined;
+
   constructor(options: Slot1SessionOptions) {
     this.options = options;
+    if (options.stateDir) reconcileStoryState(options.stateDir, path.basename(options.repoDir), options.repoDir);
+    this.repoId = readRepoId(options.repoDir);
     this.authorPrompt = loadPrompt('slot1_author', options.promptsDir);
     this.auditPrompt = loadPrompt('slot1_audit', options.promptsDir);
     this.ctxLimit = options.ctxLimit ?? runtimeContextLimit();
@@ -368,6 +374,9 @@ export class Slot1Session {
     this.persistMessages();
   }
 
+  /** False once the repo was deleted or replaced: a retired session must not write into its successor's state. */
+  private ownsRepo(): boolean { return readRepoId(this.options.repoDir) === this.repoId; }
+
   private checkpointFile(): string | undefined {
     return this.options.stateDir ? path.join(this.options.stateDir, `${path.basename(this.options.repoDir)}.json`) : undefined;
   }
@@ -398,11 +407,11 @@ export class Slot1Session {
   }
 
   private persistMessages(): void {
-    const file = this.checkpointFile(); if (!file) return;
+    const file = this.checkpointFile(); if (!file || !this.ownsRepo()) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     let state: Record<string, unknown> = {};
     try { if (fs.existsSync(file)) state = JSON.parse(readTextNormalized(file)) as Record<string, unknown>; } catch { /* replace corrupt runtime state */ }
-    writeTextNormalized(file, JSON.stringify({ ...state, slot1Messages: this.messages, slot1PendingNotes: this.pendingNotes }, null, 2) + '\n');
+    writeTextNormalized(file, JSON.stringify({ ...state, repoId: this.repoId, slot1Messages: this.messages, slot1PendingNotes: this.pendingNotes }, null, 2) + '\n');
   }
 
   private loadPendingNotes(): string[] {
@@ -435,13 +444,13 @@ export class Slot1Session {
 
   private persistCheckpoints(): void {
     const file = this.checkpointFile();
-    if (!file) return;
+    if (!file || !this.ownsRepo()) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     let state: Record<string, unknown> = {};
     if (fs.existsSync(file)) {
       try { state = JSON.parse(readTextNormalized(file)) as Record<string, unknown>; } catch { /* replace corrupt state */ }
     }
-    fs.writeFileSync(file, JSON.stringify({ ...state, checkpoints: Object.fromEntries(this.checkpoints) }, null, 2));
+    fs.writeFileSync(file, JSON.stringify({ ...state, repoId: this.repoId, checkpoints: Object.fromEntries(this.checkpoints) }, null, 2));
   }
 
   private loadCheckpoint(unitTag: string): Slot1Checkpoint | undefined {

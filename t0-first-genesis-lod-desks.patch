@@ -1,0 +1,1940 @@
+From 8ceb22da2ea39bd63d2869639f536ef34fc68abe Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 27 Dec 2026 12:29:43 +0000
+Subject: [PATCH] feat(genesis): T0-first execution order and 3-tier LOD desks
+
+- genesis_intent now runs first and fixes T0; entities, threads and desks
+  are conditioned on it. Archive ingestion only copies and chunks.
+- Replace keyword-based section selection with document order, plus an LLM
+  selector when the archive exceeds the intent budget.
+- genesis_desks returns lod0_full / lod1_invariants / lod2_index_only; remove
+  the setting, archive and timeline pinning overrides.
+- Anchor Slot 1 and Slot 0 only after the unit_00 commit, using the repo
+  identity stamps; drop engines cached during ignition.
+- Derive state snapshot desk budgets from the model profile and /props.
+- List unsplit source files in the archive INDEX.md.
+
+Depends on "Stamp per-story state with repo identity; prompt on slug
+collision".
+
+Co-Authored-By: Claude Sonnet 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_016VjEGEqtFB1Lzpj5zrq55U
+---
+ apps/harness/prompts/genesis_desks.md       |   9 +-
+ apps/harness/prompts/genesis_entities.md    |  21 +-
+ apps/harness/prompts/genesis_select.md      |   3 +
+ apps/harness/prompts/genesis_threads.md     |  10 +-
+ apps/harness/prompts/slot1_author_intent.md |  14 +-
+ apps/harness/src/genesisSeeding.ts          | 210 ++++++---
+ apps/harness/src/prompts.ts                 |   1 +
+ apps/harness/src/server.ts                  |  32 +-
+ apps/harness/src/sessionZero.ts             | 444 +++++++-------------
+ apps/harness/src/slot0Writer.ts             |   5 +
+ apps/harness/src/slot2Service.ts            | 107 ++---
+ apps/harness/tests/genesis.test.ts          |  87 +++-
+ apps/harness/tests/harness.test.ts          |   8 +-
+ apps/harness/tests/mockCycleServer.ts       |   7 +-
+ apps/harness/tests/preload.test.ts          |   3 +-
+ apps/harness/tests/reliability.test.ts      |  12 +-
+ apps/harness/tests/story-bible.test.ts      | 149 ++-----
+ apps/web/src/ui/GenesisModal.tsx            |  10 +-
+ apps/web/tests/control.integration.test.ts  |   7 +-
+ apps/web/tests/server.integration.test.ts   |   2 +-
+ 20 files changed, 556 insertions(+), 585 deletions(-)
+ create mode 100644 apps/harness/prompts/genesis_select.md
+
+diff --git a/apps/harness/prompts/genesis_desks.md b/apps/harness/prompts/genesis_desks.md
+index 6001a13..ce18bc8 100644
+--- a/apps/harness/prompts/genesis_desks.md
++++ b/apps/harness/prompts/genesis_desks.md
+@@ -1,5 +1,8 @@
+-Sort the story's entities by whether they are on stage in the very first scene. Return strict JSON only: {"active_stage": ["slug"], "off_stage": ["slug"]}
++Sort the story's entities by how much detail the very first scene needs. Return strict JSON only: {"lod0_full": ["slug"], "lod1_invariants": ["slug"], "lod2_index_only": ["slug"], "showrunner_archives": []}
+ 
+-- active_stage: the cast physically present when the story opens, and the place where it opens.
+-- off_stage: everyone and everything not yet met, elsewhere, or only relevant later.
++- lod0_full: actively in the opening scene. The scene writer gets their core facts and current state.
++- lod1_invariants: about to enter, referred to in the opening situation, or governing how the world works. The scene writer gets their core facts only.
++- lod2_index_only: everyone and everything else.
++The scene writer sees nothing that is not in lod0_full or lod1_invariants, so put every setting or rule entity the opening scene needs in one of those two.
++`showrunner_archives` is optional: paths copied exactly from "Archive paths" that the planner must keep open. Usually [].
+ Use only slugs from the entity index, and put each one in exactly one list.
+diff --git a/apps/harness/prompts/genesis_entities.md b/apps/harness/prompts/genesis_entities.md
+index 43a4ade..2042866 100644
+--- a/apps/harness/prompts/genesis_entities.md
++++ b/apps/harness/prompts/genesis_entities.md
+@@ -1,4 +1,4 @@
+-Extract story entities from ONE source section. Reply with entity files only, no commentary, one block per character, setting, faction, item or rule that matters when the story opens:
++Extract story entities from ONE source section. Reply with entity files only, no commentary, one block per character, setting, faction, item or rule that matters to the story:
+ 
+ === FILE: entities/<snake_case_slug>.md ===
+ ---
+@@ -7,18 +7,23 @@ status: active
+ source: "<SOURCE>"
+ ---
+ ## Invariants
+-- fixed facts
++- timeless facts
+ ## Epoch: main
+ ### Showrunner
+-- secrets and off-screen plans
++- past, future and secret facts
+ ### Stage
+-- what can be seen and heard at the opening
++- what is true right now
++
++The T0 anchor says where the story begins. Sort every fact by it:
++- Invariants: timeless, spoiler-free core facts (appearance, species, age, role, baseline personality and voice, abilities and limits, fundamental world rules).
++- Stage: true right now at T0.
++- Showrunner: transitions already past, future arcs and unrevealed secrets.
++Leave ### Stage empty if nothing is known to be true at T0.
+ 
+ Rules:
+ - `kind` is character, setting, location, faction, item or rule.
+-- Copy every concrete detail the section states: age, species, role, appearance, voice, personality and disgust traits, magic abilities and their limits. No theme summaries.
+-- Use only facts from the section. Do not invent.
+-- Use the slug `world` for the primary opening setting.
++- Copy every concrete detail the section states. No theme summaries.
++- Use only facts from the section; the anchor only dates them. Do not invent.
++- Use the slug `world` for the primary setting at T0.
+ - Reuse a known slug for the same entity.
+-- Leave out later-phase events and reveals.
+ If nothing qualifies, reply NONE.
+diff --git a/apps/harness/prompts/genesis_select.md b/apps/harness/prompts/genesis_select.md
+new file mode 100644
+index 0000000..c0ccb2d
+--- /dev/null
++++ b/apps/harness/prompts/genesis_select.md
+@@ -0,0 +1,3 @@
++Choose the archive sections needed to decide where the story begins (T0). Return strict JSON only: {"sections": ["archives/<name>/sections/<file>.md"]}
++
++Include what is needed to tell what has already happened, what is happening at T0 and what comes later, who is present, and any explicit prose-style rules. Copy paths exactly from "Section paths". Return no more than you need.
+diff --git a/apps/harness/prompts/genesis_threads.md b/apps/harness/prompts/genesis_threads.md
+index c0917a5..ddb91f0 100644
+--- a/apps/harness/prompts/genesis_threads.md
++++ b/apps/harness/prompts/genesis_threads.md
+@@ -1,10 +1,10 @@
+ Return strict JSON only: {"debts": [...], "extracted_reader_taste": ""}
+ 
+-Each debt is an Open Thread already in force when the story opens: {"debt_id": "snake_case", "type": "...", "summary": "one factual sentence", "entities": ["known_slug"]}
++`author_intent.md` states where the story begins (T0). Each debt is an Open Thread genuinely open at T0: {"debt_id": "snake_case", "type": "...", "summary": "one factual sentence", "entities": ["known_slug"]}
+ `type` is one of:
+-- UNEXPLAINED_DEBT (Open Mystery): something that already happened in-world and is still unexplained.
+-- FORWARD_PREREQUISITE (Required Setup / Active Condition): must be established or resolved before a future event, or a binding contract or bond that constrains future scenes.
+-- DEFERRED (On Hold): intentionally paused until later.
+-Exclude the author's "TBD", "undecided" and brainstorm notes, static background facts and finished transactions. Use [] if there are none.
++- UNEXPLAINED_DEBT (Open Mystery): something that already happened in-world and is still unexplained at T0.
++- FORWARD_PREREQUISITE (Required Setup / Active Condition): must be established or resolved before a future event, or a binding contract or bond in force at T0.
++- DEFERRED (On Hold): already in force at T0 but intentionally paused until later.
++Exclude threads resolved before T0, threads that only begin after T0, the author's "TBD", "undecided" and brainstorm notes, static background facts and finished transactions. Use [] if there are none.
+ 
+ `extracted_reader_taste` holds only POV, tense, tone or prose-style rules the source states explicitly. Use "" if it states none. Do not invent preferences.
+diff --git a/apps/harness/prompts/slot1_author_intent.md b/apps/harness/prompts/slot1_author_intent.md
+index 3d36129..d269be4 100644
+--- a/apps/harness/prompts/slot1_author_intent.md
++++ b/apps/harness/prompts/slot1_author_intent.md
+@@ -1,7 +1,17 @@
+ You synthesize `author_intent.md` for Slot 1, which will read it to plan opening units.
+ 
+-Use pure text synthesis from the premise and supplied canon digest. There are no tools and no JSON output.
++Use pure text synthesis from the premise and supplied archive text. There are no tools and no JSON output.
+ 
+-Write the core premise, exact starting phase and active situation when a timeline exists, primary conflicts, starting character stances and relationships, non-negotiable canon boundaries, and what remains deferred to later phases.
++First decide T0, the exact moment the story begins, and open the document with it:
++
++## T0
++### Established Prior State
++What has already happened and is settled before T0.
++### Active Right Now
++Where the story opens, who is there and the situation in motion.
++### Deferred Future
++What has not happened yet or is not yet revealed.
++
++Keep the T0 section short. Then write the core premise, primary conflicts, starting character stances and relationships, non-negotiable canon boundaries, and any explicit POV, tense, tone or prose-style rules the sources state.
+ 
+ Output a non-empty Markdown body only. Never output a bare heading or `[PENDING...]` placeholder.
+diff --git a/apps/harness/src/genesisSeeding.ts b/apps/harness/src/genesisSeeding.ts
+index 3363931..2db957c 100644
+--- a/apps/harness/src/genesisSeeding.ts
++++ b/apps/harness/src/genesisSeeding.ts
+@@ -8,6 +8,7 @@ import YAML from 'yaml';
+ import { z } from 'zod';
+ import type { LlamaClient, SlotScheduler } from '@story-harness/llm';
+ import {
++  countTokens,
+   loadDebts,
+   loadEntities,
+   parseFrontmatter,
+@@ -105,34 +106,70 @@ export function listArchiveSections(repoDir: string, archiveRelDir: string): Arc
+     .map((name) => ({ heading: name, path: `${archiveRelDir}/${name}` }));
+ }
+ 
+-const TIMELINE_RE = /timeline/i;
+-const CAST_RE = /\b(cast|characters?|protagonists?|antagonists?|heroine|hero)\b/i;
+-const WORLD_RE = /\b(setting|world|locations?|places?|factions?|magic|rules?|species|creatures?|items?|opening)\b/i;
+-const NOT_ENTITY_RE = /\b(theme|tone|style|pov|tense|brainstorm|tbd|ideas?|appendix|history|glossary|later|future|endgame|epilogue)\b/i;
+-export const MAX_ENTITY_SECTIONS = 12;
++/** Every archive's sections, directory by directory, in plain document order. */
++export function listAllArchiveSections(repoDir: string): ArchiveSection[] {
++  return listArchiveDirs(repoDir).flatMap((dir) => listArchiveSections(repoDir, dir));
++}
+ 
+-/**
+- * Opening sections to seed from. Cast and world headings are preferred; a bible with no
+- * cast heading contributes every section that is not clearly something else. The timeline
+- * is always included and comes last, so entities are sourced from their own sections.
+- */
+-export function selectEntitySections(sections: ArchiveSection[]): ArchiveSection[] {
+-  const timeline = sections.filter((s) => TIMELINE_RE.test(s.heading));
+-  const rest = sections.filter((s) => !TIMELINE_RE.test(s.heading));
+-  const hasCast = rest.some((s) => CAST_RE.test(s.heading));
+-  const chosen = rest.filter((s) =>
+-    CAST_RE.test(s.heading) || WORLD_RE.test(s.heading) || (!hasCast && !NOT_ENTITY_RE.test(s.heading)));
+-  if (chosen.length > MAX_ENTITY_SECTIONS) {
+-    console.warn('[Genesis] sections left in the archive:', chosen.slice(MAX_ENTITY_SECTIONS).map((s) => s.path));
+-  }
+-  return [...chosen.slice(0, MAX_ENTITY_SECTIONS), ...timeline];
++export function listArchiveDirs(repoDir: string): string[] {
++  const root = path.join(repoDir, 'archives');
++  if (!fs.existsSync(root)) return [];
++  return fs.readdirSync(root, { withFileTypes: true })
++    .filter((entry) => entry.isDirectory())
++    .map((entry) => `archives/${entry.name}`)
++    .sort((a, b) => a.localeCompare(b));
+ }
+ 
+-/** Sections that can state open threads or prose-style rules. */
+-export function selectThreadSections(sections: ArchiveSection[]): ArchiveSection[] {
+-  const chosen = sections.filter((s) =>
+-    /\b(intro(?:duction)?|premise|overview|summary|theme|timeline|opening|tone|style|pov|writing)\b/i.test(s.heading));
+-  return chosen.length > 0 ? chosen : sections;
++const SectionPicksSchema = z.object({ sections: z.array(z.string()) });
++const SECTION_PICKS_JSON_SCHEMA = {
++  type: 'object',
++  properties: { sections: stringArray },
++  required: ['sections'],
++  additionalProperties: false,
++};
++
++/** Used only when the archive does not fit: the model names the sections needed to fix T0. */
++export async function selectIntentSections(
++  ctx: GenesisCallContext,
++  repoDir: string,
++  premise: string,
++  indexText: string
++): Promise<ArchiveSection[]> {
++  const sections = listAllArchiveSections(repoDir);
++  const user = [
++    `Premise:\n${premise.trim() || '(none)'}`,
++    '',
++    indexText,
++    '',
++    'Section paths:',
++    ...sections.map((section) => `- ${section.path}`),
++  ].join('\n');
++  return callJson(ctx, 'genesis_intent_select', loadPrompt('genesis_select', ctx.promptsDir), user, 'genesis_select', SECTION_PICKS_JSON_SCHEMA, (value) => {
++    const picks = SectionPicksSchema.parse(value).sections.map((p) => p.trim().replace(/^\.\//, ''));
++    const chosen = sections.filter((section) => picks.includes(section.path));
++    if (picks.length > 0 && chosen.length === 0) throw new Error('None of the returned paths exist; copy them exactly from "Section paths".');
++    return chosen;
++  });
++}
++
++const T0_ANCHOR_TOKENS = 600;
++
++/** The `## T0` section of author_intent.md, or its opening lines when there is none. */
++export function extractT0Anchor(authorIntent: string): string {
++  const lines = stripLinks(authorIntent).trim().split('\n');
++  const start = lines.findIndex((line) => /^##\s+T0\b/i.test(line));
++  let block = lines;
++  if (start >= 0) {
++    const end = lines.findIndex((line, i) => i > start && /^#{1,2}\s/.test(line));
++    block = lines.slice(start, end < 0 ? undefined : end);
++  }
++  const kept: string[] = [];
++  for (const line of block) {
++    if (countTokens([...kept, line].join('\n')) > T0_ANCHOR_TOKENS) break;
++    kept.push(line);
++  }
++  // A single very long opening line is cut by characters rather than dropped.
++  return (kept.join('\n') || block.join('\n').slice(0, T0_ANCHOR_TOKENS * 3)).trim();
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -206,7 +243,7 @@ export async function seedEntitiesFromFile(
+   repoDir: string,
+   relPath: string,
+   created: Map<string, SeededEntity>,
+-  { citeSource = true } = {}
++  { citeSource = true, t0Anchor = '' } = {}
+ ): Promise<void> {
+   const source = citeSource ? `[[${relPath}]]` : undefined;
+   const entityDir = path.join(repoDir, 'entities');
+@@ -214,6 +251,7 @@ export async function seedEntitiesFromFile(
+     ? fs.readdirSync(entityDir).filter((n) => /\.md$/i.test(n) && n !== 'INDEX.md').map((n) => n.replace(/\.md$/i, ''))
+     : [];
+   const user = [
++    ...(t0Anchor ? ['T0 anchor:', t0Anchor, ''] : []),
+     `SOURCE: ${source ?? '(none: omit the source line)'}`,
+     `Known slugs: ${known.join(', ') || '(none)'}`,
+     '',
+@@ -224,10 +262,11 @@ export async function seedEntitiesFromFile(
+   let entities: SeededEntity[] = [];
+   for (let attempt = 0; attempt < 2; attempt++) {
+     const reply = await call(ctx, 'genesis_entities', system, attempt === 0 ? user
+-      : `${user}\n\nYour last reply was rejected. Use the exact "=== FILE: entities/<slug>.md ===" format with non-empty ## Invariants and ### Stage, or reply NONE.`);
++      : `${user}\n\nYour last reply was rejected. Use the exact "=== FILE: entities/<slug>.md ===" format with a non-empty ## Invariants and a ### Stage heading, or reply NONE.`);
+     if (/^\s*NONE\.?\s*$/i.test(reply)) return;
+     entities = parseEntityBlocks(reply, source);
+-    if (entities.length > 0 && entities.every((e) => e.invariants.length > 0 && e.stage.length > 0)) break;
++    // An entity absent at T0 may legitimately have nothing under ### Stage.
++    if (entities.length > 0 && entities.every((e) => e.invariants.length > 0)) break;
+   }
+   if (entities.length === 0) throw new Error(`Entity seeding returned no entity files for ${relPath}.`);
+ 
+@@ -341,23 +380,45 @@ export async function seedThreadsAndTaste(ctx: GenesisCallContext, repoDir: stri
+ // Desks
+ // ---------------------------------------------------------------------------
+ 
+-const DesksSchema = z.object({ active_stage: z.array(z.string()), off_stage: z.array(z.string()) });
++const DesksSchema = z.object({
++  lod0_full: z.array(z.string()),
++  lod1_invariants: z.array(z.string()),
++  lod2_index_only: z.array(z.string()),
++  showrunner_archives: z.array(z.string()).default([]),
++});
+ const DESKS_JSON_SCHEMA = {
+   type: 'object',
+-  properties: { active_stage: stringArray, off_stage: stringArray },
+-  required: ['active_stage', 'off_stage'],
++  properties: { lod0_full: stringArray, lod1_invariants: stringArray, lod2_index_only: stringArray, showrunner_archives: stringArray },
++  required: ['lod0_full', 'lod1_invariants', 'lod2_index_only'],
+   additionalProperties: false,
+ };
+ 
+ export const isSettingKind = (kind: string) => ['setting', 'world', 'location', 'rule'].includes(kind.toLowerCase());
+ 
++/** True when a section holds something other than blank lines and "(none)" style placeholders. */
++function hasRealContent(section: string | undefined): boolean {
++  return (section ?? '').split('\n').some((line) => {
++    const text = line.replace(/^\s*(?:[-*+]|\d+\.)(?:\s+|$)/, '').trim();
++    return text !== '' && !/^#/.test(text) && !/^[([]?\s*(?:none(?: yet)?|n\/a|tbd|empty|-+)\s*[)\]]?\.?$/i.test(text);
++  });
++}
++
+ /** The first epoch holding a non-empty section; freshly seeded entities only have `main`. */
+ function epochWith(entity: ParsedEntity, section: string): string | undefined {
+-  const main = entity.epochs.find((e) => e.id === 'main' && e.sections[section]?.trim());
+-  return (main ?? entity.epochs.find((e) => e.sections[section]?.trim()))?.id;
++  const main = entity.epochs.find((e) => e.id === 'main' && hasRealContent(e.sections[section]));
++  return (main ?? entity.epochs.find((e) => hasRealContent(e.sections[section])))?.id;
++}
++
++export interface DeskTiers {
++  /** #Invariants and #<epoch>/Stage on desk_stage.md. */
++  lod0: string[];
++  /** #Invariants only on desk_stage.md. */
++  lod1: string[];
++  /** Repo-relative archive paths for desk_showrunner.md. */
++  showrunnerArchives?: string[];
+ }
+ 
+-export function renderDesks(repoDir: string, activeStage: string[]): { showrunner: string; stage: string } {
++export function renderDesks(repoDir: string, tiers: DeskTiers): { showrunner: string; stage: string } {
+   const entities = [...loadEntities(repoDir).entities.values()]
+     .filter((e) => !e.isRedirect)
+     .sort((a, b) => a.slug.localeCompare(b.slug));
+@@ -373,59 +434,75 @@ export function renderDesks(repoDir: string, activeStage: string[]): { showrunne
+   for (const debt of loadDebts(repoDir).debts) {
+     if (debt.status !== 'RESOLVED') showrunner.push(link(`debts.yaml#${debt.debt_id}`));
+   }
+-  const archiveRoot = path.join(repoDir, 'archives');
+-  const archives = fs.existsSync(archiveRoot)
+-    ? fs.readdirSync(archiveRoot, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => `archives/${e.name}`).sort()
+-    : [];
+-  for (const archive of archives) {
+-    if (!fs.existsSync(path.join(repoDir, archive, 'INDEX.md'))) continue;
+-    showrunner.push(link(`${archive}/INDEX.md`));
+-    for (const section of listArchiveSections(repoDir, archive)) {
+-      if (TIMELINE_RE.test(section.heading)) showrunner.push(link(section.path));
+-    }
+-  }
++  for (const archivePath of tiers.showrunnerArchives ?? []) showrunner.push(link(archivePath));
+ 
+   const stage = ['# Desk: Stage', ''];
+   for (const entity of entities) {
+-    if (entity.slug !== 'world' && !activeStage.includes(entity.slug)) continue;
++    const full = tiers.lod0.includes(entity.slug);
++    if (!full && !tiers.lod1.includes(entity.slug)) continue;
+     const file = `entities/${entity.slug}.md`;
+     if (entity.invariantsRaw.trim()) stage.push(link(`${file}#Invariants`));
+-    const epoch = epochWith(entity, 'Stage');
++    const epoch = full ? epochWith(entity, 'Stage') : undefined;
+     if (epoch) stage.push(link(`${file}#${epoch}/Stage`));
+   }
+   return { showrunner: `${showrunner.join('\n')}\n`, stage: `${stage.join('\n')}\n` };
+ }
+ 
+-/** One call picks who is on stage; both desk files are rendered here. */
+-export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promise<{ offStage: string[] }> {
++/** Archive files (sections and indexes) a desk may point at. */
++function archivePaths(repoDir: string): string[] {
++  return listArchiveDirs(repoDir).flatMap((dir) => [
++    ...(fs.existsSync(path.join(repoDir, dir, 'INDEX.md')) ? [`${dir}/INDEX.md`] : []),
++    ...listArchiveSections(repoDir, dir).map((section) => section.path),
++  ]);
++}
++
++export interface SeededDesks {
++  lod0: string[];
++  lod1: string[];
++  offStage: string[];
++}
++
++/** One call assigns each entity a level of detail; both desk files are rendered here. */
++export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promise<SeededDesks> {
+   const entities = [...loadEntities(repoDir).entities.values()].filter((e) => !e.isRedirect);
+-  let activeStage: string[] = [];
+-  let offStage: string[] = [];
++  const slugs = entities.map((e) => e.slug);
++  let lod0: string[] = [];
++  let lod1: string[] = [];
++  let showrunnerArchives: string[] = [];
+   if (entities.length > 0) {
+-    const slugs = entities.map((e) => e.slug);
+     const cast = entities.filter((e) => !isSettingKind(e.frontmatter.kind ?? '')).map((e) => e.slug);
++    const archives = archivePaths(repoDir);
+     const user = [
+       readTextNormalized(path.join(repoDir, 'entities', 'INDEX.md')).trim(),
+       '',
+       readTextNormalized(path.join(repoDir, 'author_intent.md')).trim(),
++      ...(archives.length > 0 ? ['', 'Archive paths:', ...archives.map((p) => `- ${p}`)] : []),
+     ].join('\n');
+     const picked = await callJson(ctx, 'genesis_desks', loadPrompt('genesis_desks', ctx.promptsDir), user, 'genesis_desks', DESKS_JSON_SCHEMA, (value) => {
+       const parsed = DesksSchema.parse(value);
+-      const off = parsed.off_stage.map(toSlug);
+-      const active = parsed.active_stage.map(toSlug).filter((s) => slugs.includes(s) && !off.includes(s));
+-      if (cast.some((s) => !off.includes(s)) && !active.some((s) => cast.includes(s))) {
+-        throw new Error('active_stage must name at least one entity from the cast.');
++      const known = (list: string[]) => [...new Set(list.map(toSlug))].filter((s) => slugs.includes(s));
++      // Higher detail wins when a slug is listed in more than one tier.
++      const full = known(parsed.lod0_full);
++      const invariants = known(parsed.lod1_invariants).filter((s) => !full.includes(s));
++      const indexOnly = known(parsed.lod2_index_only).filter((s) => !full.includes(s) && !invariants.includes(s));
++      if (cast.some((s) => !indexOnly.includes(s)) && !full.some((s) => cast.includes(s))) {
++        throw new Error('lod0_full must name at least one entity from the cast.');
+       }
+-      return { active, off };
++      return {
++        full,
++        invariants,
++        archives: [...new Set(parsed.showrunner_archives.map((p) => p.trim().replace(/^\.\//, '')))].filter((p) => archives.includes(p)),
++      };
+     });
+-    activeStage = picked.active;
+-    // Anything the model did not place stays off stage, so Slot 0 never sees it early.
+-    offStage = slugs.filter((s) => s !== 'world' && !activeStage.includes(s));
++    lod0 = picked.full;
++    lod1 = picked.invariants;
++    showrunnerArchives = picked.archives;
+   }
+-  const desks = renderDesks(repoDir, activeStage);
++  const desks = renderDesks(repoDir, { lod0, lod1, showrunnerArchives });
+   writeTextNormalized(path.join(repoDir, 'desk_showrunner.md'), desks.showrunner);
+   writeTextNormalized(path.join(repoDir, 'desk_stage.md'), desks.stage);
+-  return { offStage };
++  // Omitted slugs count as index-only, so Slot 0 never sees them early.
++  return { lod0, lod1, offStage: slugs.filter((s) => !lod0.includes(s) && !lod1.includes(s)) };
+ }
+ 
+ // ---------------------------------------------------------------------------
+@@ -433,15 +510,18 @@ export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promi
+ // ---------------------------------------------------------------------------
+ 
+ export function renderGenesisUnit(authorIntent: string): string {
++  let current = '';
+   const paragraphs = stripLinks(authorIntent)
+     .split(/\n(?=#{1,6}\s)|\n\s*\n/)
+     .map((block) => {
+-      const heading = block.trim().match(/^#{1,6}\s+(.+)/)?.[1] ?? '';
++      current = block.trim().match(/^#{1,6}\s+(.+)/)?.[1] ?? current;
+       const prose = block.replace(/^\s*#{1,6}\s.*$/gm, '').replace(/^\s*(?:[-*]|\d+\.)\s+/gm, '').replace(/\s+/g, ' ').trim();
+-      return { heading, prose };
++      return { heading: current, prose };
+     })
+     .filter((p) => p.prose);
+-  const anchor = (paragraphs.find((p) => /opening|starting|premise/i.test(p.heading)) ?? paragraphs[0])?.prose ?? 'The story opens.';
++  const opening = paragraphs.find((p) => /active right now/i.test(p.heading))
++    ?? paragraphs.find((p) => /opening|starting|premise/i.test(p.heading));
++  const anchor = (opening ?? paragraphs[0])?.prose ?? 'The story opens.';
+   const clip = (text: string, max: number) => text.length <= max ? text : `${text.slice(0, max).replace(/\s+\S*$/, '')}…`;
+   const sentence = anchor.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? anchor;
+   const frontmatter = YAML.stringify({ strand: 'main', meaning: `Story opens: ${clip(sentence, 200)}` }, { lineWidth: 0 }).trimEnd();
+diff --git a/apps/harness/src/prompts.ts b/apps/harness/src/prompts.ts
+index 241d0c9..1635ee2 100644
+--- a/apps/harness/src/prompts.ts
++++ b/apps/harness/src/prompts.ts
+@@ -18,6 +18,7 @@ export type PromptName =
+   | 'genesis_entities'
+   | 'genesis_threads'
+   | 'genesis_desks'
++  | 'genesis_select'
+   | 'freehand_genesis'
+   | 'freehand_turn'
+   | 'slot1_act_consolidate';
+diff --git a/apps/harness/src/server.ts b/apps/harness/src/server.ts
+index 6d19311..2a30141 100644
+--- a/apps/harness/src/server.ts
++++ b/apps/harness/src/server.ts
+@@ -4,7 +4,7 @@ import YAML from 'yaml';
+ import { z, ZodError } from 'zod';
+ import { LlamaClient, LlamaError, runtimeContextLimit, Slot2LimitError, SlotScheduler, type LlamaTelemetryEvent } from '@story-harness/llm';
+ import { expandDesk, listMarkdownFiles, loadDebts, loadEntities, loadUnits, readRepoId, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
+-import { deriveContextBudgets, NarrativeProfileSchema, resolveThinkingBudget, TurnRequestSchema, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
++import { deriveContextBudgets, NarrativeProfileSchema, resolveThinkingBudget, TurnRequestSchema, type DerivedContextBudgets, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
+ import { CycleAEngine } from './cycleAEngine.ts';
+ import { CycleBEngine } from './cycleBEngine.ts';
+ import { StoryEventHub } from './eventHub.ts';
+@@ -280,6 +280,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
+     compactionWarnRatio: profile.ratios.compaction_warn_ratio,
+     maxSteps: profile.safety.safety_max_steps,
+     ...deriveStoryEngineOptions(profile).slot2,
++    slot1: deriveStoryEngineOptions(profile).slot1,
+   });
+   let sessionZero = createSessionZero(modelProfile);
+   const stories = new Map<string, StoryRuntime>();
+@@ -356,6 +357,12 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
+     stories.set(id, runtime); return runtime;
+   };
+   const response = (body: unknown, status = 200) => Response.json(body, { status, headers: corsHeaders });
++  const deskBudgets = async (profile: ModelProfile) => {
++    const props = await client.fetchProps(profile.safety.fallback_n_ctx, AbortSignal.timeout(5_000));
++    // The fallback reports one slot, which would overstate split-slot budgets.
++    const slots = props.source === 'props' ? props.totalSlots : profile.execution_mode === 'freehand_single' ? 1 : 3;
++    return deriveContextBudgets(profile, props.nCtx, slots);
++  };
+   return Bun.serve({ port: opts.port ?? 0, hostname: opts.hostname ?? '127.0.0.1', idleTimeout: 255, fetch: async (req, server) => {
+     const url = new URL(req.url); const parts = url.pathname.split('/').filter(Boolean);
+     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
+@@ -510,7 +517,10 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
+           const callbacks = {
+             onPhase: (phase: 'splitting_bible' | 'ingesting_canon' | 'refreshing_indexes' | 'synthesizing_intent' | 'committing_genesis') => {
+               const freehandStep: GenesisStep = phase === 'committing_genesis' ? 'unit_00' : 'intent';
+-              const step: GenesisStep = modelProfile.execution_mode !== 'freehand_single' && (phase === 'splitting_bible' || phase === 'ingesting_canon' || phase === 'refreshing_indexes') ? 'archives' : freehandStep;
++              const step: GenesisStep = modelProfile.execution_mode === 'freehand_single' ? freehandStep
++                : phase === 'splitting_bible' ? 'archives'
++                : phase === 'ingesting_canon' || phase === 'refreshing_indexes' ? 'entities'
++                : freehandStep;
+               saved = { ...saved, lastPhase: phase, lastError: undefined, lastCode: undefined, updatedAt: new Date().toISOString() };
+               writeTextNormalized(genesisFile, JSON.stringify(saved, null, 2) + '\n');
+               emit('phase', { phase, label: labels[phase] ?? phase, step, status: 'running' });
+@@ -535,9 +545,9 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
+               });
+         };
+         const publish = (event: string, data: unknown) => hub.publish(id, event, data);
+-        const publishReady = (commitHash: string) => {
++        const publishReady = async (commitHash: string) => {
+           if (hub.subscriberCount(id) === 0) return;
+-          publish('ready', { storyId: id, state: stateSnapshot(repoDir), commitHash, step: 'unit_00', status: 'done' });
++          publish('ready', { storyId: id, state: stateSnapshot(repoDir, await deskBudgets(modelProfile)), commitHash, step: 'unit_00', status: 'done' });
+           hub.stateChanged(id, 'created');
+         };
+         const streaming = req.headers.get('accept')?.includes('text/event-stream') || url.searchParams.get('stream') === '1';
+@@ -566,9 +576,10 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
+               const endRun = hub.beginRun(id);
+               try {
+                 const result = await igniteStory(emit, signal, keepDraft);
++                stories.delete(id);
+                 loadStory(id);
+                 fs.rmSync(genesisFile, { force: true }); fs.rmSync(bibleTempPath, { force: true });
+-                emit('ready', { storyId: id, state: stateSnapshot(repoDir), commitHash: result.commitHash, step: 'unit_00', status: 'done' });
++                emit('ready', { storyId: id, state: stateSnapshot(repoDir, await deskBudgets(modelProfile)), commitHash: result.commitHash, step: 'unit_00', status: 'done' });
+                 hub.stateChanged(id, 'created');
+               } catch (error) {
+                 const info = classifyError(error);
+@@ -597,8 +608,9 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
+         try {
+           const result = await igniteStory(publish);
+           fs.rmSync(genesisFile, { force: true }); fs.rmSync(bibleTempPath, { force: true });
++          stories.delete(id);
+           loadStory(id);
+-          publishReady(result.commitHash);
++          await publishReady(result.commitHash);
+         } catch (error) {
+           persistLimitFailure(error);
+           publish('error', { ...errorBody(classifyError(error)).error, step: activeStep, status: 'failed' });
+@@ -636,7 +648,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
+         return response(rest[0] === 'files' ? readStoryFile(repoDir, url.searchParams) : await searchStory(repoDir, url.searchParams));
+       }
+       const story = loadStory(id);
+-      if (rest[0] === 'state' && req.method === 'GET') return response({ ...stateSnapshot(story.repoDir), execution_mode: story.modelProfile.execution_mode, model_profile_name: story.modelProfile.name, recovery: readStoryRecoveryState(id, story.repoDir, stateDir, story.modelProfile.execution_mode) });
++      if (rest[0] === 'state' && req.method === 'GET') return response({ ...stateSnapshot(story.repoDir, await deskBudgets(story.modelProfile)), execution_mode: story.modelProfile.execution_mode, model_profile_name: story.modelProfile.name, recovery: readStoryRecoveryState(id, story.repoDir, stateDir, story.modelProfile.execution_mode) });
+       if (rest[0] === 'profile' && req.method === 'PATCH') {
+         const incoming = await req.json() as Record<string, unknown>; const profilePath = path.join(story.repoDir, 'narrative_profile.yaml');
+         const current = YAML.parse(readTextNormalized(profilePath)) ?? {}; const updated = NarrativeProfileSchema.parse({ ...current, ...incoming });
+@@ -725,10 +737,10 @@ export function readStoryRecoveryState(storyId: string, repoDir: string, stateDi
+ 
+ const corsHeaders = { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET,POST,PUT,PATCH,OPTIONS', 'Access-Control-Allow-Headers': 'Content-Type' };
+ function fileResponse(file: string): Response { return fs.existsSync(file) ? new Response(readTextNormalized(file), { headers: { ...corsHeaders, 'Content-Type': 'text/markdown; charset=utf-8' } }) : Response.json(errorBody({ status: 404, code: 'NOT_FOUND', message: 'Not found.' }), { status: 404, headers: corsHeaders }); }
+-function stateSnapshot(repoDir: string): Record<string, unknown> {
++function stateSnapshot(repoDir: string, budgets: DerivedContextBudgets): Record<string, unknown> {
+   const profileFile = path.join(repoDir, 'narrative_profile.yaml'); const taste = path.join(repoDir, 'reader_taste.md'); const compass = path.join(repoDir, 'macro_compass.md'); const showrunner = path.join(repoDir, 'desk_showrunner.md'); const stage = path.join(repoDir, 'desk_stage.md'); const events = path.join(repoDir, 'turn_events.json');
+-  const showrunnerExpanded = expandDesk(repoDir, 'desk_showrunner.md', 3500);
+-  const stageExpanded = expandDesk(repoDir, 'desk_stage.md', 800);
++  const showrunnerExpanded = expandDesk(repoDir, 'desk_showrunner.md', budgets.deskShowrunnerTokens);
++  const stageExpanded = expandDesk(repoDir, 'desk_stage.md', budgets.deskStageTokens);
+   const units = loadUnits(repoDir).units;
+   const staged = loadUnits(repoDir, 'staged').units;
+   const unitMeta: Record<string, { chapter_title?: string }> = {};
+diff --git a/apps/harness/src/sessionZero.ts b/apps/harness/src/sessionZero.ts
+index fbc2bb7..0ee3392 100644
+--- a/apps/harness/src/sessionZero.ts
++++ b/apps/harness/src/sessionZero.ts
+@@ -10,6 +10,7 @@ import {
+ } from '@story-harness/llm';
+ import {
+   commitUnit,
++  ensureRepoId,
+   initStoryRepo,
+   rebuildEntityIndex,
+   rebuildTimeline,
+@@ -26,20 +27,23 @@ import {
+   derivePreloadBudget,
+   fetchSlotCtx,
+   preloadFileBlock,
+-  preloadOmission,
+ } from './preloadBudget.ts';
+ import {
+   GENESIS_UNIT_ID,
++  extractT0Anchor,
+   isSettingKind,
+-  listArchiveSections,
++  listAllArchiveSections,
++  listArchiveDirs,
+   renderGenesisUnit,
+   seedDesks,
+   seedEntitiesFromFile,
+   seedThreadsAndTaste,
+-  selectThreadSections,
++  selectIntentSections,
+   writeReaderTaste,
+   type GenesisCallContext,
+ } from './genesisSeeding.ts';
++import { Slot0Writer } from './slot0Writer.ts';
++import { Slot1Session, type Slot1SessionOptions } from './slot1Session.ts';
+ import { cleanAuthorIntent, isValidAuthorIntent } from './authorIntent.ts';
+ import { loadPrompt } from './prompts.ts';
+ export { cleanAuthorIntent, isValidAuthorIntent };
+@@ -61,6 +65,8 @@ export interface SessionZeroOptions {
+   reasoningBudget?: number;
+   reasoningBudgetMessage?: string;
+   onTrace?: (event: LlmTraceEvent) => void;
++  /** Profile-derived settings for the Slot 1 session anchored once genesis is committed. */
++  slot1?: Partial<Pick<Slot1SessionOptions, 'ctxLimit' | 'deskShowrunnerBudget' | 'toolBudgetTokens' | 'nonToolBudgetTokens' | 'budgetMessage' | 'compactionWarnTokens'>>;
+ }
+ 
+ export interface IgniteStoryInput {
+@@ -93,8 +99,9 @@ export interface IgniteStoryResult {
+ /**
+  * Handles Session Zero (Story Genesis):
+  * - Interactive multi-turn brainstorm with Slot 1
+- * - igniteStory(): repo init, optional archive ingestion, author_intent.md synthesis (Slot 2),
+- *   single-job seeding calls (see genesisSeeding.ts), and genesis commit tagged unit_00.
++ * - igniteStory(): repo init and archive chunking, author_intent.md synthesis fixing T0, then
++ *   entities, open threads and desks conditioned on it (see genesisSeeding.ts), the genesis
++ *   commit tagged unit_00, and only then fresh Slot 1 and Slot 0 sessions.
+  */
+ export class SessionZeroService {
+   private readonly options: SessionZeroOptions;
+@@ -167,6 +174,43 @@ export class SessionZeroService {
+     return { reply: res.content.trim(), messages };
+   }
+ 
++  /** Premise, archive indexes, then sections in document order (model-selected if too large). */
++  private async buildIntentRequest(genesis: GenesisCallContext, repoDir: string, premise: string, intentPrompt: string): Promise<string> {
++    const indexText = listArchiveDirs(repoDir)
++      .map((dir) => `${dir}/INDEX.md`)
++      .filter((file) => fs.existsSync(path.join(repoDir, file)))
++      .map((file) => preloadFileBlock(file, readTextNormalized(path.join(repoDir, file))))
++      .join('\n\n');
++    const head = [`Premise:\n${premise}`, ...(indexText ? ['', indexText] : [])].join('\n');
++    let sections = listAllArchiveSections(repoDir);
++    if (sections.length === 0) return head;
++
++    const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, genesis.signal);
++    const budget = derivePreloadBudget(slotCtx, [intentPrompt, head].join('\n'));
++    const blockOf = (file: string) => preloadFileBlock(file, readTextNormalized(path.join(repoDir, file)));
++    if (countTokens(sections.map((s) => blockOf(s.path)).join('\n\n')) > budget) {
++      sections = await selectIntentSections(genesis, repoDir, premise, indexText);
++    }
++    const preload = createPreload(budget);
++    for (const section of sections) preload.add(blockOf(section.path), `Omitted (does not fit): ${section.path}`);
++    return sections.length > 0 ? `${head}\n\n${preload.text()}` : head;
++  }
++
++  /** Discards any earlier session state and anchors Slot 1 and Slot 0 to the committed repo. */
++  private async anchorSlotSessions(repoDir: string, storyId: string, repoId: string, signal?: AbortSignal): Promise<void> {
++    const { client, scheduler, slot2Service, promptsDir, stateDir } = this.options;
++    if (!stateDir) return;
++    const stateFile = path.join(stateDir, `${storyId}.json`);
++    let state: Record<string, unknown> = {};
++    try { state = JSON.parse(readTextNormalized(stateFile)) as Record<string, unknown>; } catch { /* nothing to keep */ }
++    const { slot1Messages: _messages, slot1PendingNotes: _notes, checkpoints: _checkpoints, ...rest } = state;
++    writeTextNormalized(stateFile, JSON.stringify({ ...rest, repoId }, null, 2) + '\n');
++    const ctxLimit = this.options.slot1?.ctxLimit ?? await fetchSlotCtx(client, this.options.fallbackNCtx, signal);
++    // The constructor builds the initial messages, checkpoints unit_00 and persists both.
++    new Slot1Session({ ...this.options.slot1, client, scheduler, slot2Service, repoDir, promptsDir, stateDir, ctxLimit });
++    new Slot0Writer({ client, scheduler, promptsDir, stateDir, storyId }).anchorFreshSet(storyId, repoId);
++  }
++
+   /**
+    * Initializes the archive repository, bootstraps author_intent.md (Slot 2) and starter
+    * entities/desks (Slot 2), and creates the initial genesis commit tagged unit_00.
+@@ -190,7 +234,7 @@ export class SessionZeroService {
+       currentPhase = phase;
+       input.onPhase?.(phase);
+     };
+-    const stateFile = this.options.stateDir ? path.join(this.options.stateDir, `${path.basename(repoDir)}.json`) : undefined;
++    const stateFile = this.options.stateDir ? path.join(this.options.stateDir, `${storyId}.json`) : undefined;
+     let runtime: Record<string, unknown> = {};
+     let ignition: Record<string, unknown> = {};
+     const saveIgnition = () => {
+@@ -206,10 +250,10 @@ export class SessionZeroService {
+       if (this.options.stateDir) reconcileStoryState(this.options.stateDir, storyId, repoDir);
+       try { if (stateFile && fs.existsSync(stateFile)) runtime = JSON.parse(readTextNormalized(stateFile)) as Record<string, unknown>; } catch { /* replace corrupt runtime state */ }
+       if (runtime.ignition && typeof runtime.ignition === 'object') ignition = runtime.ignition as Record<string, unknown>;
++      const repoId = ensureRepoId(repoDir)!;
+       input.onCheckpoint?.('repo', 'done');
+       if (input.readerTaste?.trim()) writeReaderTaste(repoDir, input.readerTaste);
+       if (input.gitAuthor) {
+-        const fs = await import('node:fs');
+         fs.appendFileSync(
+           path.join(repoDir, '.git', 'config'),
+           `\n[user]\n\tname = ${input.gitAuthor.name}\n\temail = ${input.gitAuthor.email}\n`,
+@@ -217,27 +261,26 @@ export class SessionZeroService {
+         );
+       }
+ 
+-      let archiveSummary = typeof ignition.archiveSummary === 'string' ? ignition.archiveSummary : '';
+-      let starterArchiveIndex = typeof ignition.starterArchiveIndex === 'string' ? ignition.starterArchiveIndex : '';
+-      let starterArchiveDir = typeof ignition.archiveDir === 'string' ? ignition.archiveDir : '';
+-      let starterArchiveIndexPath = typeof ignition.archiveIndexPath === 'string' ? ignition.archiveIndexPath : '';
++      // 1. Copy and chunk the archive. No model is called here.
++      // A chunked archive is never copied again: a resume may name its source differently.
++      const chunked = ignition.ingest_done === true && listArchiveDirs(repoDir).length > 0;
+       const shouldIngest = !!input.seedArchive
+         && input.ingestAction !== 'skip'
+         && input.ingestCompleted !== true
+-        && (input.ingestAction === 'continue' || input.ingestCompleted === false || ignition.ingest_done !== true);
++        && !chunked;
+       if (input.ingestAction === 'skip') {
+         const message = 'Skipped remaining ingestion; kept existing entities.';
+-        ignition = { ...ignition, ingest_done: true, ingestCompleted: true, indexes_done: false, bootstrap_done: false };
++        ignition = { ...ignition, ingest_done: true, seeding_skipped: true, entities_done: false, threads_done: false, bootstrap_done: false };
+         saveIgnition();
+-        input.onIngestionComplete?.(true);
+         input.onCheckpoint?.('archives', 'skipped', message);
+         input.onCheckpoint?.('entities', 'skipped', message);
+       } else if (shouldIngest) {
+-        ignition = { ...ignition, ingestCompleted: false };
++        // An unfinished canon pass invalidates everything built from it.
++        ignition = { ...ignition, ingestCompleted: false, entities_done: false, threads_done: false, bootstrap_done: false };
+         saveIgnition();
+         input.onCheckpoint?.('archives', 'running');
+         setPhase('splitting_bible');
+-        const ingested = await this.options.slot2Service.ingestArchive(repoDir, {
++        await this.options.slot2Service.ingestArchive(repoDir, {
+           ...input.seedArchive!,
+           resumePartial: input.ingestAction === 'continue' || input.ingestCompleted === false,
+           ingestMaxSteps: input.ingestMaxSteps,
+@@ -245,62 +288,13 @@ export class SessionZeroService {
+           onProgress: input.onProgress,
+           onPhase: setPhase,
+         });
+-        starterArchiveDir = ingested.archiveDir;
+-        starterArchiveIndexPath = ingested.indexPath;
+-        const idxPath = path.join(repoDir, ingested.indexPath);
+-        try {
+-          starterArchiveIndex = readTextNormalized(idxPath).trim();
+-          archiveSummary = summarizeArchiveIndex(starterArchiveIndex);
+-        } catch {
+-          archiveSummary = `Ingested archive at ${ingested.archiveDir}`;
+-        }
+-        ignition = {
+-          ...ignition,
+-          ingest_done: true,
+-          ingestCompleted: true,
+-          archiveSummary,
+-          starterArchiveIndex,
+-          archiveDir: starterArchiveDir,
+-          archiveIndexPath: starterArchiveIndexPath,
+-        };
++        ignition = { ...ignition, ingest_done: true };
+         saveIgnition();
+-        input.onIngestionComplete?.(true);
+         input.onCheckpoint?.('archives', 'done');
+       } else {
+-        if (input.seedArchive && input.ingestCompleted === undefined && ignition.ingest_done === true) {
+-          ignition = { ...ignition, ingestCompleted: true };
+-          saveIgnition();
+-          input.onIngestionComplete?.(true);
+-        }
+         input.onCheckpoint?.('archives', 'skipped');
+       }
+ 
+-      if (!starterArchiveDir && input.seedArchive) {
+-        const safeName = input.seedArchive.sourceName
+-          .toLowerCase()
+-          .replace(/[^a-z0-9_]+/g, '_')
+-          .replace(/^_+|_+$/g, '');
+-        const candidate = `archives/${safeName}`;
+-        if (safeName && fs.existsSync(path.join(repoDir, candidate))) {
+-          starterArchiveDir = candidate;
+-          starterArchiveIndexPath = `${candidate}/INDEX.md`;
+-        }
+-      }
+-      const archiveDirs = listArchiveDirs(repoDir, starterArchiveDir);
+-      starterArchiveDir = archiveDirs[0] ?? '';
+-      starterArchiveIndexPath = starterArchiveDir && fs.existsSync(path.join(repoDir, starterArchiveDir, 'INDEX.md'))
+-        ? `${starterArchiveDir}/INDEX.md`
+-        : '';
+-
+-      if (ignition.indexes_done !== true) {
+-        // Refresh deterministic indexes before Author synthesis and genesis bootstrap.
+-        setPhase('refreshing_indexes');
+-        rebuildEntityIndex(repoDir);
+-        rebuildTimeline(repoDir);
+-        ignition = { ...ignition, indexes_done: true };
+-        saveIgnition();
+-      }
+-
+       const genesis: GenesisCallContext = {
+         client: this.options.client,
+         scheduler: this.options.scheduler,
+@@ -308,17 +302,7 @@ export class SessionZeroService {
+         signal: input.signal,
+         storyId,
+       };
+-      const seedThreads = async () => {
+-        if (ignition.bootstrap_done === true || ignition.threads_done === true) return;
+-        const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, input.signal);
+-        await seedThreadsAndTaste(genesis, repoDir, buildThreadContext(repoDir, input.premise, slotCtx));
+-        ignition = { ...ignition, threads_done: true };
+-        saveIgnition();
+-      };
+-      // With archive entities already on disk, threads go first so the intent digest sees them.
+-      if (hasEntities(repoDir)) await seedThreads();
+-
+-      // 1. Slot 2 drafts author_intent.md so Slot 1 stays a persistent Author session.
++      // 2. Slot 2 fixes T0 in author_intent.md; everything seeded afterwards is conditioned on it.
+       setPhase('synthesizing_intent');
+       input.onCheckpoint?.('intent', ignition.intent_done === true ? 'skipped' : 'running');
+       let authorIntent = typeof ignition.authorIntent === 'string' ? ignition.authorIntent : '';
+@@ -338,29 +322,10 @@ export class SessionZeroService {
+         }
+       }
+       if (ignition.intent_done !== true) {
+-        const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, input.signal);
++        ignition = { ...ignition, intent_done: false, entities_done: false, threads_done: false, bootstrap_done: false, seeded_sections: [] };
++        saveIgnition();
+         const intentPrompt = loadPrompt('slot1_author_intent', this.options.promptsDir);
+-        const requestHead = [
+-          `Premise:\n${input.premise}`,
+-          ...(archiveSummary ? ['', `Concise Seed Archive Summary:\n${archiveSummary}`] : []),
+-        ];
+-        // System message plus the user message as sent, without the digest body.
+-        const fixedInputText = [intentPrompt, ...requestHead, '', 'On-Disk Canon Digest:'].join('\n');
+-        const canonDigestBudget = Math.max(256, derivePreloadBudget(slotCtx, fixedInputText));
+-        const canonDigest = buildCanonDigest(
+-          repoDir,
+-          starterArchiveDir,
+-          starterArchiveIndexPath,
+-          canonDigestBudget
+-        );
+-        const baseIntentRequest = [
+-          ...requestHead,
+-          ...(canonDigest ? [
+-            '',
+-            `On-Disk Canon Digest (token budget: ${canonDigestBudget}):`,
+-            canonDigest,
+-          ] : []),
+-        ].join('\n');
++        const baseIntentRequest = await this.buildIntentRequest(genesis, repoDir, input.premise, intentPrompt);
+         const requestIntent = async (content: string, phase: 'genesis_intent' | 'genesis_intent_retry') => this.options.scheduler.run(
+           { role: 'assistant', priority: 'HIGH', signal: input.signal },
+           (slotSignal, physicalSlotId) => this.options.client.chatCompletions({
+@@ -388,7 +353,7 @@ export class SessionZeroService {
+           generatedIntent = await requestIntent([
+             baseIntentRequest,
+             '',
+-            'Correction: return a non-empty, concrete author_intent.md with no [PENDING: placeholders and no Runtime Meter footer. Use the premise and supplied canon digest. Output only the Markdown document.',
++            'Correction: return a non-empty, concrete author_intent.md with no [PENDING: placeholders and no Runtime Meter footer. Use the premise and supplied archive text. Output only the Markdown document.',
+           ].join('\n'), 'genesis_intent_retry');
+           authorIntent = this.cleanAndTraceAuthorIntent(generatedIntent.content, storyId);
+         }
+@@ -408,16 +373,58 @@ export class SessionZeroService {
+         writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
+       }
+ 
+-      // 2. Single-job seeding: entities (if ingestion left none), open threads, then desks.
++      // 3. Entities, sorted into Invariants / Stage / Showrunner against T0.
++      const t0Anchor = extractT0Anchor(authorIntent);
++      if (ignition.bootstrap_done !== true) input.onCheckpoint?.('entities', 'running');
++      if (ignition.entities_done !== true && ignition.bootstrap_done !== true) {
++        const fromIntent = () => seedEntitiesFromFile(genesis, repoDir, 'author_intent.md', new Map(), { citeSource: false, t0Anchor });
++        if (ignition.seeding_skipped === true) {
++          if (!hasEntities(repoDir)) await fromIntent();
++        } else if (listAllArchiveSections(repoDir).length > 0) {
++          setPhase('ingesting_canon');
++          const seeded = new Set(Array.isArray(ignition.seeded_sections) ? ignition.seeded_sections.map(String) : []);
++          await this.options.slot2Service.seedArchiveEntities(repoDir, {
++            t0Anchor,
++            done: seeded,
++            onSectionSeeded: (section) => {
++              seeded.add(section);
++              ignition = { ...ignition, seeded_sections: [...seeded] };
++              saveIgnition();
++            },
++            ingestMaxSteps: input.ingestMaxSteps,
++            signal: input.signal,
++            onProgress: input.onProgress,
++          });
++          if (!hasEntities(repoDir)) await fromIntent();
++        } else {
++          await fromIntent();
++        }
++        ignition = { ...ignition, entities_done: true };
++        saveIgnition();
++      }
++      if (input.seedArchive || input.ingestAction === 'skip') {
++        ignition = { ...ignition, ingestCompleted: true };
++        saveIgnition();
++        if (input.ingestCompleted !== true) input.onIngestionComplete?.(true);
++      }
++
++      // 4. Deterministic indexes, which the thread and desk calls read.
++      setPhase('refreshing_indexes');
++      rebuildEntityIndex(repoDir);
++      rebuildTimeline(repoDir);
++      ignition = { ...ignition, indexes_done: true };
++      saveIgnition();
++
+       if (ignition.bootstrap_done !== true) {
+-        input.onCheckpoint?.('entities', 'running');
+-        if (!hasEntities(repoDir)) {
+-          await seedEntitiesFromFile(genesis, repoDir, 'author_intent.md', new Map(), { citeSource: false });
++        // 5. Threads still open at T0.
++        if (ignition.threads_done !== true) {
++          await seedThreadsAndTaste(genesis, repoDir, buildThreadContext(repoDir, input.premise));
++          ignition = { ...ignition, threads_done: true };
++          saveIgnition();
+         }
+-        rebuildEntityIndex(repoDir);
+-        await seedThreads();
+-        const { offStage } = await seedDesks(genesis, repoDir);
+-        ignition = { ...ignition, bootstrap_done: true, off_stage: offStage };
++        // 6. Desks.
++        const desks = await seedDesks(genesis, repoDir);
++        ignition = { ...ignition, bootstrap_done: true, lod0: desks.lod0, lod1: desks.lod1, off_stage: desks.offStage };
+         saveIgnition();
+         input.onCheckpoint?.('entities', 'done');
+       } else {
+@@ -451,16 +458,20 @@ export class SessionZeroService {
+         });
+       };
+ 
+-      const offStage = Array.isArray(ignition.off_stage) ? ignition.off_stage.map(String) : [];
+-      let bootstrapIssues = validateGenesisBootstrap(repoDir, offStage);
++      const slugList = (value: unknown) => Array.isArray(value) ? value.map(String) : [];
++      const offStage = slugList(ignition.off_stage);
++      const lod0 = slugList(ignition.lod0);
++      const lod1 = slugList(ignition.lod1);
++      let bootstrapIssues = validateGenesisBootstrap(repoDir, offStage, lod0);
+       if (bootstrapIssues.length > 0) {
+         await repair([
+           'Repair these deterministic Session Zero bootstrap issues without running git commit:',
+           ...bootstrapIssues.map((issue) => `- ${issue}`),
+-          'Preserve established canon and Epoch names. Keep active core cast linked from desk_stage.md with valid #<epoch>/Stage pointers and concrete ### Stage subsections.',
++          'Preserve established canon and Epoch names. Entities in the opening scene need #Invariants and #<epoch>/Stage pointers on desk_stage.md with concrete ### Stage subsections.',
++          ...(lod1.length > 0 ? [`Keep these on desk_stage.md as #Invariants only: ${lod1.join(', ')}.`] : []),
+           ...(offStage.length > 0 ? [`Keep these off-stage entities OFF desk_stage.md: ${offStage.join(', ')}.`] : []),
+         ].join('\n'), 'slot2_bootstrap_repair');
+-        bootstrapIssues = validateGenesisBootstrap(repoDir, offStage);
++        bootstrapIssues = validateGenesisBootstrap(repoDir, offStage, lod0);
+         if (bootstrapIssues.length > 0) {
+           throw new Error(`Genesis bootstrap validation failed after repair: ${bootstrapIssues.join('; ')}`);
+         }
+@@ -482,6 +493,8 @@ export class SessionZeroService {
+         }
+       }
+ 
++      // 7. Only a committed genesis gets slot sessions.
++      await this.anchorSlotSessions(repoDir, storyId, repoId, input.signal);
+       input.onCheckpoint?.('unit_00', 'done');
+ 
+       return {
+@@ -500,7 +513,11 @@ export class SessionZeroService {
+   }
+ }
+ 
+-export function validateGenesisBootstrap(repoDir: string, offStage: string[] = []): string[] {
++/**
++ * An entity linked from desk_stage.md by #Invariants alone is valid (LOD 1). Stage content is
++ * required when the desk points at it, or when the entity is in `lod0`.
++ */
++export function validateGenesisBootstrap(repoDir: string, offStage: string[] = [], lod0: string[] = []): string[] {
+   const issues: string[] = [];
+   const intentPath = path.join(repoDir, 'author_intent.md');
+   if (!fs.existsSync(intentPath) || !isValidAuthorIntent(readTextNormalized(intentPath))) {
+@@ -547,209 +564,34 @@ export function validateGenesisBootstrap(repoDir: string, offStage: string[] = [
+     if (countTokens(entity.invariantsRaw) <= 0) {
+       issues.push(`Active core entity entities/${entity.slug}.md must have non-empty H2 ## Invariants; H1 # Invariants is ignored by the parser.`);
+     }
++    if (!deskLinks.some((link) => link.slug === entity.slug && link.fragment === 'Invariants')) {
++      issues.push(`desk_stage.md must include [[entities/${entity.slug}.md#Invariants]] for the active cast.`);
++    }
++    const hasStagePointer = deskLinks.some((link) => link.slug === entity.slug && /(?:^|\/)Stage$/.test(link.fragment));
++    if (!hasStagePointer && !lod0.includes(entity.slug)) continue;
+     const stageContent = entity.epochs
+       .map((epoch) => epoch.sections.Stage?.trim() ?? '')
+       .find((content) => content.length > 0);
+     if (!stageContent) {
+       issues.push(`Active core entity entities/${entity.slug}.md linked from desk_stage.md must contain non-empty ### Stage content.`);
+     }
+-    if (!deskLinks.some((link) => link.slug === entity.slug && link.fragment === 'Invariants')) {
+-      issues.push(`desk_stage.md must include [[entities/${entity.slug}.md#Invariants]] for the active cast.`);
+-    }
+-    if (!deskLinks.some((link) => link.slug === entity.slug && /(?:^|\/)Stage$/.test(link.fragment))) {
++    if (!hasStagePointer) {
+       issues.push(`desk_stage.md must point to entities/${entity.slug}.md#<epoch>/Stage.`);
+     }
+   }
+   return issues;
+ }
+ 
+-function buildCanonDigest(
+-  repoDir: string,
+-  archiveDir: string,
+-  archiveIndexPath: string,
+-  budgetTokens: number
+-): string {
+-  const entityDir = path.join(repoDir, 'entities');
+-  const entityFiles = fs.existsSync(entityDir)
+-    ? fs.readdirSync(entityDir)
+-      .filter((name) => /\.md$/i.test(name) && name.toLowerCase() !== 'index.md')
+-      .sort((a, b) => a.localeCompare(b))
+-      .map((name) => ({ label: `entities/${name}`, content: readTextNormalized(path.join(entityDir, name)) }))
+-    : [];
+-  const debtsPath = path.join(repoDir, 'debts.yaml');
+-  const debts = fs.existsSync(debtsPath) ? readTextNormalized(debtsPath) : '';
+-  const archiveDirs = listArchiveDirs(repoDir, archiveDir);
+-  const archiveIndexes = archiveDirs
+-    .map((dir) => dir === archiveDir && archiveIndexPath ? archiveIndexPath : `${dir}/INDEX.md`)
+-    .filter((file) => fs.existsSync(path.join(repoDir, file)))
+-    .map((file) => ({ label: file, content: readTextNormalized(path.join(repoDir, file)) }));
+-  const archiveFiles = archiveDirs
+-    .flatMap((dir) => listMarkdownFiles(path.join(repoDir, dir)))
+-    .filter((file) => path.basename(file).toLowerCase() !== 'index.md');
+-  const openingSections = collectOpeningArchiveSections(repoDir, archiveFiles);
+-
+-  if (entityFiles.length === 0 && !debts && archiveIndexes.length === 0 && openingSections.length === 0) return '';
+-
+-  const blocks: string[] = ['# On-Disk Canon Digest'];
+-  const addFullBlock = (heading: string, fileBlocks: Array<{ label: string; content: string }>) => {
+-    const headingBlock = `## ${heading}`;
+-    if (countTokens([blocks.join('\n\n'), headingBlock].filter(Boolean).join('\n\n')) > budgetTokens) return;
+-    blocks.push(headingBlock);
+-    for (const file of fileBlocks) {
+-      const fileBlock = `#### ${file.label}\n${file.content.trim()}`;
+-      const candidate = [...blocks, fileBlock].join('\n\n');
+-      if (countTokens(candidate) <= budgetTokens) {
+-        blocks.push(fileBlock);
+-      } else {
+-        const omission = `Omitted: ${file.label} — full content does not fit the remaining canon-digest token budget.`;
+-        if (countTokens([...blocks, omission].join('\n\n')) <= budgetTokens) blocks.push(omission);
+-      }
+-    }
+-  };
+-
+-  addFullBlock('Existing entities', entityFiles);
+-
+-  blocks.push('## Opening hooks: debts.yaml');
+-  if (debts) {
+-    const candidate = [...blocks, debts.trim()].join('\n\n');
+-    if (countTokens(candidate) <= budgetTokens) blocks.push(debts.trim());
+-    else {
+-      const omission = 'Omitted: debts.yaml — full content does not fit the remaining canon-digest token budget.';
+-      if (countTokens([...blocks, omission].join('\n\n')) <= budgetTokens) blocks.push(omission);
+-    }
+-  } else {
+-    blocks.push('(none)');
+-  }
+-
+-  blocks.push('## Story Bible archive');
+-  if (archiveDirs.length > 0) {
+-    blocks.push(`${archiveDirs.length === 1 ? 'Archive directory' : 'Archive directories'}: ${archiveDirs.join(', ')}`);
+-  } else {
+-    blocks.push('(no archive directory found)');
+-  }
+-  if (archiveIndexes.length > 0) {
+-    blocks.push(`Actual archive index path${archiveIndexes.length === 1 ? '' : 's'}: ${archiveIndexes.map((entry) => entry.label).join(', ')}`);
+-  } else {
+-    blocks.push('(no archive INDEX.md found)');
+-  }
+-  addFullBlock('Archive indexes', archiveIndexes);
+-
+-  blocks.push('### Relevant opening source text');
+-  for (const section of openingSections) {
+-    const sectionBlock = `#### ${section.label}\n${section.content.trim()}`;
+-    const candidate = [...blocks, sectionBlock].join('\n\n');
+-    if (countTokens(candidate) <= budgetTokens) {
+-      blocks.push(sectionBlock);
+-    } else {
+-      const omission = `Omitted: ${section.label} — full section does not fit the remaining canon-digest token budget.`;
+-      if (countTokens([...blocks, omission].join('\n\n')) <= budgetTokens) blocks.push(omission);
+-    }
+-  }
+-  if (openingSections.length === 0) blocks.push('(no matching opening section found)');
+-
+-  return blocks.join('\n\n').trim();
+-}
+-
+ function hasEntities(repoDir: string): boolean {
+   const dir = path.join(repoDir, 'entities');
+   return fs.existsSync(dir) && fs.readdirSync(dir).some((name) => /\.md$/i.test(name) && name.toLowerCase() !== 'index.md');
+ }
+ 
+-/** Premise, then intro/theme/timeline files (author_intent.md when there is no archive). */
+-function buildThreadContext(repoDir: string, premise: string, slotCtx: number): string {
+-  const sections = listArchiveDirs(repoDir, '').flatMap((dir) => selectThreadSections(listArchiveSections(repoDir, dir)));
+-  const files = sections.length > 0 ? sections.map((s) => s.path) : ['author_intent.md'];
+-  const preload = createPreload(derivePreloadBudget(slotCtx, premise));
+-  if (premise.trim()) preload.require(`#### Premise\n${premise.trim()}`);
+-  for (const file of files) {
+-    const full = path.join(repoDir, file);
+-    if (fs.existsSync(full)) preload.add(preloadFileBlock(file, readTextNormalized(full)), `Omitted (does not fit): ${file}`);
+-  }
+-  return preload.text();
+-}
+-
+-function listArchiveDirs(repoDir: string, preferredDir: string): string[] {
+-  const archiveRoot = path.join(repoDir, 'archives');
+-  if (!fs.existsSync(archiveRoot)) return [];
+-  const existing = fs.readdirSync(archiveRoot, { withFileTypes: true })
+-    .filter((entry) => entry.isDirectory())
+-    .map((entry) => `archives/${entry.name}`)
+-    .sort((a, b) => a.localeCompare(b));
+-  return preferredDir && existing.includes(preferredDir)
+-    ? [preferredDir, ...existing.filter((dir) => dir !== preferredDir)]
+-    : existing;
+-}
+-
+-function listMarkdownFiles(dir: string): string[] {
+-  if (!fs.existsSync(dir)) return [];
+-  const files: string[] = [];
+-  const visit = (current: string) => {
+-    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+-      const fullPath = path.join(current, entry.name);
+-      if (entry.isDirectory()) visit(fullPath);
+-      else if (entry.isFile() && /\.md$/i.test(entry.name)) files.push(fullPath);
+-    }
+-  };
+-  visit(dir);
+-  return files.sort((a, b) => a.localeCompare(b));
+-}
+-
+-function collectOpeningArchiveSections(repoDir: string, files: string[]): Array<{ label: string; content: string }> {
+-  const matches: Array<{ label: string; content: string }> = [];
+-  for (const file of files) {
+-    const siblingSectionsDir = path.join(path.dirname(file), 'sections');
+-    if (fs.existsSync(siblingSectionsDir) && listMarkdownFiles(siblingSectionsDir).length > 0) continue;
+-    const text = readTextNormalized(file);
+-    const lines = text.split('\n');
+-    for (let index = 0; index < lines.length; index++) {
+-      const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(lines[index]!);
+-      if (!heading || !/\b(intro(?:duction)?|premise|theme|timeline|opening|overview|summary)\b/i.test(heading[2]!)) continue;
+-      const level = heading[1]!.length;
+-      let end = index + 1;
+-      while (end < lines.length) {
+-        const nextHeading = /^(#{1,6})\s+/.exec(lines[end]!);
+-        if (nextHeading && nextHeading[1]!.length <= level) break;
+-        end++;
+-      }
+-      const sectionTitle = heading[2]!;
+-      const sectionText = lines.slice(index, end).join('\n');
+-      if (/^\s*(opening|overview)\s*$/i.test(sectionTitle)
+-        && /^#{2,6}\s+(?:intro(?:duction)?|premise|timeline|theme)\b/im.test(sectionText)) {
+-        continue;
+-      }
+-      matches.push({
+-        label: path.relative(repoDir, file).replace(/\\/g, '/'),
+-        content: lines.slice(index, end).join('\n'),
+-      });
+-    }
+-  }
+-  matches.sort((a, b) => openingSectionPriority(a.content) - openingSectionPriority(b.content));
+-  if (matches.length > 0) return matches;
+-  const firstSource = files[0];
+-  return firstSource
+-    ? [{ label: path.relative(repoDir, firstSource).replace(/\\/g, '/'), content: readTextNormalized(firstSource) }]
+-    : [];
+-}
+-
+-function openingSectionPriority(section: string): number {
+-  const heading = section.match(/^#{1,6}\s+(.+)$/m)?.[1] ?? '';
+-  if (/\b(intro(?:duction)?|premise|overview)\b/i.test(heading)) return 0;
+-  if (/\btimeline\b/i.test(heading)) return 1;
+-  if (/\btheme\b/i.test(heading)) return 2;
+-  return 3;
+-}
+-
+-function summarizeArchiveIndex(index: string): string {
+-  const lines = index.split('\n').map((line) => line.trim()).filter(Boolean);
+-  const summaryHeading = lines.findIndex((line) => /^#{1,3}\s+(summary|overview|canon summary)\b/i.test(line));
+-  let selected: string[];
+-  if (summaryHeading >= 0) {
+-    const afterHeading = lines.slice(summaryHeading + 1);
+-    const nextHeading = afterHeading.findIndex((line) => /^#{1,3}\s/.test(line));
+-    selected = afterHeading.slice(0, nextHeading >= 0 ? nextHeading : undefined);
+-  } else {
+-    selected = lines.filter((line) => !/^#{1,6}\s/.test(line) && !/^[-*]\s+\[[^\]]+\]\([^)]*\)/.test(line));
+-  }
+-  const summary = selected.join('\n').slice(0, 1800).trim();
+-  return summary || 'The archive INDEX.md is a navigation-only table of contents; consult its linked source sections for canon.';
++/** The T0 document, the entity index and the premise: what decides which threads are open. */
++function buildThreadContext(repoDir: string, premise: string): string {
++  return [
++    ...(premise.trim() ? [`#### Premise\n${premise.trim()}`] : []),
++    ...['author_intent.md', 'entities/INDEX.md']
++      .map((file) => preloadFileBlock(file, readTextNormalized(path.join(repoDir, file)))),
++  ].join('\n\n');
+ }
+diff --git a/apps/harness/src/slot0Writer.ts b/apps/harness/src/slot0Writer.ts
+index 0895137..022e77f 100644
+--- a/apps/harness/src/slot0Writer.ts
++++ b/apps/harness/src/slot0Writer.ts
+@@ -301,6 +301,11 @@ export class Slot0Writer {
+     return storyId ? this.loadSet(storyId) : undefined;
+   }
+ 
++  /** Replaces whatever is on file with an empty set stamped for this repo. */
++  anchorFreshSet(storyId: string, repoId: string): void {
++    this.saveSet(storyId, { repoId, setId: randomUUID(), signature: '', messages: [], deskSnapshot: [] });
++  }
++
+   /** Strikes the set: clears the tape and any uncommitted turn, and erases slot 0 (best effort). */
+   async resetStandingSet(storyId = this.options.storyId): Promise<void> {
+     for (const id of storyId ? [storyId] : [...this.sets.keys()]) {
+diff --git a/apps/harness/src/slot2Service.ts b/apps/harness/src/slot2Service.ts
+index 7547e4b..60edf3d 100644
+--- a/apps/harness/src/slot2Service.ts
++++ b/apps/harness/src/slot2Service.ts
+@@ -29,7 +29,7 @@ import {
+   preloadFileBlock,
+   preloadOmission,
+ } from './preloadBudget.ts';
+-import { citedSources, listArchiveSections, seedEntitiesFromFile, selectEntitySections } from './genesisSeeding.ts';
++import { citedSources, listAllArchiveSections, listArchiveSections, seedEntitiesFromFile } from './genesisSeeding.ts';
+ import { loadPrompt } from './prompts.ts';
+ 
+ export interface Slot2ServiceOptions {
+@@ -98,16 +98,30 @@ export interface IngestArchiveInput {
+   resumePartial?: boolean;
+   /** Per-run continuation budget; the profile default remains unchanged. */
+   ingestMaxSteps?: number;
+-  /** Whole-ingest duration fuse; defaults to SLOT2_INGEST_MAX_DURATION_MS or 10 minutes. */
++  signal?: AbortSignal;
++  onProgress?: (ev: Slot2ProgressEvent) => void;
++  onPhase?: (phase: 'splitting_bible') => void;
++}
++
++export interface SeedArchiveEntitiesInput {
++  /** Where the story begins, taken from author_intent.md. */
++  t0Anchor?: string;
++  /** Sections an earlier run already processed, including those that yielded nothing. */
++  done?: Iterable<string>;
++  onSectionSeeded?: (path: string) => void;
++  ingestMaxSteps?: number;
++  /** Whole-pass duration fuse; defaults to SLOT2_INGEST_MAX_DURATION_MS or 10 minutes. */
+   ingestMaxDurationMs?: number;
+   signal?: AbortSignal;
+   onProgress?: (ev: Slot2ProgressEvent) => void;
+-  onPhase?: (phase: 'splitting_bible' | 'ingesting_canon') => void;
+ }
+ 
+ export interface IngestArchiveResult {
+   archiveDir: string;
+   indexPath: string;
++}
++
++export interface SeedArchiveEntitiesResult {
+   stepsUsed: number;
+   erasedSlot: number | null;
+ }
+@@ -237,7 +251,12 @@ export function splitLongMarkdownArchive(archiveDir: string, lineThreshold = 100
+       'Deterministic section map for long Markdown sources. Source files remain archived unchanged.',
+       '',
+       '## Sections',
+-      ...sections.map((section) => `- [${section.heading}](./${toPosixPath(section.relativePath)}) — ${section.lineCount} lines, ${formatApproxTokens(section.approxTokens ?? 0)} (source: ${section.source})`),
++      ...sources.flatMap((source) => {
++        const parts = sections.filter((section) => section.source === source);
++        // A source short enough to stay whole is its own section.
++        if (parts.length === 0) return [`- [${source}](./${source})`];
++        return parts.map((section) => `- [${section.heading}](./${toPosixPath(section.relativePath)}) — ${section.lineCount} lines, ${formatApproxTokens(section.approxTokens ?? 0)} (source: ${section.source})`);
++      }),
+       '',
+     ].join('\n');
+     writeTextNormalized(path.join(archiveDir, 'INDEX.md'), toc);
+@@ -642,8 +661,8 @@ export class Slot2Service {
+   }
+ 
+   /**
+-   * Ingests a local file/directory or external source into archives/<sourceName>/,
+-   * runs Slot 2 to build archives/<sourceName>/INDEX.md + starter entities, and erases Slot 2 afterward.
++   * Copies a local file/directory or external source into archives/<sourceName>/ and builds its
++   * INDEX.md deterministically. No model is called; entities are seeded after author intent.
+    */
+   async ingestArchive(
+     repoDir: string,
+@@ -762,43 +781,19 @@ export class Slot2Service {
+       ].join('\n'));
+     }
+ 
+-    let stepsUsed = 0;
+-    let erasedSlot: number | null = null;
+-    try {
+-      input.onPhase?.('ingesting_canon');
+-      await this.seedArchiveEntities(repoDir, archiveRelDir, input, (step) => { stepsUsed = step; });
+-    } finally {
+-      // Resolved here: the first run() above is what may learn the server's slot count.
+-      const assistantSlot = this.options.scheduler.resolveSlot('assistant');
+-      try {
+-        await this.options.client.eraseSlot(assistantSlot);
+-        erasedSlot = assistantSlot;
+-      } catch (error) {
+-        if (!isUnsupportedSlotErase(error)) throw error;
+-      }
+-    }
+-
+     return {
+       archiveDir: archiveRelDir,
+       indexPath: `${archiveRelDir}/INDEX.md`,
+-      stepsUsed,
+-      erasedSlot,
+     };
+   }
+ 
+-  /** One small call per selected opening section, under one step and duration budget. */
+-  private async seedArchiveEntities(
+-    repoDir: string,
+-    archiveRelDir: string,
+-    input: IngestArchiveInput,
+-    onStep: (step: number) => void
+-  ): Promise<void> {
++  /** One small call per archive section, in document order, under one step and duration budget. */
++  async seedArchiveEntities(repoDir: string, input: SeedArchiveEntitiesInput = {}): Promise<SeedArchiveEntitiesResult> {
+     const envDuration = Number(process.env.SLOT2_INGEST_MAX_DURATION_MS ?? 600_000);
+     const maxDurationMs = input.ingestMaxDurationMs ?? (Number.isFinite(envDuration) && envDuration >= 0 ? envDuration : 600_000);
+     const maxSteps = input.ingestMaxSteps ?? this.options.maxSteps ?? 25;
+-    const done = input.resumePartial ? citedSources(repoDir) : new Set<string>();
+-    const sections = selectEntitySections(listArchiveSections(repoDir, archiveRelDir))
+-      .filter((section) => !done.has(section.path));
++    const done = new Set([...citedSources(repoDir), ...(input.done ?? [])]);
++    const sections = listAllArchiveSections(repoDir).filter((section) => !done.has(section.path));
+     const created: Parameters<typeof seedEntitiesFromFile>[3] = new Map();
+     const startedAt = performance.now();
+     const deadline = AbortSignal.timeout(Math.min(maxDurationMs, 2 ** 31 - 1));
+@@ -808,24 +803,38 @@ export class Slot2Service {
+       reason, stepsUsed: step, maxSteps, elapsedMs: performance.now() - startedAt, maxDurationMs,
+     });
+ 
+-    for (const section of sections) {
+-      input.signal?.throwIfAborted();
+-      if (performance.now() - startedAt >= maxDurationMs) throw limit('max_duration');
+-      if (step >= maxSteps) throw limit('max_steps');
+-      step += 1;
+-      input.onProgress?.({ type: 'step_start', step, maxSteps: sections.length });
+-      onStep(step);
++    let erasedSlot: number | null = null;
++    try {
++      for (const section of sections) {
++        input.signal?.throwIfAborted();
++        if (performance.now() - startedAt >= maxDurationMs) throw limit('max_duration');
++        if (step >= maxSteps) throw limit('max_steps');
++        step += 1;
++        input.onProgress?.({ type: 'step_start', step, maxSteps: sections.length });
++        try {
++          await seedEntitiesFromFile(
++            { client: this.options.client, scheduler: this.options.scheduler, promptsDir: this.options.promptsDir, signal, storyId: path.basename(repoDir) },
++            repoDir,
++            section.path,
++            created,
++            { t0Anchor: input.t0Anchor }
++          );
++        } catch (error) {
++          if (deadline.aborted && !input.signal?.aborted) throw limit('max_duration');
++          throw error;
++        }
++        input.onSectionSeeded?.(section.path);
++      }
++    } finally {
++      // Resolved here: the first run() above is what may learn the server's slot count.
++      const assistantSlot = this.options.scheduler.resolveSlot('assistant');
+       try {
+-        await seedEntitiesFromFile(
+-          { client: this.options.client, scheduler: this.options.scheduler, promptsDir: this.options.promptsDir, signal, storyId: path.basename(repoDir) },
+-          repoDir,
+-          section.path,
+-          created
+-        );
++        await this.options.client.eraseSlot(assistantSlot);
++        erasedSlot = assistantSlot;
+       } catch (error) {
+-        if (deadline.aborted && !input.signal?.aborted) throw limit('max_duration');
+-        throw error;
++        if (!isUnsupportedSlotErase(error)) throw error;
+       }
+     }
++    return { stepsUsed: step, erasedSlot };
+   }
+ }
+diff --git a/apps/harness/tests/genesis.test.ts b/apps/harness/tests/genesis.test.ts
+index 18c30b2..ed79320 100644
+--- a/apps/harness/tests/genesis.test.ts
++++ b/apps/harness/tests/genesis.test.ts
+@@ -3,9 +3,9 @@ import fs from 'node:fs';
+ import os from 'node:os';
+ import path from 'node:path';
+ import { LlamaClient, SlotScheduler } from '@story-harness/llm';
+-import { initStoryRepo, lintRepo, loadDebts, parseUnitMarkdown, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
++import { initStoryRepo, lintRepo, loadDebts, parseUnitMarkdown, readRepoId, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
+ import { SessionZeroService, Slot2Service } from '../src/index.ts';
+-import { renderGenesisUnit, selectEntitySections } from '../src/genesisSeeding.ts';
++import { listAllArchiveSections, renderGenesisUnit } from '../src/genesisSeeding.ts';
+ import { loadPrompt } from '../src/prompts.ts';
+ import { entityBlock, startMockCycleServer } from './mockCycleServer.ts';
+ 
+@@ -29,19 +29,25 @@ const BIBLE = ['# Bible', '## Introduction', ...Array(40).fill('intro'), '## Cha
+   '## Timeline', ...Array(40).fill('when'), '## Theme', 'mood'].join('\n') + '\n';
+ const seed = { sourceName: 'b', type: 'md' as const, bibleText: BIBLE };
+ 
+-it('selects cast sections and always the timeline, which comes last', () => {
+-  const sections = ['Timeline', 'Introduction', 'Characters', 'Theme'].map((heading) => ({ heading, path: heading }));
+-  expect(selectEntitySections(sections).map((s) => s.heading)).toEqual(['Characters', 'Timeline']);
+-  const named = ['Elena', 'World Rules', 'Theme'].map((heading) => ({ heading, path: heading }));
+-  expect(selectEntitySections(named).map((s) => s.heading)).toEqual(['Elena', 'World Rules']);
++it('lists every section in document order, including short files beside split ones', async () => {
++  const { dir, slot2Service } = setup();
++  const source = path.join(dir, 'src_bible');
++  fs.mkdirSync(source);
++  writeTextNormalized(path.join(source, 'a_cast.md'), '# Cast\nMara.\n');
++  writeTextNormalized(path.join(source, 'b_world.md'), `## Timeline\n${'when\n'.repeat(120)}## Theme\nmood\n`);
++  await slot2Service.ingestArchive(dir, { sourceName: 'b', type: 'md', sourcePathOrUrl: source });
++  expect(listAllArchiveSections(dir).map((s) => s.path.replace('archives/b/', ''))).toEqual([
++    'a_cast.md', 'sections/001_timeline.md', 'sections/002_theme.md',
++  ]);
+ });
+ 
+ it('forces source: to the preloaded section, merges repeats and keeps the prompt entity-only', async () => {
+   const { dir, slot2Service } = setup();
+   mock.genesis.entities = (user) => entityBlock('mara', 'character', user.includes('when') ? 'From the timeline.' : 'From the cast.');
+   await slot2Service.ingestArchive(dir, seed);
++  await slot2Service.seedArchiveEntities(dir);
+   const mara = read(dir, 'entities/mara.md');
+-  expect(mara).toContain('source: "[[archives/b/sections/003_characters.md]]"');
++  expect(mara).toContain('source: "[[archives/b/sections/001_b_introduction.md]]"');
+   expect(mara).not.toContain('archives/wrong');
+   expect(mara).toContain('- From the cast.\n- From the timeline.');
+   expect(lintRepo(dir).errors).toEqual([]);
+@@ -71,7 +77,10 @@ it('serialises threads, renders desks deterministically and writes unit_00', asy
+     ],
+     extracted_reader_taste: 'Present tense.',
+   });
+-  mock.genesis.desks = () => JSON.stringify({ active_stage: ['mara'], off_stage: ['ghost'] });
++  mock.genesis.desks = () => JSON.stringify({
++    lod0_full: ['mara'], lod1_invariants: ['mara', 'world', 'nobody'], lod2_index_only: ['ghost'],
++    showrunner_archives: ['archives/b/sections/004_timeline.md', 'archives/b/missing.md', '../secret.md'],
++  });
+   mock.enqueueChat(2, { content: '# Author Intent\n\n## Starting Phase\nMara boards the last ferry. The pier is closed.\n\n## Later\nSECRET.' });
+ 
+   await sessionZero.igniteStory(dir, { premise: 'A ferry.', seedArchive: seed });
+@@ -86,10 +95,11 @@ it('serialises threads, renders desks deterministically and writes unit_00', asy
+     expect(showrunner).toContain(`[[entities/${slug}.md#Invariants]]`);
+     expect(showrunner).toContain(`[[entities/${slug}.md#main/Showrunner]]`);
+   }
+-  for (const link of ['debts.yaml#ferry_bond', 'archives/b/INDEX.md', 'archives/b/sections/004_timeline.md']) {
++  for (const link of ['debts.yaml#ferry_bond', 'archives/b/sections/004_timeline.md']) {
+     expect(showrunner).toContain(`[[${link}]]`);
+   }
+-  expect(read(dir, 'desk_stage.md')).toBe('# Desk: Stage\n\n- [[entities/mara.md#Invariants]]\n- [[entities/mara.md#main/Stage]]\n- [[entities/world.md#Invariants]]\n- [[entities/world.md#main/Stage]]\n');
++  for (const link of ['archives/b/INDEX.md', 'missing.md', 'secret.md']) expect(showrunner).not.toContain(link);
++  expect(read(dir, 'desk_stage.md')).toBe('# Desk: Stage\n\n- [[entities/mara.md#Invariants]]\n- [[entities/mara.md#main/Stage]]\n- [[entities/world.md#Invariants]]\n');
+   const unit = parseUnitMarkdown('unit_00.md', read(dir, 'units/unit_00.md'));
+   expect(unit.frontmatter).toMatchObject({ strand: 'main', meaning: 'Story opens: Mara boards the last ferry.' });
+   expect(unit.body).not.toContain('SECRET');
+@@ -116,3 +126,58 @@ it('warns, without blocking, when a unit carries entity headings', () => {
+   expect(result.ok).toBe(true);
+   expect(result.warnings.map((w) => w.code)).toContain('UNIT_ENTITY_HEADING');
+ });
++
++it('conditions seeding on T0, anchors fresh sessions after the commit and wipes orphaned state', async () => {
++  const { dir } = setup();
++  fs.rmSync(dir, { recursive: true, force: true });
++  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'genesis-state-'));
++  dirs.push(stateDir);
++  const id = path.basename(dir);
++  const stateFile = path.join(stateDir, `${id}.json`);
++  writeTextNormalized(stateFile, JSON.stringify({ repoId: 'gone', slot1Messages: ['STALE'], ignition: { intent_done: true, bootstrap_done: true } }));
++  const client = new LlamaClient({ baseUrl: mock.baseUrl });
++  const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
++  const sessionZero = new SessionZeroService({ client, scheduler, slot2Service: new Slot2Service({ client, scheduler }), stateDir });
++  const seen: Record<string, string> = {};
++  mock.genesis.entities = (user) => { seen.entities = user; return [entityBlock('mara'), entityBlock('ghost')].join('\n'); };
++  mock.genesis.threads = (user) => { seen.threads = user; return JSON.stringify({ debts: [], extracted_reader_taste: '' }); };
++  mock.genesis.desks = () => JSON.stringify({ lod0_full: ['mara'], lod1_invariants: [], lod2_index_only: [] });
++  mock.enqueueChat(2, { content: '# Author Intent\n\n## T0\n### Established Prior State\n\nThe pier burned.\n### Active Right Now\n\nMara boards the ferry.\n\n## Premise\nOUTSIDE_ANCHOR' });
++
++  await sessionZero.igniteStory(dir, { premise: 'A ferry.', gitAuthor: { name: 'T', email: 't@example.test' } });
++
++  expect(seen.entities).toContain('T0 anchor:\n## T0');
++  expect(seen.entities!.slice(0, seen.entities!.indexOf('SOURCE:'))).not.toContain('OUTSIDE_ANCHOR');
++  expect(seen.threads).toContain('Mara boards the ferry.');
++  expect(seen.threads).toContain('# Entity Index');
++  expect(read(dir, 'desk_stage.md')).not.toContain('ghost');
++  expect(read(dir, 'units/unit_00.md')).toContain('Story opens: Mara boards the ferry.');
++  const state = JSON.parse(readTextNormalized(stateFile));
++  const repoId = readRepoId(dir)!;
++  expect(state.repoId).toBe(repoId);
++  expect(state.slot1Messages).toHaveLength(3);
++  expect(state.checkpoints.unit_00).toBeDefined();
++  expect(JSON.parse(readTextNormalized(path.join(stateDir, `${id}.slot0.json`)))).toMatchObject({ repoId, messages: [] });
++}, 20000);
++
++it('resumes paused entity seeding without repeating intent or finished sections', async () => {
++  const { dir, slot2Service } = setup();
++  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'genesis-state-'));
++  dirs.push(stateDir);
++  const client = new LlamaClient({ baseUrl: mock.baseUrl });
++  const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
++  const sessionZero = new SessionZeroService({ client, scheduler, slot2Service, stateDir });
++  let calls = 0;
++  // Sections that yield nothing must still count as done.
++  mock.genesis.entities = () => { calls++; return 'NONE'; };
++  mock.enqueueChat(2, { content: '# Author Intent\n\nMara waits.' });
++  await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: seed, ingestMaxSteps: 1 })).rejects.toThrow('maxSteps (1)');
++  expect(calls).toBe(1);
++  const total = listAllArchiveSections(dir).length;
++  mock.genesis.entities = (user) => { calls++; return user.includes('(none: omit') ? entityBlock('mara') : 'NONE'; };
++  // The server's resume can rename the source; the chunked archive must not be duplicated.
++  await sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: { ...seed, sourceName: 'story_bible' }, ingestAction: 'continue', ingestCompleted: false, ingestMaxSteps: total });
++  expect(fs.readdirSync(path.join(dir, 'archives'))).toEqual(['b']);
++  // Each section once, then the author_intent.md fallback.
++  expect(calls).toBe(total + 1);
++}, 20000);
+diff --git a/apps/harness/tests/harness.test.ts b/apps/harness/tests/harness.test.ts
+index 4cd5b77..62e883b 100644
+--- a/apps/harness/tests/harness.test.ts
++++ b/apps/harness/tests/harness.test.ts
+@@ -8,7 +8,7 @@ import {
+   initStoryRepo,
+   readTextNormalized,
+   runGit,
+-  writeTextNormalized,
++  writeTextNormalized, readRepoId
+ } from '@story-harness/repo';
+ import {
+   CycleAEngine,
+@@ -127,7 +127,7 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
+       ingestionCount++;
+       fs.mkdirSync(path.join(repoDir, 'archives', 'seed'), { recursive: true });
+       writeTextNormalized(path.join(repoDir, 'archives', 'seed', 'INDEX.md'), '# Seed\n\nCanon fact.\n');
+-      return { archiveDir: 'archives/seed', indexPath: 'archives/seed/INDEX.md', stepsUsed: 1, erasedSlot: null };
++      return { archiveDir: 'archives/seed', indexPath: 'archives/seed/INDEX.md', };
+     };
+     const service = new SessionZeroService({ client, scheduler, slot2Service: slot2, stateDir });
+     const input = { premise: 'A harbor story.', seedArchive: { sourceName: 'seed', type: 'md' as const } };
+@@ -146,7 +146,7 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
+     writeTextNormalized(path.join(dir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#Invariants]]\n- [[entities/partial.md#main/Stage]]\n');
+     writeTextNormalized(path.join(dir, 'author_intent.md'), '# Author Intent\n\nA continuing story.\n');
+     const runtimePath = path.join(stateDir, `${path.basename(dir)}.json`);
+-    writeTextNormalized(runtimePath, JSON.stringify({ ignition: { ingest_done: true, ingestCompleted: false, indexes_done: true, intent_done: true, authorIntent: '# Author Intent\n\nA continuing story.\n', bootstrap_done: true } }));
++    writeTextNormalized(runtimePath, JSON.stringify({ repoId: readRepoId(dir), ignition: { ingest_done: true, ingestCompleted: false, indexes_done: true, intent_done: true, authorIntent: '# Author Intent\n\nA continuing story.\n', bootstrap_done: true } }));
+     const client = new LlamaClient({ baseUrl: mockServer.baseUrl });
+     const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+     const slot2 = new Slot2Service({ client, scheduler, stateDir });
+@@ -156,7 +156,7 @@ describe('apps/harness Part A (Cycle A + Session Zero)', () => {
+       expect(fs.existsSync(partialPath)).toBe(true);
+       fs.mkdirSync(path.join(repoDir, 'archives', 'seed'), { recursive: true });
+       writeTextNormalized(path.join(repoDir, 'archives', 'seed', 'INDEX.md'), '# Seed\n\nCanon retained.\n');
+-      return { archiveDir: 'archives/seed', indexPath: 'archives/seed/INDEX.md', stepsUsed: 7, erasedSlot: null };
++      return { archiveDir: 'archives/seed', indexPath: 'archives/seed/INDEX.md', };
+     };
+     const service = new SessionZeroService({ client, scheduler, slot2Service: slot2, stateDir });
+     await service.igniteStory(dir, { premise: 'A continuing story.', seedArchive: { sourceName: 'seed', type: 'md' }, ingestAction: 'continue', ingestCompleted: false, ingestMaxSteps: 40, gitAuthor: { name: 'Test Author', email: 'test@example.com' } });
+diff --git a/apps/harness/tests/mockCycleServer.ts b/apps/harness/tests/mockCycleServer.ts
+index 3c07adb..0a96b0c 100644
+--- a/apps/harness/tests/mockCycleServer.ts
++++ b/apps/harness/tests/mockCycleServer.ts
+@@ -38,6 +38,7 @@ export interface GenesisScript {
+   entities: (user: string) => string;
+   threads: (user: string) => string;
+   desks: (user: string) => string;
++  select: (user: string) => string;
+ }
+ 
+ export function entityBlock(slug: string, kind = 'character', invariant = `${slug} keeps the watch.`): string {
+@@ -60,7 +61,8 @@ const DEFAULT_GENESIS: GenesisScript = {
+   entities: () => entityBlock('mara'),
+   threads: () => JSON.stringify({ debts: [], extracted_reader_taste: '' }),
+   // Everyone in the entity index is on stage.
+-  desks: (user) => JSON.stringify({ active_stage: [...user.matchAll(/^- ([a-z0-9_]+) \(/gm)].map((m) => m[1]), off_stage: [] }),
++  desks: (user) => JSON.stringify({ lod0_full: [...user.matchAll(/^- ([a-z0-9_]+) \(/gm)].map((m) => m[1]), lod1_invariants: [], lod2_index_only: [] }),
++  select: () => JSON.stringify({ sections: [] }),
+ };
+ 
+ export interface MockCycleServer {
+@@ -149,7 +151,8 @@ export function startMockCycleServer(): MockCycleServer {
+         const user = String(messages[1]?.content ?? '');
+         const job: keyof GenesisScript | undefined = system.startsWith('Extract story entities') ? 'entities'
+           : system.includes('"extracted_reader_taste"') ? 'threads'
+-            : system.startsWith("Sort the story's entities") ? 'desks' : undefined;
++            : system.startsWith("Sort the story's entities") ? 'desks'
++              : system.startsWith('Choose the archive sections') ? 'select' : undefined;
+         const step: ScriptedChatResponse = job ? { content: genesis[job](user) } : queue.shift() ?? {
+           content: 'Done.',
+           finish_reason: 'stop',
+diff --git a/apps/harness/tests/preload.test.ts b/apps/harness/tests/preload.test.ts
+index 9cb34ff..450cd5c 100644
+--- a/apps/harness/tests/preload.test.ts
++++ b/apps/harness/tests/preload.test.ts
+@@ -79,13 +79,14 @@ it('lists archives/ paths in the snapshot without preloading prose, or (none)',
+   expect(snapshot).not.toContain('SECTION_PROSE');
+ });
+ 
+-it('ingestArchive sends each selected section in full, without the INDEX or agent tools', async () => {
++it('entity seeding sends each section in full, without the INDEX or agent tools', async () => {
+   const dir = repo();
+   const { slot2Service } = services();
+   const bible = ['# Bible', '## Cast', ...Array.from({ length: 120 }, (_, i) => `fact ${i}`)].join('\n') + '\n';
+   const seen: string[] = [];
+   mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
+   await slot2Service.ingestArchive(dir, { sourceName: 'long', type: 'md', bibleText: bible });
++  await slot2Service.seedArchiveEntities(dir);
+   const cast = readTextNormalized(path.join(dir, 'archives', 'long', 'sections', '002_cast.md')).trim();
+   expect(seen.some((user) => user.includes(cast))).toBe(true);
+   expect(seen.join('\n')).not.toContain('## Sections');
+diff --git a/apps/harness/tests/reliability.test.ts b/apps/harness/tests/reliability.test.ts
+index 32f82f9..ec5d965 100644
+--- a/apps/harness/tests/reliability.test.ts
++++ b/apps/harness/tests/reliability.test.ts
+@@ -24,22 +24,26 @@ const services = () => {
+   return { client, scheduler, slot2: new Slot2Service({ client, scheduler }) };
+ };
+ 
+-it('ingestArchive preloads dense sections in full', async () => {
++it('entity seeding preloads dense sections in full', async () => {
+   const dir = tempDir();
+   initStoryRepo(dir);
+   const bible = `# Bible\n${Array.from({ length: 180 }, (_, i) => `Fact ${i}: ${'x'.repeat(60)}`).join('\n')}\n`;
+   expect(bible.length).toBeGreaterThan(12_000);
+   const seen: string[] = [];
+   mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
+-  await services().slot2.ingestArchive(dir, { sourceName: 'dense', type: 'md', bibleText: bible });
++  const { slot2 } = services();
++  await slot2.ingestArchive(dir, { sourceName: 'dense', type: 'md', bibleText: bible });
++  await slot2.seedArchiveEntities(dir);
+   expect(seen.join('\n')).toContain('Fact 179:');
+   expect(seen.join('\n')).not.toContain('[TRUNCATED:');
+ });
+ 
+-it('ingestArchive forwards ingestMaxDurationMs', async () => {
++it('entity seeding honours ingestMaxDurationMs', async () => {
+   const dir = tempDir();
+   initStoryRepo(dir);
+-  await expect(services().slot2.ingestArchive(dir, { sourceName: 'b', type: 'md', bibleText: '# B\n', ingestMaxDurationMs: 0 }))
++  const { slot2 } = services();
++  await slot2.ingestArchive(dir, { sourceName: 'b', type: 'md', bibleText: '# B\n' });
++  await expect(slot2.seedArchiveEntities(dir, { ingestMaxDurationMs: 0 }))
+     .rejects.toThrow('maxDurationMs (0)');
+ });
+ 
+diff --git a/apps/harness/tests/story-bible.test.ts b/apps/harness/tests/story-bible.test.ts
+index 720b9f5..446d4da 100644
+--- a/apps/harness/tests/story-bible.test.ts
++++ b/apps/harness/tests/story-bible.test.ts
+@@ -48,14 +48,12 @@ it('ingests an uploaded Story Bible before author intent and extracts its canon'
+     gitAuthor: { name: 'Bible Test', email: 'bible@example.test' },
+   });
+ 
+-  // Entities and threads are on disk before the intent digest is built.
+-  for (const fact of ['On-Disk Canon Digest', 'entities/elena.md', 'never abandons a promise', 'reveal_seal_maker', 'archives/story_bible_md/INDEX.md', 'archives/story_bible_md/story_bible.md']) {
++  // Intent sees the premise and archive only; nothing is seeded before T0 is chosen.
++  for (const fact of ['archives/story_bible_md/INDEX.md', 'archives/story_bible_md/story_bible.md', 'Elena is a courier']) {
+     expect(authorIntentPrompt).toContain(fact);
+   }
++  expect(authorIntentPrompt).not.toContain('entities/elena.md');
+   expect(intentSystemPrompt).toContain('pure text synthesis');
+-  const digest = authorIntentPrompt.slice(authorIntentPrompt.indexOf('# On-Disk Canon Digest'));
+-  const budgetMatch = authorIntentPrompt.match(/On-Disk Canon Digest \(token budget: (\d+)\)/);
+-  expect(countTokens(digest)).toBeLessThanOrEqual(Number(budgetMatch![1]));
+   expect(result.authorIntent).toContain('third-visit reveal');
+   expect(readTextNormalized(path.join(repoDir, 'debts.yaml'))).toContain('FORWARD_PREREQUISITE');
+   expect(readTextNormalized(path.join(repoDir, 'desk_showrunner.md'))).toContain('[[debts.yaml#reveal_seal_maker]]');
+@@ -155,125 +153,48 @@ status: active
+   expect(validateGenesisBootstrap(repoDir)).toEqual([]);
+ });
+ 
+-it('prioritizes opening canon sections, includes the timeline within the larger digest cap, and skips combined root archives', async () => {
++const PHASES = ['## Theme', 'SECTION_THEME_FACT', '## Timeline', ...Array.from({ length: 4 }, (_, i) => `### Phase ${i + 1} ${'fact '.repeat(260)}`)];
++
++async function intentRun(nCtx: number, picks: string[]) {
+   const repoDir = tempDir();
+   const client = new LlamaClient({ baseUrl: mock.baseUrl });
++  client.fetchProps = async () => ({ nCtx, totalSlots: 1, source: 'props' });
+   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+   const slot2Service = new Slot2Service({ client, scheduler });
+   slot2Service.ingestArchive = async (targetDir) => {
+-    const archiveDir = path.join(targetDir, 'archives', 'opening_bible');
+-    fs.mkdirSync(path.join(archiveDir, 'sections'), { recursive: true });
+-    writeTextNormalized(path.join(archiveDir, 'INDEX.md'), '# Story Bible\n\n## Summary\nA lighthouse mystery unfolds in four phases.\n');
+-    writeTextNormalized(path.join(archiveDir, 'bible.md'), [
+-      '# Root combined Bible',
+-      '## Theme',
+-      'ROOT_ARCHIVE_COPY_SHOULD_BE_SKIPPED',
+-      '## Timeline',
+-      'ROOT_TIMELINE_COPY_SHOULD_BE_SKIPPED',
+-    ].join('\n'));
+-    writeTextNormalized(path.join(archiveDir, 'sections', '001_opening.md'), [
+-      '# Opening Sections',
+-      '## Theme',
+-      'SECTION_THEME_FACT',
+-      '## Timeline',
+-      ...Array.from({ length: 4 }, (_, index) => `### [P${index + 1}] Phase ${index + 1}: TIMELINE_PHASE_${index + 1}_${'fact '.repeat(260)}`),
+-      '## Premise',
+-      'SECTION_PREMISE_FACT',
+-    ].join('\n'));
+-    return { archiveDir: 'archives/opening_bible', indexPath: 'archives/opening_bible/INDEX.md', stepsUsed: 1, erasedSlot: null };
++    const archiveDir = path.join(targetDir, 'archives', 'bible');
++    writeTextNormalized(path.join(archiveDir, 'INDEX.md'), '# Archive INDEX\n- [A](./sections/001_a.md)\n- [B](./sections/002_b.md)\n');
++    writeTextNormalized(path.join(archiveDir, 'sections', '001_a.md'), `${PHASES.join('\n')}\n`);
++    writeTextNormalized(path.join(archiveDir, 'sections', '002_b.md'), 'SECTION_PREMISE_FACT\n');
++    return { archiveDir: 'archives/bible', indexPath: 'archives/bible/INDEX.md' };
+   };
+   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
++  let selectorCalls = 0;
++  mock.genesis.entities = () => 'NONE';
++  mock.genesis.select = () => { selectorCalls++; return JSON.stringify({ sections: picks }); };
+   let intentPrompt = '';
+   mock.enqueueChat(2, {
+-    content: '# Author Intent\n\nThe keeper follows all four phases.',
+-    onReceive: (body) => {
+-      const messages = body.messages as Array<{ role: string; content?: string }>;
+-      intentPrompt = String(messages.at(-1)?.content ?? '');
+-    },
+-  });
+-
+-  await sessionZero.igniteStory(repoDir, {
+-    premise: 'A lighthouse mystery.',
+-    seedArchive: { sourceName: 'opening_bible', type: 'md' },
++    content: '# Author Intent\n\nThe keeper waits.',
++    onReceive: (body) => { intentPrompt = String((body.messages as Array<{ content?: string }>).at(-1)?.content ?? ''); },
+   });
++  // Every section replies NONE, so entities fall back to author_intent.md.
++  mock.genesis.entities = (user) => user.includes('(none: omit the source line)') ? entityBlock('mara') : 'NONE';
++  await sessionZero.igniteStory(repoDir, { premise: 'A lighthouse mystery.', seedArchive: { sourceName: 'bible', type: 'md' } });
++  return { intentPrompt, selectorCalls };
++}
+ 
+-  const digestStart = intentPrompt.indexOf('# On-Disk Canon Digest');
+-  const digest = intentPrompt.slice(digestStart);
+-  expect(digestStart).toBeGreaterThanOrEqual(0);
+-  const budgetMatch = intentPrompt.match(/On-Disk Canon Digest \(token budget: (\d+)\)/);
+-  expect(budgetMatch).not.toBeNull();
+-  expect(countTokens(digest)).toBeLessThanOrEqual(Number(budgetMatch![1]));
+-  expect(digest).toContain('SECTION_PREMISE_FACT');
+-  expect(digest).toContain('TIMELINE_PHASE_1_');
+-  expect(digest).toContain('TIMELINE_PHASE_2_');
+-  expect(digest).toContain('TIMELINE_PHASE_3_');
+-  expect(digest).toContain('TIMELINE_PHASE_4_');
+-  expect(digest).toContain('SECTION_THEME_FACT');
+-  expect(digest).not.toContain('ROOT_ARCHIVE_COPY_SHOULD_BE_SKIPPED');
+-  expect(digest.indexOf('SECTION_PREMISE_FACT')).toBeLessThan(digest.indexOf('TIMELINE_PHASE_1_'));
+-  expect(digest.indexOf('TIMELINE_PHASE_4_')).toBeLessThan(digest.indexOf('SECTION_THEME_FACT'));
++it('passes a fitting archive in document order without a selector call', async () => {
++  const { intentPrompt, selectorCalls } = await intentRun(16384, []);
++  expect(selectorCalls).toBe(0);
++  expect(intentPrompt.indexOf('SECTION_THEME_FACT')).toBeGreaterThan(0);
++  expect(intentPrompt.indexOf('SECTION_THEME_FACT')).toBeLessThan(intentPrompt.indexOf('SECTION_PREMISE_FACT'));
+ }, 20000);
+ 
+-it('budgets canon digest by slot tokens and scales between small and large n_ctx', async () => {
+-  async function runAtNCtx(nCtx: number) {
+-    mock.reset();
+-    const repoDir = tempDir();
+-    const client = new LlamaClient({ baseUrl: mock.baseUrl });
+-    client.fetchProps = async () => ({ nCtx, totalSlots: 1, source: 'props' });
+-    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+-    const slot2Service = new Slot2Service({ client, scheduler });
+-    slot2Service.ingestArchive = async (targetDir) => {
+-      const archiveDir = path.join(targetDir, 'archives', 'dynamic_bible');
+-      fs.mkdirSync(path.join(archiveDir, 'sections'), { recursive: true });
+-      writeTextNormalized(path.join(archiveDir, 'INDEX.md'), '# Story Bible');
+-      writeTextNormalized(path.join(archiveDir, 'bible.md'), [
+-        '# Combined Bible',
+-        '## Theme',
+-        'ROOT_DUPLICATE_TEXT',
+-      ].join('\n'));
+-      writeTextNormalized(path.join(archiveDir, 'sections', '001_opening.md'), [
+-        '# Opening',
+-        '## Premise',
+-        'PREMISE_FULL_FACT',
+-        '## Timeline',
+-        ...Array.from({ length: 6 }, (_, index) => `### [P${index + 1}] TIMELINE_FULL_PHASE_${index + 1} ${'phase fact '.repeat(80)}`),
+-        '## Theme',
+-        'THEME_FULL_FACT',
+-      ].join('\n'));
+-      return { archiveDir: 'archives/dynamic_bible', indexPath: 'archives/dynamic_bible/INDEX.md', stepsUsed: 1, erasedSlot: null };
+-    };
+-    const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
+-    let intentPrompt = '';
+-    mock.enqueueChat(2, {
+-      content: '# Author Intent\n\nThe opening phases remain concrete.',
+-      onReceive: (body) => {
+-        const messages = body.messages as Array<{ role: string; content?: string }>;
+-        intentPrompt = String(messages.at(-1)?.content ?? '');
+-      },
+-    });
+-    await sessionZero.igniteStory(repoDir, {
+-      premise: 'A dynamic-size lighthouse story.',
+-      seedArchive: { sourceName: 'dynamic_bible', type: 'md' },
+-    });
+-    const digestStart = intentPrompt.indexOf('# On-Disk Canon Digest');
+-    const budgetMatch = intentPrompt.match(/On-Disk Canon Digest \(token budget: (\d+)\)/);
+-    expect(digestStart).toBeGreaterThanOrEqual(0);
+-    expect(budgetMatch).not.toBeNull();
+-    const digest = intentPrompt.slice(digestStart);
+-    return { nCtx, budget: Number(budgetMatch![1]), digest, prompt: intentPrompt };
+-  }
+-
+-  const small = await runAtNCtx(1024);
+-  const large = await runAtNCtx(16384);
+-
+-  expect(large.budget).toBeGreaterThan(small.budget);
+-  expect(countTokens(small.digest)).toBeLessThanOrEqual(small.budget);
+-  expect(countTokens(large.digest)).toBeLessThanOrEqual(large.budget);
+-  expect(small.digest).toContain('Omitted:');
+-  expect(small.digest).toContain('archives/dynamic_bible/sections/001_opening.md');
+-  expect(small.digest).not.toContain('ROOT_DUPLICATE_TEXT');
+-  expect(large.digest).toContain('TIMELINE_FULL_PHASE');
+-  expect(large.digest).not.toContain('ROOT_DUPLICATE_TEXT');
++it('asks the selector when the archive exceeds the budget and drops unknown paths', async () => {
++  const { intentPrompt, selectorCalls } = await intentRun(1024, ['archives/bible/sections/002_b.md', 'archives/bible/sections/999.md']);
++  expect(selectorCalls).toBe(1);
++  expect(intentPrompt).toContain('SECTION_PREMISE_FACT');
++  expect(intentPrompt).not.toContain('SECTION_THEME_FACT');
+ }, 20000);
+ 
+ it('repairs a pre-existing draft entity that lacks a Stage subsection', async () => {
+@@ -329,7 +250,8 @@ it('does not abort archive ingestion when the server explicitly lacks slot erase
+     );
+   };
+   const service = new Slot2Service({ client, scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
+-  const result = await service.ingestArchive(repoDir, { sourceName: 'archive', type: 'md', bibleText: '# Bible\n' });
++  await service.ingestArchive(repoDir, { sourceName: 'archive', type: 'md', bibleText: '# Bible\n' });
++  const result = await service.seedArchiveEntities(repoDir);
+   expect(result.erasedSlot).toBeNull();
+ }, 15000);
+ 
+@@ -430,7 +352,8 @@ it('splits a 500-line Bible deterministically and seeds it one section at a time
+   mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
+   const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
+   await service.ingestArchive(repoDir, { sourcePathOrUrl: sourcePath, sourceName: 'long_bible', type: 'md' });
+-  // One call per section under the cast and location headings, each with that file in full.
++  await service.seedArchiveEntities(repoDir);
++  // One call per section, each with that file in full.
+   const facts = readTextNormalized(path.join(repoDir, 'archives', 'long_bible', 'sections', '002_characters_character_facts.md')).trim();
+   expect(seen.filter((user) => user.includes(facts))).toHaveLength(1);
+   expect(seen.length).toBeGreaterThan(1);
+diff --git a/apps/web/src/ui/GenesisModal.tsx b/apps/web/src/ui/GenesisModal.tsx
+index a197e12..752c9f7 100644
+--- a/apps/web/src/ui/GenesisModal.tsx
++++ b/apps/web/src/ui/GenesisModal.tsx
+@@ -49,8 +49,8 @@ const initial: GenesisData = {
+   seedType: 'md',
+ };
+ 
+-const STEP_KEYS = ['splitting_bible', 'ingesting_canon', 'synthesizing_intent', 'committing_genesis'] as const;
+-const STEP_LABELS = ['Prepare & Split', 'Extract Canon', 'Author Intent', 'Git Commit'] as const;
++const STEP_KEYS = ['splitting_bible', 'synthesizing_intent', 'ingesting_canon', 'committing_genesis'] as const;
++const STEP_LABELS = ['Prepare & Split', 'Author Intent', 'Extract Canon', 'Git Commit'] as const;
+ 
+ export function GenesisModal({
+   onClose,
+@@ -105,7 +105,7 @@ export function GenesisModal({
+         ? { code: resumeTarget.lastCode, message: resumeTarget.lastError, phase: resumeTarget.lastPhase, recoverable: true }
+         : null);
+       setCheckpoints({ repo: resumeTarget.checkpoints.repo ? 'skipped' : 'pending', archives: resumeTarget.checkpoints.archives ? 'skipped' : 'pending', entities: resumeTarget.checkpoints.entities ? 'skipped' : 'pending', intent: resumeTarget.checkpoints.authorIntent ? 'skipped' : 'pending', unit_00: resumeTarget.checkpoints.unit00 ? 'done' : 'pending' });
+-      if ((resumeTarget.lastCode === 'SLOT2_MAX_STEPS' || resumeTarget.lastCode === 'SLOT2_MAX_DURATION') && resumeTarget.lastPhase === 'ingesting_canon') setCheckpoints((current) => ({ ...current, archives: 'paused' }));
++      if ((resumeTarget.lastCode === 'SLOT2_MAX_STEPS' || resumeTarget.lastCode === 'SLOT2_MAX_DURATION') && resumeTarget.lastPhase === 'ingesting_canon') setCheckpoints((current) => ({ ...current, entities: 'paused' }));
+     }
+   }, [setupMode, resumeTarget]);
+   useEffect(() => { if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight; }, [activity, intent]);
+@@ -212,7 +212,7 @@ export function GenesisModal({
+           const typedError = data as GenesisSseError;
+           if (typedError.recoverable && (typedError.code === 'SLOT2_MAX_STEPS' || typedError.code === 'SLOT2_MAX_DURATION')) {
+             setLimitError(typedError);
+-            if (typedError.phase === 'ingesting_canon') setCheckpoints((current) => ({ ...current, archives: 'paused' }));
++            if (typedError.phase === 'ingesting_canon') setCheckpoints((current) => ({ ...current, entities: 'paused' }));
+           }
+           const errMsg = String(data.message ?? 'Ignition failed');
+           const prefix = [data.code, data.phase].filter(Boolean).join(' · ');
+@@ -318,7 +318,7 @@ export function GenesisModal({
+ 
+         {isLimitPause && !igniting && <div className="resume-error limit-warning" role="status"><strong>{activeLimitCode === 'SLOT2_MAX_STEPS' ? `Ingestion hit the step limit (${maxSteps} steps)` : `Ingestion hit the time limit${maxDurationMs ? ` (${Math.round(maxDurationMs / 1000)} seconds)` : ''}`}</strong><p>Partial canon files written so far are safely saved on disk. You can give Slot 2 another pass to finish, or skip remaining ingestion and continue to Author Intent.</p><div className="modal-actions genesis-footer limit-recovery-actions"><button className="secondary-button" onClick={() => void ignite({ ingestAction: 'skip' })}>Skip Remaining</button><span/><button className="primary-button" onClick={() => void ignite({ ingestAction: 'continue', extraSteps: 25 })}><Sparkles size={14}/> Continue (+25 steps)</button></div></div>}
+         {setupMode === 'resume' && error && !igniting && !isLimitPause && <div className="resume-error">{resumeTarget?.lastPhase && `Failed during ${resumeTarget.lastPhase}\n`}{error}</div>}
+-        {(setupMode === 'resume' || showConsole) && <div className="resume-checklist">{(['repo', 'archives', 'entities', 'intent', 'unit_00'] as const).map((step) => { const labels: Record<string, string> = { repo: 'Repository', archives: 'Archives', entities: 'Entities', intent: 'Author Intent', unit_00: 'Initial Commit (unit_00)' }; const status = checkpoints[step] ?? 'pending'; const rowClass = status === 'done' || status === 'skipped' ? 'done' : status === 'running' ? 'active' : status === 'failed' ? 'error' : status === 'paused' ? 'paused' : ''; const statusLabel = status === 'paused' ? 'Paused · Limit hit' : status === 'skipped' ? 'Cached' : status; return <div className={`resume-row ${rowClass}`} key={step}>{status === 'running' ? <Loader2 className="spin" size={15}/> : status === 'failed' || status === 'paused' ? <AlertCircle size={15}/> : status === 'done' || status === 'skipped' ? <Check size={15}/> : <Circle size={14}/>}<span>{labels[step]}</span>{status !== 'pending' && <small>{statusLabel}</small>}</div>; })}</div>}
++        {(setupMode === 'resume' || showConsole) && <div className="resume-checklist">{(['repo', 'archives', 'intent', 'entities', 'unit_00'] as const).map((step) => { const labels: Record<string, string> = { repo: 'Repository', archives: 'Archives', entities: 'Entities', intent: 'Author Intent', unit_00: 'Initial Commit (unit_00)' }; const status = checkpoints[step] ?? 'pending'; const rowClass = status === 'done' || status === 'skipped' ? 'done' : status === 'running' ? 'active' : status === 'failed' ? 'error' : status === 'paused' ? 'paused' : ''; const statusLabel = status === 'paused' ? 'Paused · Limit hit' : status === 'skipped' ? 'Cached' : status; return <div className={`resume-row ${rowClass}`} key={step}>{status === 'running' ? <Loader2 className="spin" size={15}/> : status === 'failed' || status === 'paused' ? <AlertCircle size={15}/> : status === 'done' || status === 'skipped' ? <Check size={15}/> : <Circle size={14}/>}<span>{labels[step]}</span>{status !== 'pending' && <small>{statusLabel}</small>}</div>; })}</div>}
+         {showConsole ? (
+           <section className="ignition-console" aria-live="polite">
+             <header>
+diff --git a/apps/web/tests/control.integration.test.ts b/apps/web/tests/control.integration.test.ts
+index 880088e..dceb78d 100644
+--- a/apps/web/tests/control.integration.test.ts
++++ b/apps/web/tests/control.integration.test.ts
+@@ -5,6 +5,8 @@ import path from 'node:path';
+ import { LlamaClient, SlotScheduler } from '../../../packages/llm/src/index';
+ import { expandDesk, initStoryRepo, rebuildEntityIndex, rebuildTimeline, runGit, writeTextNormalized } from '../../../packages/repo/src/index';
+ import { createHarnessServer } from '../../harness/src/server';
++import { loadModelProfile } from '../../harness/src/profile';
++import { deriveContextBudgets } from '../../../packages/shared/src/index';
+ import { startMockCycleServer, type MockCycleServer } from '../../harness/tests/mockCycleServer';
+ 
+ let mock: MockCycleServer | undefined;
+@@ -31,7 +33,10 @@ it('serves control-room state and completes defer, pin, taste, profile, and enti
+   const request = (route: string, init?: RequestInit) => fetch(`${base}${route}`, { ...init, headers: { 'Content-Type': 'application/json', ...init?.headers } });
+ 
+   let response = await request('/state'); let state = await response.json() as { deskStats: { showrunnerTokens: number; stageTokens: number; showrunnerMax: number; stageMax: number }; timeline: string; debts: Array<{ debt_id: string; status: string }>; entitiesIndex: string; staged: Array<{ unitId: string; body: string }> };
+-  expect(state.deskStats).toEqual({ showrunnerTokens: expandDesk(repoDir, 'desk_showrunner.md', 3500).totalTokens, showrunnerMax: 3500, stageTokens: expandDesk(repoDir, 'desk_stage.md', 800).totalTokens, stageMax: 800 });
++  // The mock has no /props, so the profile's fallback context over three slots applies.
++  const profile = loadModelProfile(path.resolve(import.meta.dir, '../../../profiles/gemma4_26b.yaml'));
++  const { deskShowrunnerTokens, deskStageTokens } = deriveContextBudgets(profile, profile.safety.fallback_n_ctx, 3);
++  expect(state.deskStats).toEqual({ showrunnerTokens: expandDesk(repoDir, 'desk_showrunner.md').totalTokens, showrunnerMax: deskShowrunnerTokens, stageTokens: expandDesk(repoDir, 'desk_stage.md').totalTokens, stageMax: deskStageTokens });
+   expect(state.timeline).toContain('## Strand: harbor'); expect(state.entitiesIndex).toContain('elena (person | active)');
+   const entityResponse = await request('/entities/elena'); expect(await entityResponse.text()).toContain('## Invariants');
+ 
+diff --git a/apps/web/tests/server.integration.test.ts b/apps/web/tests/server.integration.test.ts
+index fb2b298..0e51e7e 100644
+--- a/apps/web/tests/server.integration.test.ts
++++ b/apps/web/tests/server.integration.test.ts
+@@ -180,7 +180,7 @@ it('maps a genesis Slot 2 max-step failure to a recoverable SSE error and preser
+   const errorFrame = stream.match(/event: error\ndata: (\{[^\n]+\})/);
+   expect(errorFrame).not.toBeNull();
+   const payload = JSON.parse(errorFrame![1]!) as Record<string, unknown>;
+-  expect(payload).toMatchObject({ code: 'SLOT2_MAX_STEPS', phase: 'ingesting_canon', recoverable: true, reason: 'max_steps', stepsUsed: 1, maxSteps: 1, step: 'archives', status: 'failed' });
++  expect(payload).toMatchObject({ code: 'SLOT2_MAX_STEPS', phase: 'ingesting_canon', recoverable: true, reason: 'max_steps', stepsUsed: 1, maxSteps: 1, step: 'entities', status: 'failed' });
+   const repoDir = path.join(root, 'stories', 'slot2_limit');
+   expect(fs.readFileSync(path.join(repoDir, 'entities', 'partial.md'), 'utf8')).toContain('Written before the fuse.');
+   const metadataPath = path.join(root, 'state', 'slot2_limit', 'genesis_state.json');
+-- 
+2.43.0
+

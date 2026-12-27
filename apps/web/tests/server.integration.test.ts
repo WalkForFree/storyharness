@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LlamaClient } from '../../../packages/llm/src/client';
-import { initStoryRepo, runGit } from '../../../packages/repo/src/index';
+import { initStoryRepo, runGit, readRepoId } from '../../../packages/repo/src/index';
 import { createHarnessServer } from '../../harness/src/server';
 import { FreehandEngine } from '../../harness/src/freehandEngine';
 import { loadModelProfile } from '../../harness/src/profile';
@@ -71,7 +71,7 @@ it('reports persisted recovery markers, staged lookahead, and FreeHand transcrip
   fs.mkdirSync(path.join(repoDir, 'staged'), { recursive: true }); fs.writeFileSync(path.join(repoDir, 'staged', 'unit_05.md'), '---\nmeaning: staged\n---\nDraft.\n');
   fs.mkdirSync(stateDir, { recursive: true });
   const runtimeFile = path.join(stateDir, 'recover.json');
-  fs.writeFileSync(runtimeFile, JSON.stringify({ pending_reconcile: { unitId: 'unit_04', unitPath: 'units/unit_04.md' } }));
+  fs.writeFileSync(runtimeFile, JSON.stringify({ repoId: readRepoId(repoDir), pending_reconcile: { unitId: 'unit_04', unitPath: 'units/unit_04.md' } }));
   const server = createHarnessServer({ port: 0, hostname: '127.0.0.1', storiesRoot, stateDir }); servers.push(server);
   const readRecovery = async (id: string) => (await fetch(new URL(`/api/stories/${id}/state`, server.url)).then((r) => r.json()) as { recovery: Record<string, unknown> }).recovery;
   expect(await readRecovery('recover')).toMatchObject({ hasPendingReconcile: true, pendingReason: 'unit_04', stagedUnit: 'unit_05' });
@@ -88,6 +88,8 @@ it('reports persisted recovery markers, staged lookahead, and FreeHand transcrip
   const freehandServer = createHarnessServer({ port: 0, hostname: '127.0.0.1', storiesRoot, stateDir: freehandStateDir, modelProfile: loadModelProfile(path.resolve('profiles/freehand_frontier.yaml')) }); servers.push(freehandServer);
   const freehandUrl = new URL('/api/stories/freehand-recover/state', freehandServer.url);
   expect((await fetch(freehandUrl).then((r) => r.json()) as { recovery: Record<string, unknown> }).recovery).toMatchObject({ hasPendingReconcile: false, hasFreehandTranscript: false, freehandTranscriptMessages: 0 });
+  // Unreadable state cannot prove which repo it belongs to, so loading the story wiped it.
+  fs.mkdirSync(path.join(freehandStateDir, 'freehand-recover'), { recursive: true });
   fs.writeFileSync(path.join(freehandStateDir, 'freehand-recover', 'transcript.json'), JSON.stringify([{ role: 'system' }, { role: 'assistant' }]));
   expect((await fetch(freehandUrl).then((r) => r.json()) as { recovery: Record<string, unknown> }).recovery).toMatchObject({ hasPendingReconcile: false, hasFreehandTranscript: true, freehandTranscriptMessages: 2 });
 });
@@ -178,7 +180,7 @@ it('maps a genesis Slot 2 max-step failure to a recoverable SSE error and preser
   const errorFrame = stream.match(/event: error\ndata: (\{[^\n]+\})/);
   expect(errorFrame).not.toBeNull();
   const payload = JSON.parse(errorFrame![1]!) as Record<string, unknown>;
-  expect(payload).toMatchObject({ code: 'SLOT2_MAX_STEPS', phase: 'ingesting_canon', recoverable: true, reason: 'max_steps', stepsUsed: 1, maxSteps: 1, step: 'archives', status: 'failed' });
+  expect(payload).toMatchObject({ code: 'SLOT2_MAX_STEPS', phase: 'ingesting_canon', recoverable: true, reason: 'max_steps', stepsUsed: 1, maxSteps: 1, step: 'entities', status: 'failed' });
   const repoDir = path.join(root, 'stories', 'slot2_limit');
   expect(fs.readFileSync(path.join(repoDir, 'entities', 'partial.md'), 'utf8')).toContain('Written before the fuse.');
   const metadataPath = path.join(root, 'state', 'slot2_limit', 'genesis_state.json');
@@ -209,7 +211,7 @@ it('streams structured Skip progress, keeps existing entities, commits unit_00, 
   fs.writeFileSync(path.join(repoDir, 'entities', 'partial.md'), '---\nkind: person\nstatus: active\n---\n## Invariants\n- Kept on skip.\n\n## Epoch: main\n### Showrunner\n- Waiting at the lighthouse.\n### Stage\n- Salt on the coat.\n');
   fs.writeFileSync(path.join(repoDir, 'desk_stage.md'), '# Desk: Stage\n- [[entities/partial.md#Invariants]]\n- [[entities/partial.md#main/Stage]]\n');
   fs.writeFileSync(biblePath, '# Canon\n\nA lighthouse keeper waits.\n');
-  fs.writeFileSync(path.join(stateDir, `${storyId}.json`), JSON.stringify({ ignition: {} }));
+  fs.writeFileSync(path.join(stateDir, `${storyId}.json`), JSON.stringify({ repoId: readRepoId(repoDir), ignition: {} }));
   fs.writeFileSync(path.join(draftDir, 'genesis_state.json'), JSON.stringify({ premise: 'Proceed with partial canon.', bibleTempPath: biblePath, ingestCompleted: false }));
   const server = createHarnessServer({ port: 0, hostname: '127.0.0.1', storiesRoot, stateDir, client: new LlamaClient({ baseUrl: mock.baseUrl }) }); servers.push(server);
   mock.enqueueChat(2, { content: '# Author Intent\n\nProceed from the saved canon.', finish_reason: 'stop' });
