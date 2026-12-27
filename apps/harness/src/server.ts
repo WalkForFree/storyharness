@@ -272,7 +272,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
   const createSessionZero = (profile: ModelProfile) => new SessionZeroService({
     client,
     scheduler,
-    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio, fallbackNCtx: profile.safety.fallback_n_ctx, ...deriveStoryEngineOptions(profile).slot2 }),
+    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio, fallbackNCtx: profile.safety.fallback_n_ctx, genesisConcurrency: profile.genesis_concurrency, ...deriveStoryEngineOptions(profile).slot2 }),
     includeLayoutExamples: profile.include_layout_examples,
     stateDir,
     onTrace: traceLogger.record,

@@ -184,6 +184,8 @@ export const ModelProfileSchema = z.object({
   execution_mode: z.enum(['split_slots', 'freehand_single']).default('split_slots'),
   tools: z.array(z.enum(['bash', 'str_replace'])).min(1).default(['bash', 'str_replace']),
   include_layout_examples: z.boolean().default(true),
+  /** Caps parallel genesis_entities requests; also the worker count when /props reports no slots. */
+  genesis_concurrency: z.number().int().positive().optional(),
   reasoning: z
     .object({
       slot0_enable_thinking: z.boolean().default(false),

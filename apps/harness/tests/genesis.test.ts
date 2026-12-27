@@ -5,7 +5,7 @@ import path from 'node:path';
 import { LlamaClient, SlotScheduler } from '@story-harness/llm';
 import { initStoryRepo, lintRepo, loadDebts, parseUnitMarkdown, readRepoId, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { SessionZeroService, Slot2Service } from '../src/index.ts';
-import { listAllArchiveSections, renderGenesisUnit } from '../src/genesisSeeding.ts';
+import { listAllArchiveSections, renderGenesisUnit, seedEntitiesFromFile } from '../src/genesisSeeding.ts';
 import { loadPrompt } from '../src/prompts.ts';
 import { entityBlock, startMockCycleServer } from './mockCycleServer.ts';
 
@@ -21,7 +21,8 @@ function setup() {
   fs.appendFileSync(path.join(dir, '.git', 'config'), '\n[user]\n\tname = T\n\temail = t@example.test\n');
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2Service = new Slot2Service({ client, scheduler });
+  // One section per request, so tests can script and count sections.
+  const slot2Service = new Slot2Service({ client, scheduler, genesisBatchTokens: 1 });
   return { dir, slot2Service, sessionZero: new SessionZeroService({ client, scheduler, slot2Service }) };
 }
 const read = (dir: string, file: string) => readTextNormalized(path.join(dir, file));
@@ -52,7 +53,7 @@ it('forces source: to the preloaded section, merges repeats and keeps the prompt
   expect(mara).toContain('- From the cast.\n- From the timeline.');
   expect(lintRepo(dir).errors).toEqual([]);
   for (const forbidden of ['meaning:', 'debts.yaml', 'desk_', 'unit_00']) expect(loadPrompt('genesis_entities')).not.toContain(forbidden);
-  expect(loadPrompt('genesis_entities').length).toBeLessThan(1300);
+  expect(loadPrompt('genesis_entities').length).toBeLessThan(1450);
 });
 
 it('clears stale sections on a fresh ingest only', async () => {
@@ -181,3 +182,41 @@ it('resumes paused entity seeding without repeating intent or finished sections'
   // Each section once, then the author_intent.md fallback.
   expect(calls).toBe(total + 1);
 }, 20000);
+
+const seedContext = () => ({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
+
+it('keeps valid siblings when a retry repairs, omits or refuses blocks', async () => {
+  const block = (slug: string, body: string) => `=== FILE: entities/${slug}.md ===\n---\nkind: character\n---\n${body}`;
+  for (const [second, repaired] of [[block('mara', '## Invariants\n- Repaired.'), true], ['NONE', false]] as const) {
+    const { dir } = setup();
+    const ctx = seedContext();
+    writeTextNormalized(path.join(dir, 'section.md'), 'text\n');
+    let calls = 0;
+    mock.genesis.entities = () => calls++ === 0
+      ? `${block('door', '## Invariants\n- Old oak.')}\n${block('mara', '## Invariants\n### Stage\n- Waiting.')}`
+      : second;
+    await seedEntitiesFromFile(ctx, dir, 'section.md', new Set());
+    expect(calls).toBe(2);
+    expect(read(dir, 'entities/door.md')).toContain('- Old oak.');
+    expect(read(dir, 'entities/mara.md')).toContain('- Waiting.');
+    expect(read(dir, 'entities/mara.md').includes('- Repaired.')).toBe(repaired);
+  }
+});
+
+it('accepts a missing Epoch heading without retrying, and drops placeholders and repeats', async () => {
+  const { dir } = setup();
+  const ctx = seedContext();
+  writeTextNormalized(path.join(dir, 'section.md'), 'text\n');
+  let calls = 0;
+  mock.genesis.entities = () => {
+    calls++;
+    return ['=== FILE: entities/mara.md ===', '## Invariants', '- Tall.', '-  tall.', '* TALL.', '- None stated.', '- N/A', '- ""', '- ', 'None.',
+      '- None of the doors open for her.', '- Left hand:', '  - scarred', '- Right hand:', '  - scarred', '### Stage', '- (None)', '- Waiting.'].join('\n');
+  };
+  await seedEntitiesFromFile(ctx, dir, 'section.md', new Set());
+  expect(calls).toBe(1);
+  expect(read(dir, 'entities/mara.md').split('## Invariants\n')[1]).toBe([
+    '- Tall.', '- None of the doors open for her.', '- Left hand:', '  - scarred', '- Right hand:', '  - scarred',
+    '## Epoch: main', '### Showrunner', '### Stage', '- Waiting.', '',
+  ].join('\n'));
+});

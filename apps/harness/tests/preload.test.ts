@@ -153,6 +153,39 @@ it.each([
   expect(preload.includes('cat entities/mara.md')).toBe(!entityPreloaded);
 });
 
+it('reconcile states each fact once and never expands pinned archives; consult still expands', async () => {
+  const dir = repo();
+  seedDesks(dir);
+  writeTextNormalized(path.join(dir, 'archives', 'bible', 'canon.md'), '# Canon\nPINNED_ARCHIVE_PROSE\n');
+  fs.appendFileSync(path.join(dir, 'desk_showrunner.md'), '- [[archives/bible/canon.md]]\n');
+  writeTextNormalized(path.join(dir, 'debts.yaml'), `debts:
+  - debt_id: ferry_toll
+    type: UNEXPLAINED_DEBT
+    summary: DEBT_SUMMARY_FACT
+    entities: ["[[entities/mara.md]]"]
+    status: OPEN
+    created_unit: unit_00
+`);
+  writeTextNormalized(path.join(dir, 'units', 'unit_01.md'), '---\nstrand: main\nmeaning: Mara waits.\n---\nBody.\n');
+  const { slot2Service } = services(65536);
+  const seen = capture(2, 'Reconciled.');
+  await slot2Service.reconcileAndCurate(dir, { unitId: 'unit_01', unitPath: 'units/unit_01.md', unitText: 'Body.' });
+  const prompt = seen.messages.find((m) => m.role === 'user')!.content!;
+  for (const fact of ['ENTITY_INVARIANT_FACT', 'SHOWRUNNER_CANON_FACT', 'STAGE_CANON_FACT', 'DEBT_SUMMARY_FACT']) {
+    expect(prompt.split(fact)).toHaveLength(2);
+  }
+  expect(prompt).not.toContain('PINNED_ARCHIVE_PROSE');
+  for (const kept of ['- [[archives/bible/canon.md]]', '- [[entities/mara.md#main/Stage]]', '- archives/bible/canon.md', '- ferry_toll [age: 1u]']) {
+    expect(prompt).toContain(kept);
+  }
+
+  const consult = capture(2, 'Unestablished in canon');
+  await slot2Service.consultAssistant(dir, { request: 'r', need: 'n' });
+  const consultPrompt = consult.messages.find((m) => m.role === 'user')!.content!;
+  expect(consultPrompt).toContain('PINNED_ARCHIVE_PROSE');
+  expect(consultPrompt).toContain('DEBT_SUMMARY_FACT');
+});
+
 const QUEUE = JSON.stringify({ ordering: 'linear', beats: [{ beat_id: 'b1', summary: 'Keep [meter: 1] in prose.' }], canon_locks: [] });
 const FOOTER = '[meter: ctx=1k/8k (13%) | cache=0% | elapsed=1.0s][Unit unit_09 Approved | Delivered beats: b0 | Hooks kept: [[entities/x.md]]]';
 

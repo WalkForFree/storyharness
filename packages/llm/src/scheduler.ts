@@ -24,8 +24,10 @@ export class PreemptedError extends Error {
 
 /** Name a logical `role` (preferred) or a legacy physical `slotId`. */
 export type ScheduledTaskOptions = (
-  | { role: LogicalSlotRole; slotId?: never }
-  | { slotId: SlotId | number; role?: never }
+  | { role: LogicalSlotRole; slotId?: never; unpinned?: never }
+  | { slotId: SlotId | number; role?: never; unpinned?: never }
+  /** Holds capacity but no physical slot, for servers whose slot count is unknown. */
+  | { unpinned: true; role?: never; slotId?: never }
 ) & {
   priority: TaskPriority;
   signal?: AbortSignal;
@@ -75,8 +77,11 @@ const PRIORITY_RANK: Record<TaskPriority, number> = {
  * priority live turn needs a slot or capacity.
  */
 export class SlotScheduler {
-  readonly maxConcurrentActive: number;
+  private readonly baseMaxConcurrent: number;
+  /** Temporary raises from withConcurrency(); overlapping callers each keep their own. */
+  private readonly raises: Array<{ limit: number }> = [];
   private slotCount = DEFAULT_TOTAL_SLOTS;
+  private slotCountKnown = false;
   private probe?: TotalSlotsProbe;
   private probing?: Promise<void>;
   private nextTaskId = 1;
@@ -84,7 +89,7 @@ export class SlotScheduler {
   private readonly queue: QueuedTaskEntry[] = [];
 
   constructor(options: SlotSchedulerOptions = {}) {
-    this.maxConcurrentActive = options.maxConcurrentActive ?? 2;
+    this.baseMaxConcurrent = options.maxConcurrentActive ?? 2;
     if (options.totalSlots !== undefined) this.setTotalSlots(options.totalSlots);
   }
 
@@ -92,13 +97,39 @@ export class SlotScheduler {
     return this.slotCount;
   }
 
+  get maxConcurrentActive(): number {
+    return Math.max(this.baseMaxConcurrent, ...this.raises.map((r) => r.limit));
+  }
+
   get effectiveMaxConcurrent(): number {
+    const base = Math.min(this.baseMaxConcurrent, this.slotCount);
+    // With an unknown slot count, a raise is not clamped to the default guess.
+    if (!this.slotCountKnown) return Math.max(base, ...this.raises.map((r) => r.limit));
     return Math.min(this.maxConcurrentActive, this.slotCount);
+  }
+
+  /** The reported slot count, asking the probe first; `undefined` if nothing reported one. */
+  async knownTotalSlots(): Promise<number | undefined> {
+    await this.syncTotalSlots();
+    return this.slotCountKnown ? this.slotCount : undefined;
+  }
+
+  /** Allows up to `limit` active tasks while `fn` runs. */
+  async withConcurrency<T>(limit: number, fn: () => Promise<T>): Promise<T> {
+    const raise = { limit };
+    this.raises.push(raise);
+    try {
+      this.drainQueue();
+      return await fn();
+    } finally {
+      this.raises.splice(this.raises.indexOf(raise), 1);
+    }
   }
 
   setTotalSlots(totalSlots: number): void {
     if (!Number.isFinite(totalSlots)) return;
     this.slotCount = Math.max(1, Math.floor(totalSlots));
+    this.slotCountKnown = true;
     this.drainQueue();
   }
 
@@ -131,8 +162,10 @@ export class SlotScheduler {
     return resolvePhysicalSlot(role, this.slotCount);
   }
 
+  /** -1 for an unpinned task. */
   private physicalSlotOf(task: { role?: LogicalSlotRole; slotId?: number }): number {
-    return task.role ? this.resolveSlot(task.role) : Math.min(task.slotId!, this.slotCount - 1);
+    if (task.role) return this.resolveSlot(task.role);
+    return task.slotId === undefined ? -1 : Math.min(task.slotId, this.slotCount - 1);
   }
 
   getActiveCount(): number {
@@ -277,7 +310,7 @@ export class SlotScheduler {
     while (i < this.queue.length && this.active.size < this.effectiveMaxConcurrent) {
       const next = this.queue[i]!;
       const physicalSlotId = this.physicalSlotOf(next);
-      if (!next.signal?.aborted && this.holderOf(physicalSlotId)) {
+      if (!next.signal?.aborted && physicalSlotId >= 0 && this.holderOf(physicalSlotId)) {
         i++;
         continue;
       }
@@ -307,6 +340,7 @@ export class SlotScheduler {
     for (const queued of this.queue) {
       if (queued.priority !== 'HIGH') continue;
       const physicalSlotId = this.physicalSlotOf(queued);
+      if (physicalSlotId < 0) continue;
       const holder = this.holderOf(physicalSlotId);
       if (holder && holder.priority !== 'LOW') continue;
       wanted.add(physicalSlotId);

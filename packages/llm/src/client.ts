@@ -97,7 +97,8 @@ export interface LlamaClientOptions {
 }
 
 export interface ChatCompletionsOptions {
-  id_slot: SlotId | number;
+  /** Omitted to let the server or provider choose. */
+  id_slot?: SlotId | number;
   messages: ChatMessage[];
   temperature?: number;
   repeat_penalty?: number;
@@ -428,7 +429,7 @@ export class LlamaClient {
       typeof kwargs?.enable_thinking === 'boolean' ? kwargs.enable_thinking : undefined;
     const event: LlmTraceEvent = {
       ts: new Date().toISOString(),
-      slot: opts.id_slot,
+      slot: opts.id_slot ?? -1,
       ...(opts.traceMeta?.phase !== undefined ? { phase: opts.traceMeta.phase } : {}),
       ...(opts.traceMeta?.storyId !== undefined ? { storyId: opts.traceMeta.storyId } : {}),
       ...(opts.traceMeta?.unitId !== undefined ? { unitId: opts.traceMeta.unitId } : {}),
@@ -726,7 +727,7 @@ export class LlamaClient {
 
     this.onTelemetry?.({
       endpoint: '/v1/chat/completions',
-      slotId: opts.id_slot,
+      slotId: opts.id_slot ?? -1,
       latencyMs: Math.round(performance.now() - t0),
       timings: state.timings,
     });

@@ -12,6 +12,8 @@ Where the story opens, who is there and the situation in motion.
 ### Deferred Future
 What has not happened yet or is not yet revealed.
 
-Keep the T0 section short. Then write the core premise, primary conflicts, starting character stances and relationships, non-negotiable canon boundaries, and any explicit POV, tense, tone or prose-style rules the sources state.
+Keep the T0 section short. Then write the core premise, primary conflicts, starting character stances and relationships, non-negotiable canon boundaries.
+
+Copy every explicit POV, tense, tone or prose-style directive in the sources, in its own wording, under `## Style Directives`; omit that heading if they state none.
 
 Output a non-empty Markdown body only. Never output a bare heading or `[PENDING...]` placeholder.

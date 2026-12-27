@@ -170,7 +170,7 @@ it('maps a genesis Slot 2 max-step failure to a recoverable SSE error and preser
   });
   servers.push(server);
   mock.genesis.entities = () => entityBlock('partial', 'character', 'Written before the fuse.');
-  const bibleText = ['# Canon', '## Cast', ...Array.from({ length: 60 }, (_, i) => `cast fact ${i}`), '## Setting', ...Array.from({ length: 60 }, (_, i) => `setting fact ${i}`)].join('\n') + '\n';
+  const bibleText = ['# Canon', '## Cast', ...Array.from({ length: 400 }, (_, i) => `cast fact ${i}`), '## Setting', ...Array.from({ length: 400 }, (_, i) => `setting fact ${i}`)].join('\n') + '\n';
   const response = await fetch(new URL('/api/stories?stream=1&keep=1', server.url), {
     method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
     body: JSON.stringify({ id: 'slot2_limit', premise: 'A paused canon story.', seedArchive: { sourceName: 'story_bible', type: 'md', bibleText } }),

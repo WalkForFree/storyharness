@@ -35,7 +35,7 @@ function encodeSse(obj: Record<string, unknown>): Uint8Array {
  * consume a test's scripted chat queue.
  */
 export interface GenesisScript {
-  entities: (user: string) => string;
+  entities: (user: string) => string | Promise<string>;
   threads: (user: string) => string;
   desks: (user: string) => string;
   select: (user: string) => string;
@@ -153,7 +153,7 @@ export function startMockCycleServer(): MockCycleServer {
           : system.includes('"extracted_reader_taste"') ? 'threads'
             : system.startsWith("Sort the story's entities") ? 'desks'
               : system.startsWith('Choose the archive sections') ? 'select' : undefined;
-        const step: ScriptedChatResponse = job ? { content: genesis[job](user) } : queue.shift() ?? {
+        const step: ScriptedChatResponse = job ? { content: await genesis[job](user) } : queue.shift() ?? {
           content: 'Done.',
           finish_reason: 'stop',
           cache_n: 120,

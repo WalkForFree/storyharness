@@ -29,7 +29,16 @@ import {
   preloadFileBlock,
   preloadOmission,
 } from './preloadBudget.ts';
-import { citedSources, listAllArchiveSections, listArchiveSections, seedEntitiesFromFile } from './genesisSeeding.ts';
+import {
+  citedSources,
+  entitySlugs,
+  extractEntities,
+  listAllArchiveSections,
+  listArchiveSections,
+  mergeEntities,
+  packSections,
+  type SeededEntity,
+} from './genesisSeeding.ts';
 import { loadPrompt } from './prompts.ts';
 
 export interface Slot2ServiceOptions {
@@ -49,6 +58,10 @@ export interface Slot2ServiceOptions {
   compactionWarnRatio?: number;
   /** Context size to assume when llama-server /props is unavailable. */
   fallbackNCtx?: number;
+  /** Profile genesis_concurrency. */
+  genesisConcurrency?: number;
+  /** Section tokens per genesis_entities request; defaults to GENESIS_BATCH_TOKENS. */
+  genesisBatchTokens?: number;
 }
 
 export interface ConsultAssistantInput {
@@ -64,6 +77,13 @@ export interface ConsultAssistantResult {
   stepsUsed: number;
   cacheHits: number;
   timings?: LlamaTimings;
+}
+
+export interface SnapshotOptions {
+  /** Inline every desk pointer target (default). False keeps only the raw desk files and their token totals. */
+  includeExpandedDesks?: boolean;
+  /** debts.yaml is already in the prompt verbatim, so list only each debt's computed age. */
+  debtsPreloaded?: boolean;
 }
 
 export interface ReconcileAndCurateInput {
@@ -106,7 +126,10 @@ export interface IngestArchiveInput {
 export interface SeedArchiveEntitiesInput {
   /** Where the story begins, taken from author_intent.md. */
   t0Anchor?: string;
-  /** Sections an earlier run already processed, including those that yielded nothing. */
+  /**
+   * Sections an earlier run already merged, including those that yielded nothing. When omitted,
+   * the sources cited by existing entities. A non-empty set marks a resume.
+   */
   done?: Iterable<string>;
   onSectionSeeded?: (path: string) => void;
   ingestMaxSteps?: number;
@@ -368,7 +391,7 @@ export class Slot2Service {
    * Builds the fresh per-request archive snapshot for Slot 2:
    * entities/INDEX.md + archives/ path listing + expanded desk sizes + active debts (with [STALE >8u] flags).
    */
-  buildFreshSnapshot(repoDir: string): string {
+  buildFreshSnapshot(repoDir: string, { includeExpandedDesks = true, debtsPreloaded = false }: SnapshotOptions = {}): string {
     const indexPath = path.join(repoDir, 'entities', 'INDEX.md');
     const indexContent = fs.existsSync(indexPath)
       ? readTextNormalized(indexPath).trim()
@@ -380,6 +403,7 @@ export class Slot2Service {
     const formatDeskBlock = (label: string, rawContent: string, d: ReturnType<typeof expandDesk>) => {
       const header = `- ${label}: ${d.totalTokens}/${d.maxTokens} tok${d.overBudget ? ' [OVER BUDGET]' : ''}`;
       const rawBlock = `### RAW FILE CONTENT — ${label} (actual pointer lines stored in this file)\n${rawContent.trim() || '(empty)'}`;
+      if (!includeExpandedDesks) return `${rawBlock}\n\n${header} (pointer targets not expanded)`;
       if (d.items.length === 0) return `${rawBlock}\n\n### EXPANDED PREVIEW — ${label} (READ-ONLY token reference; not stored in the desk file)\n${header} (empty)`;
       const items = d.items
         .map((it) => {
@@ -412,7 +436,9 @@ export class Slot2Service {
                 ? d.created_unit
                 : Number.parseInt(d.created_unit.match(/(\d+)/)?.[1] ?? '0', 10);
             const age = Math.max(0, maxUnit - createdNum);
-            return `- ${d.debt_id} (${d.type} | ${d.status} | [age: ${age}u]) — ${d.summary}`;
+            return debtsPreloaded
+              ? `- ${d.debt_id} [age: ${age}u]`
+              : `- ${d.debt_id} (${d.type} | ${d.status} | [age: ${age}u]) — ${d.summary}`;
           });
 
     return [
@@ -489,14 +515,12 @@ export class Slot2Service {
     repoDir: string,
     input: ReconcileAndCurateInput,
     fixedText: string
-  ): Promise<string> {
+  ): Promise<{ text: string; debtsPreloaded: boolean }> {
     const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx);
     const preload = createPreload(derivePreloadBudget(slotCtx, fixedText, this.options.compactionWarnRatio ?? DEFAULT_COMPACTION_WARN_RATIO));
     const addFile = (rel: string) => {
       const full = path.join(repoDir, rel);
-      if (!fs.existsSync(full)) return false;
-      preload.add(preloadFileBlock(rel, readTextNormalized(full)), preloadOmission(rel));
-      return true;
+      return fs.existsSync(full) && preload.add(preloadFileBlock(rel, readTextNormalized(full)), preloadOmission(rel));
     };
 
     // The unit is the subject of the run: leaving it out would only cost a `cat` step.
@@ -505,7 +529,7 @@ export class Slot2Service {
     preload.require(fs.existsSync(unitFile)
       ? preloadFileBlock(unitRel, readTextNormalized(unitFile))
       : `Unit Prose Reference:\n${input.unitText}`);
-    addFile('debts.yaml');
+    const debtsPreloaded = addFile('debts.yaml');
 
     const linkedEntities = new Set(
       ['desk_stage.md', 'desk_showrunner.md'].flatMap((desk) =>
@@ -518,7 +542,7 @@ export class Slot2Service {
     );
     for (const rel of linkedEntities) addFile(rel);
 
-    return ['### Preloaded Files (current on-disk contents)', preload.text()].join('\n\n');
+    return { text: ['### Preloaded Files (current on-disk contents)', preload.text()].join('\n\n'), debtsPreloaded };
   }
 
   /**
@@ -570,15 +594,16 @@ export class Slot2Service {
       'Do NOT run git commit or git tag; leave clean edited files in the working tree.',
     ];
 
-    const snapshot = this.buildFreshSnapshot(repoDir);
-    const task = [
-      ...taskLines,
-      '',
-      await this.buildReconcilePreload(repoDir, input, [this.systemPrompt, snapshot, ...taskLines].join('\n')),
-    ].join('\n');
+    // Entities and debts are preloaded verbatim for str_replace, so the snapshot does not repeat them.
+    // Sized with full debt lines, which stay if debts.yaml turns out not to fit.
+    const compact = { includeExpandedDesks: false };
+    const preload = await this.buildReconcilePreload(
+      repoDir, input, [this.systemPrompt, this.buildFreshSnapshot(repoDir, compact), ...taskLines].join('\n')
+    );
+    const task = [...taskLines, '', preload.text].join('\n');
 
     const res = await runner.run({
-      freshSnapshot: snapshot,
+      freshSnapshot: this.buildFreshSnapshot(repoDir, { ...compact, debtsPreloaded: preload.debtsPreloaded }),
       task,
       signal: input.signal,
       traceMeta: {
@@ -618,7 +643,7 @@ export class Slot2Service {
         .join('\n');
 
       const repairRes = await runner.run({
-        freshSnapshot: this.buildFreshSnapshot(repoDir),
+        freshSnapshot: this.buildFreshSnapshot(repoDir, compact),
         task: [
           `commitUnit("${input.unitId}") failed lintRepo() with these errors:`,
           lintErrText,
@@ -787,14 +812,19 @@ export class Slot2Service {
     };
   }
 
-  /** One small call per archive section, in document order, under one step and duration budget. */
+  /**
+   * Seeds entities from batches of archive sections, several requests at a time, under one step
+   * (one per batch) and duration budget. Workers only parse; merging to disk happens here.
+   */
   async seedArchiveEntities(repoDir: string, input: SeedArchiveEntitiesInput = {}): Promise<SeedArchiveEntitiesResult> {
     const envDuration = Number(process.env.SLOT2_INGEST_MAX_DURATION_MS ?? 600_000);
     const maxDurationMs = input.ingestMaxDurationMs ?? (Number.isFinite(envDuration) && envDuration >= 0 ? envDuration : 600_000);
     const maxSteps = input.ingestMaxSteps ?? this.options.maxSteps ?? 25;
-    const done = new Set([...citedSources(repoDir), ...(input.done ?? [])]);
-    const sections = listAllArchiveSections(repoDir).filter((section) => !done.has(section.path));
-    const created: Parameters<typeof seedEntitiesFromFile>[3] = new Map();
+    const done = new Set(input.done ?? citedSources(repoDir));
+    const pending = listAllArchiveSections(repoDir).map((section) => section.path).filter((file) => !done.has(file));
+    const batches = packSections(repoDir, pending, this.options.genesisBatchTokens);
+    // A resumed run also adds to the entities written before it paused.
+    const mergeable = new Set(done.size > 0 ? entitySlugs(repoDir) : []);
     const startedAt = performance.now();
     const deadline = AbortSignal.timeout(Math.min(maxDurationMs, 2 ** 31 - 1));
     const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
@@ -803,38 +833,83 @@ export class Slot2Service {
       reason, stepsUsed: step, maxSteps, elapsedMs: performance.now() - startedAt, maxDurationMs,
     });
 
+    const { scheduler, client, promptsDir, genesisConcurrency: cap } = this.options;
+    const totalSlots = await scheduler.knownTotalSlots();
+    const workers = Math.max(1, Math.min(
+      totalSlots === undefined ? cap ?? 3 : Math.min(cap ?? totalSlots, totalSlots),
+      batches.length
+    ));
+
+    const results: Array<SeededEntity[] | undefined> = [];
+    const merged = new Set<number>();
+    const merge = (index: number) => {
+      mergeEntities(repoDir, results[index]!, mergeable);
+      merged.add(index);
+      for (const file of batches[index]!) input.onSectionSeeded?.(file);
+    };
+    // Batch order decides which spelling and source win, whatever order replies arrive in.
+    let nextToMerge = 0;
+    const mergeReady = () => {
+      for (; results[nextToMerge]; nextToMerge++) merge(nextToMerge);
+    };
+
+    let failure = undefined as { error: unknown } | undefined;
+    let cursor = 0;
+    // A real failure outranks a pause.
+    const fail = (error: unknown) => {
+      if (!failure || (failure.error instanceof Slot2LimitError && !(error instanceof Slot2LimitError))) failure = { error };
+    };
+    const worker = async (slot: number | null) => {
+      while (!failure && cursor < batches.length) {
+        try {
+          input.signal?.throwIfAborted();
+          if (performance.now() - startedAt >= maxDurationMs) throw limit('max_duration');
+          if (step >= maxSteps) throw limit('max_steps');
+          step += 1;
+          const index = cursor++;
+          input.onProgress?.({ type: 'step_start', step, maxSteps: batches.length });
+          results[index] = await extractEntities(
+            { client, scheduler, promptsDir, signal, storyId: path.basename(repoDir), slot },
+            repoDir,
+            batches[index]!,
+            {
+              t0Anchor: input.t0Anchor,
+              known: [...new Set([...entitySlugs(repoDir), ...results.flatMap((r) => r?.map((e) => e.slug) ?? [])])].sort(),
+            }
+          );
+          mergeReady();
+        } catch (error) {
+          const actual = deadline.aborted && !input.signal?.aborted ? limit('max_duration') : error;
+          fail(actual);
+        }
+      }
+    };
+
+    await scheduler.withConcurrency(workers, () => Promise.all(
+      Array.from({ length: workers }, (_, i) => worker(totalSlots === undefined ? null : i))
+    ));
+    // Batches that finished behind a failed one are kept, not paid for twice.
+    results.forEach((result, index) => {
+      if (result && !merged.has(index)) merge(index);
+    });
+
+    // Resolved here: knownTotalSlots() above is what may learn the server's slot count.
+    const assistantSlot = scheduler.resolveSlot('assistant');
+    const used = totalSlots === undefined ? [] : Array.from({ length: workers }, (_, i) => i);
     let erasedSlot: number | null = null;
     try {
-      for (const section of sections) {
-        input.signal?.throwIfAborted();
-        if (performance.now() - startedAt >= maxDurationMs) throw limit('max_duration');
-        if (step >= maxSteps) throw limit('max_steps');
-        step += 1;
-        input.onProgress?.({ type: 'step_start', step, maxSteps: sections.length });
+      for (const slot of new Set([assistantSlot, ...used])) {
         try {
-          await seedEntitiesFromFile(
-            { client: this.options.client, scheduler: this.options.scheduler, promptsDir: this.options.promptsDir, signal, storyId: path.basename(repoDir) },
-            repoDir,
-            section.path,
-            created,
-            { t0Anchor: input.t0Anchor }
-          );
+          await client.eraseSlot(slot);
+          if (slot === assistantSlot) erasedSlot = slot;
         } catch (error) {
-          if (deadline.aborted && !input.signal?.aborted) throw limit('max_duration');
-          throw error;
+          if (!isUnsupportedSlotErase(error)) throw error;
         }
-        input.onSectionSeeded?.(section.path);
       }
-    } finally {
-      // Resolved here: the first run() above is what may learn the server's slot count.
-      const assistantSlot = this.options.scheduler.resolveSlot('assistant');
-      try {
-        await this.options.client.eraseSlot(assistantSlot);
-        erasedSlot = assistantSlot;
-      } catch (error) {
-        if (!isUnsupportedSlotErase(error)) throw error;
-      }
+    } catch (error) {
+      if (!failure) throw error;
     }
+    if (failure) throw failure.error;
     return { stepsUsed: step, erasedSlot };
   }
 }

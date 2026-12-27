@@ -11,6 +11,7 @@ import {
   countTokens,
   loadDebts,
   loadEntities,
+  parseEntityMarkdown,
   parseFrontmatter,
   readTextNormalized,
   writeTextNormalized,
@@ -27,6 +28,8 @@ export interface GenesisCallContext {
   promptsDir?: string;
   signal?: AbortSignal;
   storyId?: string;
+  /** Physical slot for a parallel worker, or null to send no id_slot. Unset: the assistant slot. */
+  slot?: number | null;
 }
 
 async function call(
@@ -36,10 +39,13 @@ async function call(
   user: string,
   responseFormat?: Record<string, unknown>
 ): Promise<string> {
+  const lane = ctx.slot === undefined ? { role: 'assistant' as const }
+    : ctx.slot === null ? { unpinned: true as const }
+      : { slotId: ctx.slot };
   const res = await ctx.scheduler.run(
-    { role: 'assistant', priority: 'NORMAL', signal: ctx.signal },
+    { ...lane, priority: 'NORMAL', signal: ctx.signal },
     (signal, physicalSlotId) => ctx.client.chatCompletions({
-      id_slot: physicalSlotId,
+      ...(physicalSlotId >= 0 ? { id_slot: physicalSlotId } : {}),
       cache_prompt: true,
       temperature: 0.2,
       chat_template_kwargs: { enable_thinking: false },
@@ -176,7 +182,7 @@ export function extractT0Anchor(authorIntent: string): string {
 // Entity seeding
 // ---------------------------------------------------------------------------
 
-interface SeededEntity {
+export interface SeededEntity {
   slug: string;
   kind: string;
   status: string;
@@ -186,20 +192,66 @@ interface SeededEntity {
   stage: string[];
 }
 
-function parseEntityBlocks(reply: string, source: string | undefined): SeededEntity[] {
+const SECTION_KEYS = ['invariants', 'showrunner', 'stage'] as const;
+const BULLET_MARKER = /^\s*(?:[-*+]|\d+\.)(?:\s+|$)/;
+
+/** A line saying nothing: an empty bullet, `""`, "None.", "None stated." or "N/A". */
+function isPlaceholder(line: string): boolean {
+  const text = line.replace(BULLET_MARKER, '').trim().replace(/^["'([]+|["')\].]+$/g, '').trim();
+  return /^(?:none(?: stated)?|n\/a)?$/i.test(text);
+}
+
+const indentOf = (line: string) => line.length - line.trimStart().length;
+
+const bulletKey = (item: string) =>
+  item.split('\n').map((l) => l.replace(BULLET_MARKER, '').replace(/\s+/g, ' ').trim().toLowerCase()).join('\n');
+
+/**
+ * Drops placeholders and repeats. An item is a bullet with its indented lines, so a child
+ * that recurs under another parent is kept. Comparison ignores only case, spacing and marker.
+ */
+function cleanBullets(entries: string[]): string[] {
+  const items: string[] = [];
+  for (const line of entries.flatMap((entry) => entry.split('\n'))) {
+    if (isPlaceholder(line)) continue;
+    // A child is indented further than its parent; a list indented as a whole is still flat.
+    if (items.length > 0 && indentOf(line) > indentOf(items.at(-1)!)) items[items.length - 1] += `\n${line}`;
+    else items.push(line);
+  }
+  const seen = new Map<string, string>();
+  for (const item of items) {
+    const key = bulletKey(item);
+    if (!seen.has(key)) seen.set(key, item);
+  }
+  return [...seen.values()].map((item) => item.split('\n').map((line) => line.slice(indentOf(item))).join('\n'));
+}
+
+/** Adds `from`'s bullets to `into`, keeping the first spelling of each. */
+function mergeBullets(into: SeededEntity, from: SeededEntity): void {
+  into.source ??= from.source;
+  for (const key of SECTION_KEYS) into[key] = cleanBullets([...into[key], ...from[key]]);
+}
+
+const isWellFormed = (entity: SeededEntity) => entity.invariants.length > 0;
+
+/** One entity per slug: a reply may split an entity over several blocks. */
+function parseEntityBlocks(reply: string, sources: string[]): SeededEntity[] {
   const parts = reply.replace(/^```.*$/gm, '').split(/^===\s*FILE:\s*(.+?)\s*===\s*$/m);
-  const entities: SeededEntity[] = [];
+  const entities = new Map<string, SeededEntity>();
   for (let i = 1; i < parts.length; i += 2) {
     const slug = toSlug(parts[i]!);
     if (!slug || slug === 'index') continue;
     const block = parts[i + 1]!.trim();
     const frontmatter = block.match(/^---\n([\s\S]*?)\n---/)?.[1] ?? '';
     const field = (name: string) => frontmatter.match(new RegExp(`^${name}:\\s*(.+)$`, 'm'))?.[1]?.replace(/^["']|["']$/g, '').trim();
+    // One section: the harness knows the source. Several: trust the model only if it names one of them.
+    const cited = field('source')?.replace(/^\[\[|\]\]$/g, '');
+    const source = sources.length === 1 ? sources[0] : sources.find((path) => path === cited);
     const entity: SeededEntity = {
       slug,
       kind: field('kind') ?? 'character',
       status: field('status') ?? 'active',
-      source,
+      source: source && `[[${source}]]`,
       invariants: [],
       showrunner: [],
       stage: [],
@@ -214,9 +266,11 @@ function parseEntityBlocks(reply: string, source: string | undefined): SeededEnt
               : undefined;
       } else if (line.trim()) current?.push(stripLinks(line.trimEnd()));
     }
-    entities.push(entity);
+    const earlier = entities.get(slug) ?? entity;
+    mergeBullets(earlier, entity);
+    entities.set(slug, earlier);
   }
-  return entities;
+  return [...entities.values()];
 }
 
 function renderEntity(entity: SeededEntity): string {
@@ -234,55 +288,155 @@ function renderEntity(entity: SeededEntity): string {
   ].join('\n');
 }
 
+export const GENESIS_BATCH_TOKENS = 1800;
+
+/** Packs sections in the given order up to `target` tokens. A section is never split; a larger one goes alone. */
+export function packSections(repoDir: string, paths: string[], target = GENESIS_BATCH_TOKENS): string[][] {
+  const batches: string[][] = [];
+  let size = 0;
+  for (const file of paths) {
+    const tokens = countTokens(readTextNormalized(path.join(repoDir, file)).trim());
+    if (batches.length === 0 || size + tokens > target) {
+      batches.push([]);
+      size = 0;
+    }
+    batches.at(-1)!.push(file);
+    size += tokens;
+  }
+  return batches;
+}
+
+export function entitySlugs(repoDir: string): string[] {
+  const dir = path.join(repoDir, 'entities');
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir).filter((n) => /\.md$/i.test(n) && n.toLowerCase() !== 'index.md').map((n) => n.replace(/\.md$/i, ''));
+}
+
+/** One request over preloaded files. Reads only: the caller merges the result with mergeEntities(). */
+export async function extractEntities(
+  ctx: GenesisCallContext,
+  repoDir: string,
+  relPaths: string[],
+  { citeSource = true, t0Anchor = '', known = entitySlugs(repoDir) } = {}
+): Promise<SeededEntity[]> {
+  const user = [
+    ...(t0Anchor ? ['T0 anchor:', t0Anchor, ''] : []),
+    `Known slugs: ${known.join(', ') || '(none)'}`,
+    ...relPaths.flatMap((file) => [
+      '',
+      `SOURCE: ${citeSource ? `[[${file}]]` : '(none: omit the source line)'}`,
+      readTextNormalized(path.join(repoDir, file)).trim(),
+    ]),
+  ].join('\n');
+  const system = loadPrompt('genesis_entities', ctx.promptsDir);
+
+  // A retry only adds to or repairs the first reply: well-formed blocks are never lost.
+  const found = new Map<string, SeededEntity>();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const reply = await call(ctx, 'genesis_entities', system, attempt === 0 ? user
+      : `${user}\n\nYour last reply was rejected. Use the exact "=== FILE: entities/<slug>.md ===" format with a non-empty ## Invariants, and put ### Showrunner and ### Stage under ## Epoch: main, or reply NONE.`);
+    if (/^\s*NONE\.?\s*$/i.test(reply)) {
+      if (found.size === 0) return [];
+      break;
+    }
+    const parsed = parseEntityBlocks(reply, citeSource ? relPaths : []);
+    for (const entity of parsed) {
+      const earlier = found.get(entity.slug);
+      if (!earlier || !isWellFormed(earlier)) {
+        if (earlier) mergeBullets(entity, earlier);
+        found.set(entity.slug, entity);
+      }
+    }
+    // An entity absent at T0 may legitimately have nothing under ### Stage.
+    if (parsed.length > 0 && [...found.values()].every(isWellFormed)) break;
+  }
+  if (found.size === 0) throw new Error(`Entity seeding returned no entity files for ${relPaths.join(', ')}.`);
+  return [...found.values()];
+}
+
+/** Index of the next heading of `level` or higher, else `end`. */
+function sectionEnd(lines: string[], from: number, end: number, level: number): number {
+  for (let i = from + 1; i < end; i++) {
+    const marks = lines[i]!.match(/^(#{1,6})\s/)?.[1];
+    if (marks && marks.length <= level) return i;
+  }
+  return end;
+}
+
 /**
- * One call over one preloaded file. `created` holds what this run has written, so a later
- * section can add bullets to it; files that were already on disk are never touched.
+ * Adds only the new bullets to an entity file, leaving everything else as written:
+ * frontmatter, extra headings and later epochs included.
  */
+function appendToEntityText(text: string, entity: SeededEntity): string {
+  const lines = text.replace(/\n+$/, '').split('\n');
+  const find = (heading: RegExp, from: number, to: number) => lines.findIndex((line, i) => i >= from && i < to && heading.test(line));
+  /** Appends to the section starting at `start`, which ends before `limit` at the latest. */
+  const append = (start: number, limit: number, level: number, added: string[]) => {
+    const end = sectionEnd(lines, start, limit, level);
+    const body = lines.slice(start + 1, end);
+    const present = new Set(cleanBullets(body).map(bulletKey));
+    const fresh = cleanBullets(added).filter((item) => !present.has(bulletKey(item)));
+    if (fresh.length === 0) return;
+    const kept = body.filter((line) => !line.trim() || !isPlaceholder(line));
+    while (kept.length > 0 && !kept.at(-1)!.trim()) kept.pop();
+    const gap = end < lines.length && body.length > 0 && !body.at(-1)!.trim() ? [''] : [];
+    lines.splice(start + 1, end - start - 1, ...kept, ...fresh, ...gap);
+  };
+  const epochStart = () => find(/^##\s+Epoch:/i, 0, lines.length);
+
+  if (entity.invariants.length > 0) {
+    let start = find(/^##\s+Invariants/i, 0, lines.length);
+    if (start < 0) {
+      start = epochStart() < 0 ? lines.length : epochStart();
+      lines.splice(start, 0, '## Invariants');
+    }
+    append(start, lines.length, 2, entity.invariants);
+  }
+  for (const [title, added] of [['Showrunner', entity.showrunner], ['Stage', entity.stage]] as const) {
+    if (added.length === 0) continue;
+    let epoch = epochStart();
+    if (epoch < 0) epoch = lines.push('## Epoch: main') - 1;
+    const limit = sectionEnd(lines, epoch, lines.length, 2);
+    let start = find(new RegExp(`^###\\s+${title}`, 'i'), epoch, limit);
+    if (start < 0) {
+      start = limit;
+      lines.splice(start, 0, `### ${title}`);
+    }
+    append(start, sectionEnd(lines, epoch, lines.length, 2), 3, added);
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+/**
+ * Writes parsed entities, synchronously so merges cannot interleave. Only slugs in
+ * `mergeable` are added to when the file exists; other files on disk are never touched.
+ */
+export function mergeEntities(repoDir: string, entities: SeededEntity[], mergeable: Set<string>): void {
+  for (const entity of entities) {
+    const file = path.join(repoDir, 'entities', `${entity.slug}.md`);
+    if (!fs.existsSync(file)) {
+      writeTextNormalized(file, renderEntity(entity));
+      mergeable.add(entity.slug);
+      continue;
+    }
+    if (!mergeable.has(entity.slug)) continue;
+    const text = readTextNormalized(file);
+    let redirect = false;
+    try { redirect = parseEntityMarkdown(entity.slug, text).isRedirect; } catch { /* the linter reports it */ }
+    if (redirect) continue;
+    const next = appendToEntityText(text, entity);
+    if (next !== text) writeTextNormalized(file, next);
+  }
+}
+
 export async function seedEntitiesFromFile(
   ctx: GenesisCallContext,
   repoDir: string,
   relPath: string,
-  created: Map<string, SeededEntity>,
-  { citeSource = true, t0Anchor = '' } = {}
+  mergeable: Set<string>,
+  options: { citeSource?: boolean; t0Anchor?: string } = {}
 ): Promise<void> {
-  const source = citeSource ? `[[${relPath}]]` : undefined;
-  const entityDir = path.join(repoDir, 'entities');
-  const known = fs.existsSync(entityDir)
-    ? fs.readdirSync(entityDir).filter((n) => /\.md$/i.test(n) && n !== 'INDEX.md').map((n) => n.replace(/\.md$/i, ''))
-    : [];
-  const user = [
-    ...(t0Anchor ? ['T0 anchor:', t0Anchor, ''] : []),
-    `SOURCE: ${source ?? '(none: omit the source line)'}`,
-    `Known slugs: ${known.join(', ') || '(none)'}`,
-    '',
-    readTextNormalized(path.join(repoDir, relPath)).trim(),
-  ].join('\n');
-  const system = loadPrompt('genesis_entities', ctx.promptsDir);
-
-  let entities: SeededEntity[] = [];
-  for (let attempt = 0; attempt < 2; attempt++) {
-    const reply = await call(ctx, 'genesis_entities', system, attempt === 0 ? user
-      : `${user}\n\nYour last reply was rejected. Use the exact "=== FILE: entities/<slug>.md ===" format with a non-empty ## Invariants and a ### Stage heading, or reply NONE.`);
-    if (/^\s*NONE\.?\s*$/i.test(reply)) return;
-    entities = parseEntityBlocks(reply, source);
-    // An entity absent at T0 may legitimately have nothing under ### Stage.
-    if (entities.length > 0 && entities.every((e) => e.invariants.length > 0)) break;
-  }
-  if (entities.length === 0) throw new Error(`Entity seeding returned no entity files for ${relPath}.`);
-
-  for (const entity of entities) {
-    const file = path.join(entityDir, `${entity.slug}.md`);
-    const earlier = created.get(entity.slug);
-    if (!earlier && fs.existsSync(file)) continue;
-    if (earlier) {
-      for (const key of ['invariants', 'showrunner', 'stage'] as const) {
-        earlier[key].push(...entity[key].filter((line) => !earlier[key].includes(line)));
-      }
-    }
-    const next = earlier ?? entity;
-    created.set(next.slug, next);
-    writeTextNormalized(file, renderEntity(next));
-  }
+  mergeEntities(repoDir, await extractEntities(ctx, repoDir, [relPath], options), mergeable);
 }
 
 /** Sections an interrupted run already turned into entities. */

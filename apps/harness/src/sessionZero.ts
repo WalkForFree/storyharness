@@ -34,6 +34,7 @@ import {
   isSettingKind,
   listAllArchiveSections,
   listArchiveDirs,
+  renderDesks,
   renderGenesisUnit,
   seedDesks,
   seedEntitiesFromFile,
@@ -377,7 +378,7 @@ export class SessionZeroService {
       const t0Anchor = extractT0Anchor(authorIntent);
       if (ignition.bootstrap_done !== true) input.onCheckpoint?.('entities', 'running');
       if (ignition.entities_done !== true && ignition.bootstrap_done !== true) {
-        const fromIntent = () => seedEntitiesFromFile(genesis, repoDir, 'author_intent.md', new Map(), { citeSource: false, t0Anchor });
+        const fromIntent = () => seedEntitiesFromFile(genesis, repoDir, 'author_intent.md', new Set(), { citeSource: false, t0Anchor });
         if (ignition.seeding_skipped === true) {
           if (!hasEntities(repoDir)) await fromIntent();
         } else if (listAllArchiveSections(repoDir).length > 0) {
@@ -385,7 +386,8 @@ export class SessionZeroService {
           const seeded = new Set(Array.isArray(ignition.seeded_sections) ? ignition.seeded_sections.map(String) : []);
           await this.options.slot2Service.seedArchiveEntities(repoDir, {
             t0Anchor,
-            done: seeded,
+            // Without a state file there is no checkpoint; entity sources stand in.
+            done: stateFile ? seeded : undefined,
             onSectionSeeded: (section) => {
               seeded.add(section);
               ignition = { ...ignition, seeded_sections: [...seeded] };
@@ -415,6 +417,7 @@ export class SessionZeroService {
       ignition = { ...ignition, indexes_done: true };
       saveIgnition();
 
+      const resumed = ignition.bootstrap_done === true;
       if (ignition.bootstrap_done !== true) {
         // 5. Threads still open at T0.
         if (ignition.threads_done !== true) {
@@ -462,7 +465,17 @@ export class SessionZeroService {
       const offStage = slugList(ignition.off_stage);
       const lod0 = slugList(ignition.lod0);
       const lod1 = slugList(ignition.lod1);
+      // The stage desk was rendered from the entities as they then were. After they change
+      // (a repair, or a hand edit before Continue), render it again from the same tiers.
+      const revalidate = () => {
+        const issues = validateGenesisBootstrap(repoDir, offStage, lod0);
+        if (issues.length === 0 || lod0.length + lod1.length === 0) return issues;
+        writeTextNormalized(path.join(repoDir, 'desk_stage.md'), renderDesks(repoDir, { lod0, lod1 }).stage);
+        return validateGenesisBootstrap(repoDir, offStage, lod0);
+      };
       let bootstrapIssues = validateGenesisBootstrap(repoDir, offStage, lod0);
+      // A first run goes to repair with the desk as rendered; a stuck one may only need re-rendering.
+      if (bootstrapIssues.length > 0 && resumed) bootstrapIssues = revalidate();
       if (bootstrapIssues.length > 0) {
         await repair([
           'Repair these deterministic Session Zero bootstrap issues without running git commit:',
@@ -471,7 +484,7 @@ export class SessionZeroService {
           ...(lod1.length > 0 ? [`Keep these on desk_stage.md as #Invariants only: ${lod1.join(', ')}.`] : []),
           ...(offStage.length > 0 ? [`Keep these off-stage entities OFF desk_stage.md: ${offStage.join(', ')}.`] : []),
         ].join('\n'), 'slot2_bootstrap_repair');
-        bootstrapIssues = validateGenesisBootstrap(repoDir, offStage, lod0);
+        bootstrapIssues = revalidate();
         if (bootstrapIssues.length > 0) {
           throw new Error(`Genesis bootstrap validation failed after repair: ${bootstrapIssues.join('; ')}`);
         }
