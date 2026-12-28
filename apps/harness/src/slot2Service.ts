@@ -58,6 +58,8 @@ export interface Slot2ServiceOptions {
   compactionWarnRatio?: number;
   /** Context size to assume when llama-server /props is unavailable. */
   fallbackNCtx?: number;
+  /** Profile budget slot count; overrides llama-server's reported total slots. */
+  budgetSlots?: number;
   /** Profile genesis_concurrency. */
   genesisConcurrency?: number;
   /** Section tokens per genesis_entities request; defaults to GENESIS_BATCH_TOKENS. */
@@ -516,7 +518,12 @@ export class Slot2Service {
     input: ReconcileAndCurateInput,
     fixedText: string
   ): Promise<{ text: string; debtsPreloaded: boolean }> {
-    const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx);
+    const slotCtx = await fetchSlotCtx(
+      this.options.client,
+      this.options.fallbackNCtx,
+      undefined,
+      this.options.budgetSlots
+    );
     const preload = createPreload(derivePreloadBudget(slotCtx, fixedText, this.options.compactionWarnRatio ?? DEFAULT_COMPACTION_WARN_RATIO));
     const addFile = (rel: string) => {
       const full = path.join(repoDir, rel);

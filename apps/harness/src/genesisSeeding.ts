@@ -236,7 +236,7 @@ const isWellFormed = (entity: SeededEntity) => entity.invariants.length > 0;
 
 /** One entity per slug: a reply may split an entity over several blocks. */
 function parseEntityBlocks(reply: string, sources: string[]): SeededEntity[] {
-  const parts = reply.replace(/^```.*$/gm, '').split(/^===\s*FILE:\s*(.+?)\s*===\s*$/m);
+  const parts = reply.replace(/^```.*$/gm, '').split(/^===\s*FILE:\s*(.+?)(?:\s*={2,})?\s*$/m);
   const entities = new Map<string, SeededEntity>();
   for (let i = 1; i < parts.length; i += 2) {
     const slug = toSlug(parts[i]!);

@@ -2,9 +2,15 @@ import type { LlamaClient } from '@story-harness/llm';
 import { countTokens } from '@story-harness/repo';
 
 /** Per-slot context size derived from llama-server `/props` (cached by the client). */
-export async function fetchSlotCtx(client: LlamaClient, fallbackNCtx = 24576, signal?: AbortSignal): Promise<number> {
+export async function fetchSlotCtx(
+  client: LlamaClient,
+  fallbackNCtx = 24576,
+  signal?: AbortSignal,
+  budgetSlots?: number
+): Promise<number> {
   const props = await client.fetchProps(fallbackNCtx, signal);
-  return Math.max(1024, Math.floor(props.nCtx / Math.max(1, Math.floor(props.totalSlots))));
+  const slotCount = budgetSlots ?? props.totalSlots;
+  return Math.max(1024, Math.floor(props.nCtx / Math.max(1, Math.floor(slotCount))));
 }
 
 /**

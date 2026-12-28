@@ -259,11 +259,12 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     // Without this, writeTrace() (Slot 2 run/tool events, rendered prompt tails, errors) goes nowhere.
     traceLogger: traceLogger.recordEntry,
   });
-  let modelProfile = opts.modelProfile ?? loadModelProfile();
+  const activeProfile = opts.modelProfile ?? loadModelProfile();
+  let modelProfile = activeProfile;
   const defaultProfilePath = process.env.MODEL_PROFILE ? path.resolve(process.cwd(), process.env.MODEL_PROFILE) : path.resolve(import.meta.dir, '../../../profiles/gemma4_26b.yaml');
   const profilesDir = path.resolve(opts.profilesDir ?? path.dirname(defaultProfilePath));
   let activeProfileFile = opts.activeProfileFile ?? (opts.profilesDir ? `${modelProfile.name ?? 'gemma4_26b'}.yaml` : path.basename(defaultProfilePath));
-  const scheduler = opts.scheduler ?? new SlotScheduler({ maxConcurrentActive: 2 });
+  const scheduler = opts.scheduler ?? new SlotScheduler({ maxConcurrentActive: activeProfile.runtime_concurrency ?? 2 });
   scheduler.setTotalSlotsProbe(async () => {
     const props = await client.fetchProps(modelProfile.safety.fallback_n_ctx, AbortSignal.timeout(5_000));
     // The fallback result reports 1 slot; keep the default until the server answers.
@@ -272,11 +273,12 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
   const createSessionZero = (profile: ModelProfile) => new SessionZeroService({
     client,
     scheduler,
-    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio, fallbackNCtx: profile.safety.fallback_n_ctx, genesisConcurrency: profile.genesis_concurrency, ...deriveStoryEngineOptions(profile).slot2 }),
+    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio, fallbackNCtx: profile.safety.fallback_n_ctx, budgetSlots: profile.budget_slots, genesisConcurrency: profile.genesis_concurrency, ...deriveStoryEngineOptions(profile).slot2 }),
     includeLayoutExamples: profile.include_layout_examples,
     stateDir,
     onTrace: traceLogger.record,
     fallbackNCtx: profile.safety.fallback_n_ctx,
+    budgetSlots: profile.budget_slots,
     compactionWarnRatio: profile.ratios.compaction_warn_ratio,
     maxSteps: profile.safety.safety_max_steps,
     ...deriveStoryEngineOptions(profile).slot2,
@@ -335,7 +337,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     }
     reconcileStoryState(stateDir, id, repoDir);
     const engineOptions = deriveStoryEngineOptions(modelProfile);
-    const slot2 = new Slot2Service({ client, scheduler, stateDir, compactionWarnRatio: modelProfile.ratios.compaction_warn_ratio, fallbackNCtx: modelProfile.safety.fallback_n_ctx, ...engineOptions.slot2 });
+    const slot2 = new Slot2Service({ client, scheduler, stateDir, compactionWarnRatio: modelProfile.ratios.compaction_warn_ratio, fallbackNCtx: modelProfile.safety.fallback_n_ctx, budgetSlots: modelProfile.budget_slots, ...engineOptions.slot2 });
     const slot0 = new Slot0Writer({ client, scheduler, stateDir, storyId: id, repoDir, ...engineOptions.slot0 });
     const slot1 = new Slot1Session({
       client,
@@ -343,6 +345,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
       slot2Service: slot2,
       repoDir,
       stateDir,
+      budgetSlots: modelProfile.budget_slots,
       ...engineOptions.slot1,
     });
     const cycleA = new CycleAEngine({ repoDir, slot0, slot1, slot2, stateDir });

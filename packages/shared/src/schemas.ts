@@ -185,7 +185,12 @@ export const ModelProfileSchema = z.object({
   tools: z.array(z.enum(['bash', 'str_replace'])).min(1).default(['bash', 'str_replace']),
   include_layout_examples: z.boolean().default(true),
   /** Caps parallel genesis_entities requests; also the worker count when /props reports no slots. */
-  genesis_concurrency: z.number().int().positive().optional(),
+  /** Caps parallel genesis_entities requests; also the worker count when /props reports no slots. */
+   genesis_concurrency: z.number().int().positive().optional(),
+  /** Caps the slot divisor used for sequential KV/desk/preload budgets (burst slots stay usable for genesis). */
+  budget_slots: z.number().int().positive().optional(),
+  /** Caps normal concurrent active slots outside genesis batching (defaults to 2 in SlotScheduler). */
+  runtime_concurrency: z.number().int().positive().optional(),
   reasoning: z
     .object({
       slot0_enable_thinking: z.boolean().default(false),
@@ -252,13 +257,16 @@ export interface DerivedContextBudgets {
  * from llama-server `n_ctx` and active slot count.
  */
 export function deriveContextBudgets(
-  profile: ModelProfile,
-  nCtx: number,
-  slotCount = 1
-): DerivedContextBudgets {
-  const safeNCtx = Math.max(1024, Math.floor(nCtx));
-  const safeSlots = Math.max(1, Math.floor(slotCount));
-  const slotCtx = Math.max(1024, Math.floor(safeNCtx / safeSlots));
+   profile: ModelProfile,
+   nCtx: number,
+   slotCount = 1
+ ): DerivedContextBudgets {
+   const safeNCtx = Math.max(1024, Math.floor(nCtx));
+   const rawSlots = Math.max(1, Math.floor(slotCount));
+   const safeSlots = profile.budget_slots
+    ? Math.max(1, Math.min(rawSlots, Math.floor(profile.budget_slots)))
+    : rawSlots;
+   const slotCtx = Math.max(1024, Math.floor(safeNCtx / safeSlots));
   return {
     nCtx: safeNCtx,
     slotCount: safeSlots,

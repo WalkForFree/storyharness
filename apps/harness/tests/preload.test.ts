@@ -6,7 +6,7 @@ import { LlamaClient, SlotScheduler } from '@story-harness/llm';
 import { countTokens, initStoryRepo, lintRepo, loadDebts, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { Slot2AgentRunner } from '@story-harness/llm';
 import { CycleAEngine, SessionZeroService, Slot0Writer, Slot1Session, Slot2Service } from '../src/index.ts';
-import { derivePreloadBudget } from '../src/preloadBudget.ts';
+import { derivePreloadBudget, fetchSlotCtx } from '../src/preloadBudget.ts';
 import { startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
 
 const mock: MockCycleServer = startMockCycleServer();
@@ -39,6 +39,12 @@ function capture(slotId: number, content: string): { messages: Messages } {
   });
   return seen;
 }
+
+it('fetchSlotCtx uses profile budget slots when provided', async () => {
+  const { client } = services(24576);
+  expect(await fetchSlotCtx(client, 24576)).toBe(24576);
+  expect(await fetchSlotCtx(client, 24576, undefined, 3)).toBe(8192);
+});
 
 const ENTITY = `---
 kind: person

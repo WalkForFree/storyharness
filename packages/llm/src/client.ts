@@ -1009,16 +1009,13 @@ export class LlamaClient {
       });
       // Errors and aborts are transient: return the fallback without caching it.
       if (!res.ok) return fallback;
-      const data = (await res.json()) as {
-        endpoint_props?: boolean;
+const data = (await res.json()) as {
         n_ctx?: unknown;
         total_slots?: unknown;
         default_generation_settings?: { n_ctx?: unknown };
       };
-      if (data?.endpoint_props === false) {
-        this.cachedProps = fallback;
-        return fallback;
-      }
+      // llama-server reports endpoint_props: false when POST /props is disabled;
+      // GET /props still returns real n_ctx and total_slots.
       const rawNCtx =
         typeof data?.default_generation_settings?.n_ctx === 'number'
           ? data.default_generation_settings.n_ctx

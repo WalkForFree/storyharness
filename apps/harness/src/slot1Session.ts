@@ -204,6 +204,8 @@ export interface Slot1SessionOptions {
   compactionWarnTokens?: number;
   ctxLimit?: number;
   deskShowrunnerBudget?: number;
+  /** Profile budget slot count; overrides llama-server's reported total slots. */
+  budgetSlots?: number;
   temperature?: number;
   stateDir?: string;
   /** reasoning_budget_tokens for tool-enabled planning turns (default 384). */
@@ -873,7 +875,10 @@ async draftArcBeats(
       draft,
     ].join('\n');
 
-    const slotCtx = Math.min(this.ctxLimit, await fetchSlotCtx(this.options.client));
+    const slotCtx = Math.min(
+      this.ctxLimit,
+      await fetchSlotCtx(this.options.client, undefined, undefined, this.options.budgetSlots)
+    );
     const canon = createPreload(derivePreloadBudget(slotCtx, `${this.auditPrompt}\n${task}`));
 
     const stage = expandDesk(repoDir, 'desk_stage.md');

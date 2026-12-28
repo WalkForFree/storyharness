@@ -59,6 +59,8 @@ export interface SessionZeroOptions {
   includeLayoutExamples?: boolean;
   stateDir?: string;
   fallbackNCtx?: number;
+  /** Profile budget slot count; overrides llama-server's reported total slots. */
+  budgetSlots?: number;
   compactionWarnRatio?: number;
   /** Limits for the bootstrap/repair Slot 2 runner; runner defaults apply when omitted. */
   maxSteps?: number;
@@ -186,7 +188,12 @@ export class SessionZeroService {
     let sections = listAllArchiveSections(repoDir);
     if (sections.length === 0) return head;
 
-    const slotCtx = await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, genesis.signal);
+    const slotCtx = await fetchSlotCtx(
+      this.options.client,
+      this.options.fallbackNCtx,
+      genesis.signal,
+      this.options.budgetSlots
+    );
     const budget = derivePreloadBudget(slotCtx, [intentPrompt, head].join('\n'));
     const blockOf = (file: string) => preloadFileBlock(file, readTextNormalized(path.join(repoDir, file)));
     if (countTokens(sections.map((s) => blockOf(s.path)).join('\n\n')) > budget) {
@@ -206,9 +213,24 @@ export class SessionZeroService {
     try { state = JSON.parse(readTextNormalized(stateFile)) as Record<string, unknown>; } catch { /* nothing to keep */ }
     const { slot1Messages: _messages, slot1PendingNotes: _notes, checkpoints: _checkpoints, ...rest } = state;
     writeTextNormalized(stateFile, JSON.stringify({ ...rest, repoId }, null, 2) + '\n');
-    const ctxLimit = this.options.slot1?.ctxLimit ?? await fetchSlotCtx(client, this.options.fallbackNCtx, signal);
+    const ctxLimit = this.options.slot1?.ctxLimit ?? await fetchSlotCtx(
+      client,
+      this.options.fallbackNCtx,
+      signal,
+      this.options.budgetSlots
+    );
     // The constructor builds the initial messages, checkpoints unit_00 and persists both.
-    new Slot1Session({ ...this.options.slot1, client, scheduler, slot2Service, repoDir, promptsDir, stateDir, ctxLimit });
+    new Slot1Session({
+      ...this.options.slot1,
+      client,
+      scheduler,
+      slot2Service,
+      repoDir,
+      promptsDir,
+      stateDir,
+      ctxLimit,
+      budgetSlots: this.options.budgetSlots,
+    });
     new Slot0Writer({ client, scheduler, promptsDir, stateDir, storyId }).anchorFreshSet(storyId, repoId);
   }
 
@@ -450,7 +472,12 @@ export class SessionZeroService {
           maxDurationMs: this.options.maxDurationMs,
           reasoningBudget: this.options.reasoningBudget,
           reasoningBudgetMessage: this.options.reasoningBudgetMessage,
-          ctxLimit: await fetchSlotCtx(this.options.client, this.options.fallbackNCtx, input.signal),
+          ctxLimit: await fetchSlotCtx(
+            this.options.client,
+            this.options.fallbackNCtx,
+            input.signal,
+            this.options.budgetSlots
+          ),
         });
         await runner.run({
           freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
