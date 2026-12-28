@@ -185,8 +185,7 @@ export const ModelProfileSchema = z.object({
   tools: z.array(z.enum(['bash', 'str_replace'])).min(1).default(['bash', 'str_replace']),
   include_layout_examples: z.boolean().default(true),
   /** Caps parallel genesis_entities requests; also the worker count when /props reports no slots. */
-  /** Caps parallel genesis_entities requests; also the worker count when /props reports no slots. */
-   genesis_concurrency: z.number().int().positive().optional(),
+  genesis_concurrency: z.number().int().positive().optional(),
   /** Caps the slot divisor used for sequential KV/desk/preload budgets (burst slots stay usable for genesis). */
   budget_slots: z.number().int().positive().optional(),
   /** Caps normal concurrent active slots outside genesis batching (defaults to 2 in SlotScheduler). */
@@ -277,6 +276,24 @@ export function deriveContextBudgets(
     compactionWarnTokens: Math.max(512, Math.floor(slotCtx * profile.ratios.compaction_warn_ratio)),
     hardCompactionTokens: Math.max(768, Math.floor(slotCtx * 0.92)),
   };
+}
+
+/** llama-server `/props` facts that budgets are derived from. */
+export interface ContextProps {
+  nCtx: number;
+  totalSlots: number;
+  source: 'props' | 'fallback';
+}
+
+/**
+ * deriveContextBudgets() from `/props`. A fallback result's slot count is a placeholder, so
+ * the profile's budget_slots (else the execution mode's usual layout) stands in for it.
+ */
+export function deriveBudgetsFromProps(profile: ModelProfile, props: ContextProps): DerivedContextBudgets {
+  const slots = props.source === 'props'
+    ? props.totalSlots
+    : profile.budget_slots ?? (profile.execution_mode === 'freehand_single' ? 1 : 3);
+  return deriveContextBudgets(profile, props.nCtx, slots);
 }
 
 /**

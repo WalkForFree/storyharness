@@ -25,8 +25,9 @@ import {
 import { cleanAuthorIntent, isValidAuthorIntent } from './authorIntent.ts';
 import { createPreload, derivePreloadBudget, fetchSlotCtx } from './preloadBudget.ts';
 import { GENESIS_UNIT_ID } from './genesisSeeding.ts';
+import type { BudgetSource } from './budgets.ts';
 import { loadPrompt } from './prompts.ts';
-import { formatArchiveListing, type Slot2Service } from './slot2Service.ts';
+import { formatArchiveListing, isUnsupportedSlotErase, type Slot2Service } from './slot2Service.ts';
 import { reconcileStoryState } from './storyManager.ts';
 
 export const BeatSchema = z.object({
@@ -204,6 +205,8 @@ export interface Slot1SessionOptions {
   compactionWarnTokens?: number;
   ctxLimit?: number;
   deskShowrunnerBudget?: number;
+  /** Profile-derived limits; an explicit ctxLimit or budget above wins. */
+  budgets?: BudgetSource;
   /** Profile budget slot count; overrides llama-server's reported total slots. */
   budgetSlots?: number;
   temperature?: number;
@@ -236,9 +239,18 @@ export class Slot1Session {
   private readonly options: Slot1SessionOptions;
   private readonly authorPrompt: string;
   private readonly auditPrompt: string;
-  private readonly actConsolidateThreshold: number;
-  private readonly compactionWarnTokens: number;
-  private readonly ctxLimit: number;
+  private get ctxLimit(): number {
+    return this.options.ctxLimit ?? this.options.budgets?.current().slotCtx ?? runtimeContextLimit();
+  }
+  private get compactionWarnTokens(): number {
+    return this.options.compactionWarnTokens ?? this.options.budgets?.current().compactionWarnTokens ?? Math.floor(this.ctxLimit * 0.75);
+  }
+  private get actConsolidateThreshold(): number {
+    return this.options.actConsolidateThreshold ?? Math.floor(this.ctxLimit * 0.92);
+  }
+  private get deskShowrunnerBudget(): number | undefined {
+    return this.options.deskShowrunnerBudget ?? this.options.budgets?.current().deskShowrunnerTokens;
+  }
   private messages: ChatMessage[];
   private lastReportedTokens = 0;
   private lastCacheHitPct = 0;
@@ -260,9 +272,6 @@ export class Slot1Session {
     this.repoId = readRepoId(options.repoDir);
     this.authorPrompt = loadPrompt('slot1_author', options.promptsDir);
     this.auditPrompt = loadPrompt('slot1_audit', options.promptsDir);
-    this.ctxLimit = options.ctxLimit ?? runtimeContextLimit();
-    this.compactionWarnTokens = options.compactionWarnTokens ?? Math.floor(this.ctxLimit * 0.75);
-    this.actConsolidateThreshold = options.actConsolidateThreshold ?? Math.floor(this.ctxLimit * 0.92);
     this.toolBudgetTokens = options.toolBudgetTokens ?? 384;
     this.nonToolBudgetTokens = options.nonToolBudgetTokens ?? 0;
     this.budgetMessage = options.budgetMessage ?? DEFAULT_BUDGET_MESSAGE;
@@ -290,7 +299,7 @@ export class Slot1Session {
       const showrunner = expandDesk(
         this.options.repoDir,
         'desk_showrunner.md',
-        this.options.deskShowrunnerBudget
+        this.deskShowrunnerBudget
       );
       // The repo map below renders every index, so a desk pointer to one would repeat it.
       const desk = showrunner.items
@@ -330,7 +339,7 @@ export class Slot1Session {
     const given = [extraRecap ?? []].flat().filter((text) => text.trim());
     const passages = given.length > 0
       ? given.map((text) => ({ text: text.trim(), label: 'an earlier passage' }))
-      : sortUnitFilesByNumber(listMarkdownFiles(unitsDir, new Set(['TIMELINE.md'])))
+      : sortUnitFilesByNumber(listMarkdownFiles(unitsDir, new Set(['TIMELINE.md', `${GENESIS_UNIT_ID}.md`])))
         .slice(-2)
         .map((file) => ({ text: parseUnitMarkdown(path.basename(file), readTextNormalized(path.join(unitsDir, file))).body, label: `units/${file}` }));
     const kept: string[] = [];
@@ -355,7 +364,9 @@ export class Slot1Session {
       if (!fs.existsSync(file)) return;
       map.add(`## ${title}\n${render(readTextNormalized(file)).trim()}`, `Omitted (token budget): ${rel}; use consult_assistant.`);
     };
-    add('Entity Index', 'entities/INDEX.md', (text) => text);
+    // Never evicted: off-stage entities are on neither desk, so this is how Slot 1 knows they exist.
+    const entityIndex = path.join(repoDir, 'entities', 'INDEX.md');
+    if (fs.existsSync(entityIndex)) map.require(`## Entity Index\n${readTextNormalized(entityIndex).trim()}`);
     const archiveRoot = path.join(repoDir, 'archives');
     if (fs.existsSync(archiveRoot)) {
       for (const name of fs.readdirSync(archiveRoot).sort()) {
@@ -875,13 +886,14 @@ async draftArcBeats(
       draft,
     ].join('\n');
 
+    const limits = await this.options.budgets?.refresh();
     const slotCtx = Math.min(
       this.ctxLimit,
-      await fetchSlotCtx(this.options.client, undefined, undefined, this.options.budgetSlots)
+      limits?.slotCtx ?? await fetchSlotCtx(this.options.client, undefined, undefined, this.options.budgetSlots)
     );
     const canon = createPreload(derivePreloadBudget(slotCtx, `${this.auditPrompt}\n${task}`));
 
-    const stage = expandDesk(repoDir, 'desk_stage.md');
+    const stage = expandDesk(repoDir, 'desk_stage.md', limits?.deskStageTokens);
     if (stage.expandedText.trim()) {
       canon.add(`### Stage Desk\n${stage.expandedText.trim()}`, 'Omitted: Stage Desk (exceeds token budget).');
     }
@@ -890,7 +902,7 @@ async draftArcBeats(
       canon.add(`### Author Intent\n${readTextNormalized(intentPath).trim()}`, 'Omitted: author_intent.md (exceeds token budget).');
     }
     const staged = new Set(stage.items.map((item) => item.resolvedPointer));
-    for (const item of expandDesk(repoDir, 'desk_showrunner.md', this.options.deskShowrunnerBudget).items) {
+    for (const item of expandDesk(repoDir, 'desk_showrunner.md', this.deskShowrunnerBudget).items) {
       if (item.pointer !== '(note)' && staged.has(item.resolvedPointer)) continue;
       const label = item.pointer === '(note)' ? 'note' : item.resolvedPointer;
       canon.add(`### Showrunner Canon ${label}\n${item.content}`, `Omitted: ${label} (exceeds token budget).`);
@@ -1021,7 +1033,9 @@ async draftArcBeats(
     this.persistMessages();
     this.lastReportedTokens = 0;
     this.pendingActBreak = false;
-    await this.options.client.eraseSlot(this.options.scheduler.resolveSlot('showrunner'), signal);
+    // The new transcript is already saved; a server without slot actions just keeps its old cache.
+    try { await this.options.client.eraseSlot(this.options.scheduler.resolveSlot('showrunner'), signal); }
+    catch (error) { if (!isUnsupportedSlotErase(error)) throw error; }
 
     return { consolidated: true, tokensBefore };
   }

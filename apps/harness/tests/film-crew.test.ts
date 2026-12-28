@@ -57,7 +57,9 @@ it('initial context maps entities and archive section titles', () => {
   expect(context).toContain('- [## Harbor Phase]');
   expect(context).not.toContain('sections/001.md');
   const small = session(dir, { ctxLimit: 16 }).getMessages()[1]!.content!;
-  expect(small).not.toContain('ENTITY_INDEX_FACT');
+  // The entity index is never evicted; archive indexes still are.
+  expect(small).toContain('ENTITY_INDEX_FACT');
+  expect(small).not.toContain('Harbor Phase');
   expect(small).toContain('use consult_assistant');
 });
 

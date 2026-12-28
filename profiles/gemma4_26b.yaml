@@ -4,6 +4,7 @@ tools:
   - bash
   - str_replace
 include_layout_examples: true
+budget_slots: 3            # 24576 / 3 = 8192 per resident story slot; slot 4 stays burst-only
 reasoning:
   slot0_enable_thinking: false
   slot1_tool_budget_tokens: 1024
@@ -30,5 +31,4 @@ safety:
   max_timeout_s: 300
   safety_max_steps: 25
   fallback_n_ctx: 24576
-  budget_slots: 3          # 24576 / 3 = 8192 per resident story slot; slot 4 stays burst-only
   runtime_concurrency: 1   # optional: 1 active slot during sequential prose turns (genesis still bursts to 4)  

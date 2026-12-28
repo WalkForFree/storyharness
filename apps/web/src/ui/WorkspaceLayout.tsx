@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, BookOpen, ChevronDown, Circle, FileClock, Moon, PanelRightClose, PanelRightOpen, Sun, X } from 'lucide-react';
-import type { StoryRef, StoryState } from '../api/client';
+import { unitId, type StoryRef, type StoryState } from '../api/client';
 import { UnitSidebar } from './UnitSidebar';
 import { StoryReader } from './StoryReader';
 import { DebtsPanel } from '../components/control/DebtsPanel';
@@ -135,7 +135,7 @@ export function WorkspaceLayout({
               {tab === 'Desks' && <EntitiesDesksPanel storyId={story.id} state={state} />}
             </div>
             <div className="inspector-bottom">
-              A living archive <span>·</span> {state.units?.length ?? 0} units
+              A living archive <span>·</span> {state.units?.filter((unit) => unitId(unit) !== 'unit_00').length ?? 0} units
             </div>
           </aside>
         )}

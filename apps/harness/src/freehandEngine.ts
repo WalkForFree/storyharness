@@ -22,7 +22,7 @@ import {
   type CommitUnitResult,
 } from '@story-harness/repo';
 import {
-  deriveContextBudgets,
+  deriveBudgetsFromProps,
   type DerivedContextBudgets,
   type GenesisStep,
   type GenesisStepStatus,
@@ -31,6 +31,7 @@ import {
 } from '@story-harness/shared';
 import { reconcileStoryState } from './storyManager.ts';
 import { writeReaderTaste } from './genesisSeeding.ts';
+import { deskBudgetsOf } from './budgets.ts';
 import { formatInboundContext } from './inboundFormatter.ts';
 import { loadPrompt } from './prompts.ts';
 
@@ -144,7 +145,7 @@ export class FreehandEngine {
 
   private async resolveBudgets(signal?: AbortSignal): Promise<DerivedContextBudgets> {
     const props = await this.opts.client.fetchProps(this.opts.profile.safety.fallback_n_ctx, signal);
-    return deriveContextBudgets(this.opts.profile, props.nCtx, props.totalSlots);
+    return deriveBudgetsFromProps(this.opts.profile, props);
   }
 
   private deskMeter(budgets: DerivedContextBudgets) {
@@ -256,6 +257,7 @@ export class FreehandEngine {
           defaultTimeoutS: this.opts.profile.safety.default_timeout_s,
           maxTimeoutS: this.opts.profile.safety.max_timeout_s,
           remainingCtxTokens,
+          deskBudgets: deskBudgetsOf(budgets),
           allowGitWrite: false,
           signal: opts.signal,
         });
@@ -318,7 +320,7 @@ export class FreehandEngine {
 
     input.onPhase?.('committing_genesis');
     input.onCheckpoint?.('unit_00', 'running');
-    const commitRes = commitUnit(this.opts.repoDir, 'unit_00', { message: 'genesis (freehand)' });
+    const commitRes = commitUnit(this.opts.repoDir, 'unit_00', { message: 'genesis (freehand)', deskBudgets: deskBudgetsOf(await this.resolveBudgets(input.signal)) });
     if (!commitRes.ok) {
       throw new Error(`Freehand genesis commit failed: ${commitRes.errors.map((e) => e.message).join('; ')}`);
     }
@@ -385,7 +387,7 @@ export class FreehandEngine {
 
     let commitResult: CommitUnitResult | null = null;
     if (fs.existsSync(unitAbsPath) || runGit(this.opts.repoDir, ['status', '--porcelain']).stdout.trim()) {
-      commitResult = commitUnit(this.opts.repoDir, unitId, { message: `freehand turn: ${unitId}` });
+      commitResult = commitUnit(this.opts.repoDir, unitId, { message: `freehand turn: ${unitId}`, deskBudgets: deskBudgetsOf(await this.resolveBudgets(input.signal)) });
     }
 
     return {

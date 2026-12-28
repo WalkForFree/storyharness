@@ -28,6 +28,7 @@ import {
   fetchSlotCtx,
   preloadFileBlock,
 } from './preloadBudget.ts';
+import { deskBudgetsOf, type BudgetSource } from './budgets.ts';
 import {
   GENESIS_UNIT_ID,
   extractT0Anchor,
@@ -61,6 +62,8 @@ export interface SessionZeroOptions {
   fallbackNCtx?: number;
   /** Profile budget slot count; overrides llama-server's reported total slots. */
   budgetSlots?: number;
+  /** Profile-derived slot context and desk limits. */
+  budgets?: BudgetSource;
   compactionWarnRatio?: number;
   /** Limits for the bootstrap/repair Slot 2 runner; runner defaults apply when omitted. */
   maxSteps?: number;
@@ -69,7 +72,7 @@ export interface SessionZeroOptions {
   reasoningBudgetMessage?: string;
   onTrace?: (event: LlmTraceEvent) => void;
   /** Profile-derived settings for the Slot 1 session anchored once genesis is committed. */
-  slot1?: Partial<Pick<Slot1SessionOptions, 'ctxLimit' | 'deskShowrunnerBudget' | 'toolBudgetTokens' | 'nonToolBudgetTokens' | 'budgetMessage' | 'compactionWarnTokens'>>;
+  slot1?: Partial<Pick<Slot1SessionOptions, 'ctxLimit' | 'deskShowrunnerBudget' | 'toolBudgetTokens' | 'nonToolBudgetTokens' | 'budgetMessage' | 'compactionWarnTokens' | 'budgets'>>;
 }
 
 export interface IgniteStoryInput {
@@ -188,12 +191,7 @@ export class SessionZeroService {
     let sections = listAllArchiveSections(repoDir);
     if (sections.length === 0) return head;
 
-    const slotCtx = await fetchSlotCtx(
-      this.options.client,
-      this.options.fallbackNCtx,
-      genesis.signal,
-      this.options.budgetSlots
-    );
+    const slotCtx = await this.slotCtx(genesis.signal);
     const budget = derivePreloadBudget(slotCtx, [intentPrompt, head].join('\n'));
     const blockOf = (file: string) => preloadFileBlock(file, readTextNormalized(path.join(repoDir, file)));
     if (countTokens(sections.map((s) => blockOf(s.path)).join('\n\n')) > budget) {
@@ -202,6 +200,11 @@ export class SessionZeroService {
     const preload = createPreload(budget);
     for (const section of sections) preload.add(blockOf(section.path), `Omitted (does not fit): ${section.path}`);
     return sections.length > 0 ? `${head}\n\n${preload.text()}` : head;
+  }
+
+  private async slotCtx(signal?: AbortSignal): Promise<number> {
+    if (this.options.budgets) return (await this.options.budgets.refresh(signal)).slotCtx;
+    return fetchSlotCtx(this.options.client, this.options.fallbackNCtx, signal, this.options.budgetSlots);
   }
 
   /** Discards any earlier session state and anchors Slot 1 and Slot 0 to the committed repo. */
@@ -213,12 +216,7 @@ export class SessionZeroService {
     try { state = JSON.parse(readTextNormalized(stateFile)) as Record<string, unknown>; } catch { /* nothing to keep */ }
     const { slot1Messages: _messages, slot1PendingNotes: _notes, checkpoints: _checkpoints, ...rest } = state;
     writeTextNormalized(stateFile, JSON.stringify({ ...rest, repoId }, null, 2) + '\n');
-    const ctxLimit = this.options.slot1?.ctxLimit ?? await fetchSlotCtx(
-      client,
-      this.options.fallbackNCtx,
-      signal,
-      this.options.budgetSlots
-    );
+    const ctxLimit = this.options.slot1?.ctxLimit ?? await this.slotCtx(signal);
     // The constructor builds the initial messages, checkpoints unit_00 and persists both.
     new Slot1Session({
       ...this.options.slot1,
@@ -230,6 +228,7 @@ export class SessionZeroService {
       stateDir,
       ctxLimit,
       budgetSlots: this.options.budgetSlots,
+      budgets: this.options.budgets,
     });
     new Slot0Writer({ client, scheduler, promptsDir, stateDir, storyId }).anchorFreshSet(storyId, repoId);
   }
@@ -459,6 +458,8 @@ export class SessionZeroService {
       const unitPath = path.join(repoDir, 'units', `${GENESIS_UNIT_ID}.md`);
       if (!fs.existsSync(unitPath)) writeTextNormalized(unitPath, renderGenesisUnit(authorIntent));
 
+      const deskLimits = () => this.options.budgets && deskBudgetsOf(this.options.budgets.current());
+
       // Only reached when the deterministic output still fails a check (e.g. hand-edited drafts).
       const repair = async (task: string, phase: string) => {
         const runner = new Slot2AgentRunner({
@@ -472,12 +473,8 @@ export class SessionZeroService {
           maxDurationMs: this.options.maxDurationMs,
           reasoningBudget: this.options.reasoningBudget,
           reasoningBudgetMessage: this.options.reasoningBudgetMessage,
-          ctxLimit: await fetchSlotCtx(
-            this.options.client,
-            this.options.fallbackNCtx,
-            input.signal,
-            this.options.budgetSlots
-          ),
+          ctxLimit: await this.slotCtx(input.signal),
+          deskBudgets: deskLimits(),
         });
         await runner.run({
           freshSnapshot: this.options.slot2Service.buildFreshSnapshot(repoDir),
@@ -519,13 +516,13 @@ export class SessionZeroService {
 
       setPhase('committing_genesis');
       input.onCheckpoint?.('unit_00', 'running');
-      let commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });
+      let commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis', deskBudgets: deskLimits() });
       if (!commitRes.ok) {
         const errs = commitRes.errors
           .map((e) => `- [${e.code}] ${e.file ?? ''} ${e.message}`.trim())
           .join('\n');
         await repair(`Genesis commitUnit("unit_00") failed lintRepo:\n${errs}\nFix these issues without running git commit.`, 'slot2_genesis_lint_repair');
-        commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis' });
+        commitRes = commitUnit(repoDir, 'unit_00', { message: 'genesis', deskBudgets: deskLimits() });
         if (!commitRes.ok) {
           throw new Error(
             `Genesis commitUnit("unit_00") failed: ${commitRes.errors.map((e) => e.message).join('; ')}`

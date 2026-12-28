@@ -43,6 +43,9 @@ function capture(slotId: number, content: string): { messages: Messages } {
 it('fetchSlotCtx uses profile budget slots when provided', async () => {
   const { client } = services(24576);
   expect(await fetchSlotCtx(client, 24576)).toBe(24576);
+  // budget_slots caps the server's slot count; it never splits a single-slot server.
+  expect(await fetchSlotCtx(client, 24576, undefined, 3)).toBe(24576);
+  client.fetchProps = async () => ({ nCtx: 24576, totalSlots: 4, source: 'props' });
   expect(await fetchSlotCtx(client, 24576, undefined, 3)).toBe(8192);
 });
 

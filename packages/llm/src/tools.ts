@@ -7,6 +7,7 @@ import {
   runGit,
   toPosixPath,
   writeTextNormalized,
+  type LintRepoOptions,
   type LintResult,
 } from '@story-harness/repo';
 import type { OpenAIToolDefinition, ToolCall } from './client.ts';
@@ -88,6 +89,8 @@ export interface BashExecOptions {
   maxOutputLines?: number;
   remainingCtxTokens?: number;
   allowGitWrite?: boolean;
+  /** Desk limits for the post-command lint; lintRepo() defaults apply when unset. */
+  deskBudgets?: LintRepoOptions['deskBudgets'];
   /** @deprecated Use maxOutputChars. */
   maxChars?: number;
   /** @deprecated Use maxOutputLines. */
@@ -618,7 +621,7 @@ export async function executeBashTool(
     gitCheckMs += performance.now() - afterStartedAt;
     if (changed) {
       const lintStartedAt = performance.now();
-      lint = lintRepo(repoDir);
+      lint = lintRepo(repoDir, { deskBudgets: options.deskBudgets });
       lintMs = Math.round(performance.now() - lintStartedAt);
       outSections.push(formatLintSuffix(lint));
     }
@@ -662,7 +665,8 @@ export function executeStrReplaceTool(
   repoDir: string,
   relPath: string,
   oldString: string,
-  newString: string
+  newString: string,
+  deskBudgets?: LintRepoOptions['deskBudgets']
 ): StrReplaceResult {
   if (!relPath || typeof relPath !== 'string') {
     return { ok: false, output: 'Error: path must be a non-empty relative path.' };
@@ -749,7 +753,7 @@ export function executeStrReplaceTool(
   writeTextNormalized(targetPath, updated);
 
   const lintStartedAt = performance.now();
-  const lint = lintRepo(repoRoot);
+  const lint = lintRepo(repoRoot, { deskBudgets });
   const lintMs = Math.round(performance.now() - lintStartedAt);
   const output = `Replaced 1 occurrence in ${posixRel}.\n${formatLintSuffix(lint)}`;
   return {
@@ -812,7 +816,7 @@ export async function executeSlot2ToolCallDetailed(
     ) {
       return fail('Error: str_replace requires string arguments "path", "old_string", and "new_string".');
     }
-    const res = executeStrReplaceTool(repoDir, targetPath, oldStr, newStr);
+    const res = executeStrReplaceTool(repoDir, targetPath, oldStr, newStr, options.deskBudgets);
     return { output: res.output, meta: res.meta ?? plainMeta(res.output) };
   }
 

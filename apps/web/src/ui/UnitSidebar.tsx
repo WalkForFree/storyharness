@@ -15,9 +15,11 @@ export function UnitSidebar({
   selected: string | null;
   onSelect: (id: string) => void;
 }) {
+  // unit_00 is the story summary: listed, but not counted as a written unit.
+  const written = units.filter((unit) => unitId(unit) !== 'unit_00');
   const rows = [...units.map((unit) => ({ unit, isStaged: false })), ...staged.map((unit) => ({ unit, isStaged: true }))];
   return <aside className="sidebar">
-    <div className="sidebar-heading"><span>MANUSCRIPT</span><span>{units.length.toString().padStart(2, '0')}</span></div>
+    <div className="sidebar-heading"><span>MANUSCRIPT</span><span>{written.length.toString().padStart(2, '0')}</span></div>
     <div className="sidebar-section"><BookOpen size={14}/><span>Reading order</span></div>
     {rows.length === 0 ? <div className="empty-sidebar">Your story will take shape here.</div> : rows.map(({ unit, isStaged }) => {
       const id = unitId(unit);

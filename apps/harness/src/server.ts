@@ -4,7 +4,8 @@ import YAML from 'yaml';
 import { z, ZodError } from 'zod';
 import { LlamaClient, LlamaError, runtimeContextLimit, Slot2LimitError, SlotScheduler, type LlamaTelemetryEvent } from '@story-harness/llm';
 import { expandDesk, listMarkdownFiles, loadDebts, loadEntities, loadUnits, readRepoId, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
-import { deriveContextBudgets, NarrativeProfileSchema, resolveThinkingBudget, TurnRequestSchema, type DerivedContextBudgets, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
+import { deriveBudgetsFromProps, NarrativeProfileSchema, resolveThinkingBudget, TurnRequestSchema, type ContextProps, type DerivedContextBudgets, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
+import { createBudgetSource } from './budgets.ts';
 import { CycleAEngine } from './cycleAEngine.ts';
 import { CycleBEngine } from './cycleBEngine.ts';
 import { StoryEventHub } from './eventHub.ts';
@@ -68,12 +69,12 @@ function resolveGenesisProfile(profilesDir: string, saved: unknown, snakeCase: u
 }
 
 /** Profile-derived sampler and budget settings for a story's Slot 0 and Slot 1 engines. */
-export function deriveStoryEngineOptions(profile: ModelProfile) {
-  const budgets = deriveContextBudgets(
-    profile,
-    runtimeContextLimit(profile.safety.fallback_n_ctx),
-    profile.execution_mode === 'freehand_single' ? 1 : 3
-  );
+export function deriveStoryEngineOptions(profile: ModelProfile, props?: ContextProps) {
+  const budgets = deriveBudgetsFromProps(profile, props ?? {
+    nCtx: runtimeContextLimit(profile.safety.fallback_n_ctx),
+    totalSlots: 1,
+    source: 'fallback',
+  });
   return {
     slot0: {
       samplers: profile.samplers,
@@ -270,10 +271,16 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     // The fallback result reports 1 slot; keep the default until the server answers.
     return props.source === 'props' ? props.totalSlots : undefined;
   });
-  const createSessionZero = (profile: ModelProfile) => new SessionZeroService({
+  /** Context size and desk limits come from the shared budget source, not from these static values. */
+  const slot1Options = (profile: ModelProfile) => {
+    const { ctxLimit: _ctx, deskShowrunnerBudget: _desk, compactionWarnTokens: _warn, ...rest } = deriveStoryEngineOptions(profile).slot1;
+    return rest;
+  };
+  const createSessionZero = (profile: ModelProfile, budgets = createBudgetSource(client, profile)) => new SessionZeroService({
     client,
     scheduler,
-    slot2Service: new Slot2Service({ client, scheduler, stateDir, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio, fallbackNCtx: profile.safety.fallback_n_ctx, budgetSlots: profile.budget_slots, genesisConcurrency: profile.genesis_concurrency, ...deriveStoryEngineOptions(profile).slot2 }),
+    budgets,
+    slot2Service: new Slot2Service({ client, scheduler, stateDir, budgets, maxSteps: profile.safety.safety_max_steps, compactionWarnRatio: profile.ratios.compaction_warn_ratio, fallbackNCtx: profile.safety.fallback_n_ctx, budgetSlots: profile.budget_slots, genesisConcurrency: profile.genesis_concurrency, ...deriveStoryEngineOptions(profile).slot2 }),
     includeLayoutExamples: profile.include_layout_examples,
     stateDir,
     onTrace: traceLogger.record,
@@ -282,7 +289,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     compactionWarnRatio: profile.ratios.compaction_warn_ratio,
     maxSteps: profile.safety.safety_max_steps,
     ...deriveStoryEngineOptions(profile).slot2,
-    slot1: deriveStoryEngineOptions(profile).slot1,
+    slot1: { ...slot1Options(profile), budgets },
   });
   let sessionZero = createSessionZero(modelProfile);
   const stories = new Map<string, StoryRuntime>();
@@ -336,8 +343,9 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
       throw new HarnessHttpError(404, 'NOT_FOUND', `Story ${id} was not found.`);
     }
     reconcileStoryState(stateDir, id, repoDir);
-    const engineOptions = deriveStoryEngineOptions(modelProfile);
-    const slot2 = new Slot2Service({ client, scheduler, stateDir, compactionWarnRatio: modelProfile.ratios.compaction_warn_ratio, fallbackNCtx: modelProfile.safety.fallback_n_ctx, budgetSlots: modelProfile.budget_slots, ...engineOptions.slot2 });
+    const engineOptions = deriveStoryEngineOptions(modelProfile, client.peekProps());
+    const budgets = createBudgetSource(client, modelProfile);
+    const slot2 = new Slot2Service({ client, scheduler, stateDir, budgets, compactionWarnRatio: modelProfile.ratios.compaction_warn_ratio, fallbackNCtx: modelProfile.safety.fallback_n_ctx, budgetSlots: modelProfile.budget_slots, ...engineOptions.slot2 });
     const slot0 = new Slot0Writer({ client, scheduler, stateDir, storyId: id, repoDir, ...engineOptions.slot0 });
     const slot1 = new Slot1Session({
       client,
@@ -346,7 +354,8 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
       repoDir,
       stateDir,
       budgetSlots: modelProfile.budget_slots,
-      ...engineOptions.slot1,
+      budgets,
+      ...slot1Options(modelProfile),
     });
     const cycleA = new CycleAEngine({ repoDir, slot0, slot1, slot2, stateDir });
     const cycleB = new CycleBEngine({ repoDir, slot0, slot1, slot2, stateDir, waitForSlot2: () => cycleA.waitForCommit() });
@@ -360,12 +369,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
     stories.set(id, runtime); return runtime;
   };
   const response = (body: unknown, status = 200) => Response.json(body, { status, headers: corsHeaders });
-  const deskBudgets = async (profile: ModelProfile) => {
-    const props = await client.fetchProps(profile.safety.fallback_n_ctx, AbortSignal.timeout(5_000));
-    // The fallback reports one slot, which would overstate split-slot budgets.
-    const slots = props.source === 'props' ? props.totalSlots : profile.execution_mode === 'freehand_single' ? 1 : 3;
-    return deriveContextBudgets(profile, props.nCtx, slots);
-  };
+  const deskBudgets = (profile: ModelProfile) => createBudgetSource(client, profile).refresh(AbortSignal.timeout(5_000));
   return Bun.serve({ port: opts.port ?? 0, hostname: opts.hostname ?? '127.0.0.1', idleTimeout: 255, fetch: async (req, server) => {
     const url = new URL(req.url); const parts = url.pathname.split('/').filter(Boolean);
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsHeaders });
@@ -650,6 +654,8 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
         const repoDir = manager.storyDir(id);
         return response(rest[0] === 'files' ? readStoryFile(repoDir, url.searchParams) : await searchStory(repoDir, url.searchParams));
       }
+      // So the story's engines are built from the server's real slot layout, not the fallback.
+      await client.fetchProps(modelProfile.safety.fallback_n_ctx, AbortSignal.timeout(5_000));
       const story = loadStory(id);
       if (rest[0] === 'state' && req.method === 'GET') return response({ ...stateSnapshot(story.repoDir, await deskBudgets(story.modelProfile)), execution_mode: story.modelProfile.execution_mode, model_profile_name: story.modelProfile.name, recovery: readStoryRecoveryState(id, story.repoDir, stateDir, story.modelProfile.execution_mode) });
       if (rest[0] === 'profile' && req.method === 'PATCH') {

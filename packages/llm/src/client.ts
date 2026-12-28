@@ -993,6 +993,11 @@ export class LlamaClient {
    * Queries GET /props once on llama-server (cached) to dynamically derive `n_ctx`
    * and `total_slots`. Gracefully falls back when `/props` is unavailable or disabled.
    */
+  /** The /props answer already received, if any. */
+  peekProps(): ServerPropsResult | undefined {
+    return this.cachedProps ?? undefined;
+  }
+
   async fetchProps(fallbackNCtx?: number, signal?: AbortSignal): Promise<ServerPropsResult> {
     if (this.cachedProps) return this.cachedProps;
 

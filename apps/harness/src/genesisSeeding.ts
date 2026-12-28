@@ -187,6 +187,8 @@ export interface SeededEntity {
   kind: string;
   status: string;
   source?: string;
+  /** Opening epoch when the section names one; `main` otherwise. */
+  epoch?: string;
   invariants: string[];
   showrunner: string[];
   stage: string[];
@@ -195,8 +197,10 @@ export interface SeededEntity {
 const SECTION_KEYS = ['invariants', 'showrunner', 'stage'] as const;
 const BULLET_MARKER = /^\s*(?:[-*+]|\d+\.)(?:\s+|$)/;
 
-/** A line saying nothing: an empty bullet, `""`, "None.", "None stated." or "N/A". */
+/** A line saying nothing: a horizontal rule, an empty bullet, `""`, "None.", "None stated." or "N/A". */
 function isPlaceholder(line: string): boolean {
+  // A Markdown rule (***, ---, ___) echoed from the source.
+  if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) return true;
   const text = line.replace(BULLET_MARKER, '').trim().replace(/^["'([]+|["')\].]+$/g, '').trim();
   return /^(?:none(?: stated)?|n\/a)?$/i.test(text);
 }
@@ -204,11 +208,11 @@ function isPlaceholder(line: string): boolean {
 const indentOf = (line: string) => line.length - line.trimStart().length;
 
 const bulletKey = (item: string) =>
-  item.split('\n').map((l) => l.replace(BULLET_MARKER, '').replace(/\s+/g, ' ').trim().toLowerCase()).join('\n');
+  item.split('\n').map((l) => l.replace(BULLET_MARKER, '').replace(/\*\*|__/g, '').replace(/\s+/g, ' ').trim().toLowerCase()).join('\n');
 
 /**
  * Drops placeholders and repeats. An item is a bullet with its indented lines, so a child
- * that recurs under another parent is kept. Comparison ignores only case, spacing and marker.
+ * that recurs under another parent is kept. Comparison ignores only case, spacing, marker and bold.
  */
 function cleanBullets(entries: string[]): string[] {
   const items: string[] = [];
@@ -226,13 +230,21 @@ function cleanBullets(entries: string[]): string[] {
   return [...seen.values()].map((item) => item.split('\n').map((line) => line.slice(indentOf(item))).join('\n'));
 }
 
+/** `active` is also what an omitted status parses to, so it never replaces a stated one. */
+const isDefaultStatus = (status: string) => status.trim().toLowerCase() === 'active';
+
 /** Adds `from`'s bullets to `into`, keeping the first spelling of each. */
 function mergeBullets(into: SeededEntity, from: SeededEntity): void {
   into.source ??= from.source;
+  into.epoch ??= from.epoch;
+  if (isDefaultStatus(into.status)) into.status = from.status;
   for (const key of SECTION_KEYS) into[key] = cleanBullets([...into[key], ...from[key]]);
 }
 
 const isWellFormed = (entity: SeededEntity) => entity.invariants.length > 0;
+
+/** Keeps an epoch id usable inside a `#<epoch>/Stage` pointer. */
+const toEpochId = (value: string) => value.trim().replace(/[^\p{L}\p{N}_-]+/gu, '_').replace(/^_+|_+$/g, '');
 
 /** One entity per slug: a reply may split an entity over several blocks. */
 function parseEntityBlocks(reply: string, sources: string[]): SeededEntity[] {
@@ -260,6 +272,8 @@ function parseEntityBlocks(reply: string, sources: string[]): SeededEntity[] {
     for (const line of block.replace(/^---\n[\s\S]*?\n---/, '').split('\n')) {
       const heading = line.match(/^#{1,6}\s+(.+?)\s*$/)?.[1];
       if (heading) {
+        const epoch = toEpochId(heading.match(/^epoch:(.*)$/i)?.[1] ?? '');
+        if (epoch && epoch !== 'main') entity.epoch ??= epoch;
         current = /^invariants/i.test(heading) ? entity.invariants
           : /^showrunner/i.test(heading) ? entity.showrunner
             : /^stage/i.test(heading) ? entity.stage
@@ -281,7 +295,7 @@ function renderEntity(entity: SeededEntity): string {
   return [
     '---', frontmatter, '---',
     '## Invariants', ...entity.invariants,
-    '## Epoch: main',
+    `## Epoch: ${entity.epoch ?? 'main'}`,
     '### Showrunner', ...entity.showrunner,
     '### Stage', ...entity.stage,
     '',
@@ -334,7 +348,7 @@ export async function extractEntities(
   const found = new Map<string, SeededEntity>();
   for (let attempt = 0; attempt < 2; attempt++) {
     const reply = await call(ctx, 'genesis_entities', system, attempt === 0 ? user
-      : `${user}\n\nYour last reply was rejected. Use the exact "=== FILE: entities/<slug>.md ===" format with a non-empty ## Invariants, and put ### Showrunner and ### Stage under ## Epoch: main, or reply NONE.`);
+      : `${user}\n\nYour last reply was rejected. Use the exact "=== FILE: entities/<slug>.md ===" format with a non-empty ## Invariants, and put ### Showrunner and ### Stage under ## Epoch: <id>, or reply NONE.`);
     if (/^\s*NONE\.?\s*$/i.test(reply)) {
       if (found.size === 0) return [];
       break;
@@ -364,8 +378,8 @@ function sectionEnd(lines: string[], from: number, end: number, level: number): 
 }
 
 /**
- * Adds only the new bullets to an entity file, leaving everything else as written:
- * frontmatter, extra headings and later epochs included.
+ * Adds only the new bullets to an entity file, leaving everything else as written: extra
+ * headings and later epochs included. Frontmatter changes only as mergeFrontmatter() allows.
  */
 function appendToEntityText(text: string, entity: SeededEntity): string {
   const lines = text.replace(/\n+$/, '').split('\n');
@@ -395,7 +409,7 @@ function appendToEntityText(text: string, entity: SeededEntity): string {
   for (const [title, added] of [['Showrunner', entity.showrunner], ['Stage', entity.stage]] as const) {
     if (added.length === 0) continue;
     let epoch = epochStart();
-    if (epoch < 0) epoch = lines.push('## Epoch: main') - 1;
+    if (epoch < 0) epoch = lines.push(`## Epoch: ${entity.epoch ?? 'main'}`) - 1;
     const limit = sectionEnd(lines, epoch, lines.length, 2);
     let start = find(new RegExp(`^###\\s+${title}`, 'i'), epoch, limit);
     if (start < 0) {
@@ -404,7 +418,24 @@ function appendToEntityText(text: string, entity: SeededEntity): string {
     }
     append(start, sectionEnd(lines, epoch, lines.length, 2), 3, added);
   }
-  return `${lines.join('\n')}\n`;
+  return mergeFrontmatter(`${lines.join('\n')}\n`, entity);
+}
+
+/** Fills a missing `source:` and records a stated status over `active`; other lines stay as written. */
+function mergeFrontmatter(text: string, entity: SeededEntity): string {
+  return text.replace(/^---\n([\s\S]*?)\n---/, (_, body: string) => {
+    const lines = body.split('\n');
+    const statusAt = lines.findIndex((line) => /^status:/.test(line));
+    if (!isDefaultStatus(entity.status)) {
+      const line = YAML.stringify({ status: entity.status }, { lineWidth: 0 }).trimEnd();
+      if (statusAt < 0) lines.push(line);
+      else if (/^status:\s*["']?active["']?\s*$/i.test(lines[statusAt]!)) lines[statusAt] = line;
+    }
+    if (entity.source && !lines.some((line) => /^source:/.test(line))) {
+      lines.push(YAML.stringify({ source: entity.source }, { lineWidth: 0 }).trimEnd());
+    }
+    return `---\n${lines.join('\n')}\n---`;
+  });
 }
 
 /**
@@ -564,9 +595,9 @@ function epochWith(entity: ParsedEntity, section: string): string | undefined {
 }
 
 export interface DeskTiers {
-  /** #Invariants and #<epoch>/Stage on desk_stage.md. */
+  /** #Invariants and #<epoch>/Stage on desk_stage.md; on desk_showrunner.md too. */
   lod0: string[];
-  /** #Invariants only on desk_stage.md. */
+  /** #Invariants only on desk_stage.md; on desk_showrunner.md too. */
   lod1: string[];
   /** Repo-relative archive paths for desk_showrunner.md. */
   showrunnerArchives?: string[];
@@ -578,8 +609,10 @@ export function renderDesks(repoDir: string, tiers: DeskTiers): { showrunner: st
     .sort((a, b) => a.slug.localeCompare(b.slug));
   const link = (target: string) => `- [[${target}]]`;
 
+  // Index-only entities stay off both desks; entities/INDEX.md is how the planner finds them.
   const showrunner = ['# Desk: Showrunner', ''];
   for (const entity of entities) {
+    if (!tiers.lod0.includes(entity.slug) && !tiers.lod1.includes(entity.slug)) continue;
     const file = `entities/${entity.slug}.md`;
     showrunner.push(link(entity.invariantsRaw.trim() ? `${file}#Invariants` : file));
     const epoch = epochWith(entity, 'Showrunner');
@@ -656,21 +689,32 @@ export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promi
 // unit_00
 // ---------------------------------------------------------------------------
 
+/**
+ * The first paragraph under the "Core Premise" heading or label, or nothing. Section titles
+ * come in too many shapes to find the section's end reliably, and what follows is planning.
+ */
+function extractCorePremise(authorIntent: string): string {
+  const lines = stripLinks(authorIntent).split('\n');
+  const title = /^\s*(?:#{1,6}\s*)?(?:\d+[.)]\s*)?(?:\*\*)?core premise(?:\s*:)?(?:\*\*)?(?:\s*:)?\s*/i;
+  // The title stands alone on its line, or is a "Core Premise:" label with text after it.
+  const start = lines.findIndex((line) => title.test(line) && (!line.replace(title, '') || /core premise\**\s*:/i.test(line)));
+  if (start < 0) return '';
+  const paragraph: string[] = [];
+  for (const line of [lines[start]!.replace(title, ''), ...lines.slice(start + 1)]) {
+    // A heading, list item, bold title or rule ends the paragraph, blank line before it or not.
+    const boundary = !line.trim() || /^\s*(?:#|[-*+]\s|\d+[.)]\s|\*\*|___|---)/.test(line);
+    if (!boundary) paragraph.push(line.trim());
+    else if (paragraph.length > 0 || line.trim()) break;
+  }
+  return paragraph.join(' ');
+}
+
+/**
+ * The reader's story summary: the Core Premise as written at genesis, never the rest of the
+ * intent, which holds plans and secrets. Slot 0 and Slot 1 skip this unit.
+ */
 export function renderGenesisUnit(authorIntent: string): string {
-  let current = '';
-  const paragraphs = stripLinks(authorIntent)
-    .split(/\n(?=#{1,6}\s)|\n\s*\n/)
-    .map((block) => {
-      current = block.trim().match(/^#{1,6}\s+(.+)/)?.[1] ?? current;
-      const prose = block.replace(/^\s*#{1,6}\s.*$/gm, '').replace(/^\s*(?:[-*]|\d+\.)\s+/gm, '').replace(/\s+/g, ' ').trim();
-      return { heading: current, prose };
-    })
-    .filter((p) => p.prose);
-  const opening = paragraphs.find((p) => /active right now/i.test(p.heading))
-    ?? paragraphs.find((p) => /opening|starting|premise/i.test(p.heading));
-  const anchor = (opening ?? paragraphs[0])?.prose ?? 'The story opens.';
-  const clip = (text: string, max: number) => text.length <= max ? text : `${text.slice(0, max).replace(/\s+\S*$/, '')}…`;
-  const sentence = anchor.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? anchor;
-  const frontmatter = YAML.stringify({ strand: 'main', meaning: `Story opens: ${clip(sentence, 200)}` }, { lineWidth: 0 }).trimEnd();
-  return `---\n${frontmatter}\n---\n${clip(anchor, 600)}\n`;
+  const frontmatter = YAML.stringify({ strand: 'main', meaning: 'Story opens.' }, { lineWidth: 0 }).trimEnd();
+  const premise = extractCorePremise(authorIntent);
+  return `---\n${frontmatter}\n---\n${premise ? `${premise}\n` : ''}`;
 }

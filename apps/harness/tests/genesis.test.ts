@@ -92,7 +92,9 @@ it('serialises threads, renders desks deterministically and writes unit_00', asy
   ]);
   expect(read(dir, 'reader_taste.md')).toContain('Present tense.');
   const showrunner = read(dir, 'desk_showrunner.md');
-  for (const slug of ['ghost', 'mara', 'world']) {
+  expect(showrunner).not.toContain('entities/ghost.md#');
+  expect(read(dir, 'entities/ghost.md')).toContain('## Invariants');
+  for (const slug of ['mara', 'world']) {
     expect(showrunner).toContain(`[[entities/${slug}.md#Invariants]]`);
     expect(showrunner).toContain(`[[entities/${slug}.md#main/Showrunner]]`);
   }
@@ -102,10 +104,18 @@ it('serialises threads, renders desks deterministically and writes unit_00', asy
   for (const link of ['INDEX.md', 'missing.md', 'secret.md']) expect(showrunner).not.toContain(link);
   expect(read(dir, 'desk_stage.md')).toBe('# Desk: Stage\n\n- [[entities/mara.md#Invariants]]\n- [[entities/mara.md#main/Stage]]\n- [[entities/world.md#Invariants]]\n');
   const unit = parseUnitMarkdown('unit_00.md', read(dir, 'units/unit_00.md'));
-  expect(unit.frontmatter).toMatchObject({ strand: 'main', meaning: 'Story opens: Mara boards the last ferry.' });
-  expect(unit.body).not.toContain('SECRET');
-  expect(renderGenesisUnit('# Author Intent\n\n## Starting Phase\nMara boards the last ferry. The pier is closed.'))
-    .toBe(read(dir, 'units/unit_00.md'));
+  expect(unit.frontmatter).toMatchObject({ strand: 'main', meaning: 'Story opens.' });
+  expect(unit.body.trim()).toBe('');
+  expect(renderGenesisUnit('# Author Intent\n\nMara.')).toBe(read(dir, 'units/unit_00.md'));
+  for (const intent of [
+    '## T0\nHIDDEN\n## Core Premise\n\nA ferry clerk must flee.\n\n**Primary Conflicts**\n\n* SECRET',
+    '**Core Premise**\nA ferry clerk must flee.\n**Primary Conflicts**\nSECRET',
+    '**Core Premise:** A ferry clerk must flee.\n\nPrimary Conflicts\nSECRET',
+    'Core Premise:\nA ferry clerk must flee.\n- SECRET',
+  ]) {
+    expect(parseUnitMarkdown('unit_00.md', renderGenesisUnit(intent)).body.trim()).toBe('A ferry clerk must flee.');
+  }
+
 });
 
 it.each([
@@ -152,7 +162,7 @@ it('conditions seeding on T0, anchors fresh sessions after the commit and wipes 
   expect(seen.threads).toContain('Mara boards the ferry.');
   expect(seen.threads).toContain('# Entity Index');
   expect(read(dir, 'desk_stage.md')).not.toContain('ghost');
-  expect(read(dir, 'units/unit_00.md')).toContain('Story opens: Mara boards the ferry.');
+  expect(read(dir, 'units/unit_00.md')).not.toContain('Mara');
   const state = JSON.parse(readTextNormalized(stateFile));
   const repoId = readRepoId(dir)!;
   expect(state.repoId).toBe(repoId);

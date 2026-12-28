@@ -1,12 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { rebuildEntityIndex, rebuildTimeline, type RebuildTimelineOptions } from './indexers.ts';
-import { lintRepo, type LintIssue } from './linter.ts';
+import { lintRepo, type LintIssue, type LintRepoOptions } from './linter.ts';
 import { parseUnitMarkdown } from './parsers.ts';
 import { readTextNormalized, runGit, writeTextNormalized } from './utils.ts';
 
 export interface CommitUnitOptions {
   message?: string;
+  deskBudgets?: LintRepoOptions['deskBudgets'];
   stageEntities?: RebuildTimelineOptions['stageEntities'];
 }
 
@@ -35,7 +36,7 @@ export function commitUnit(
   unitId: string,
   options: CommitUnitOptions = {}
 ): CommitUnitResult {
-  const lint = lintRepo(repoDir);
+  const lint = lintRepo(repoDir, { deskBudgets: options.deskBudgets });
   if (!lint.ok) {
     return {
       ok: false,

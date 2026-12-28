@@ -193,7 +193,7 @@ test('prompts state the canon, backlink, debt and desk rules', () => {
     'committed `units/` (events already enacted in prose) > Story Bible (`archives/`) > `entities/*.md`',
     "follow the entity's `source:` link with `rg` / `sed -n`",
     'Never edit `units/TIMELINE.md` or `entities/INDEX.md`',
-    'binding obligations go in `debts.yaml`',
+    'active binding contracts, bonds and legal obligations that constrain future scenes',
     'Never put bare `[[entities/slug.md]]` or `#<epoch>/Showrunner` on `desk_stage.md`',
   ]) expect(assistant).toContain(phrase);
   const ingest = loadPrompt('genesis_bible_policy');

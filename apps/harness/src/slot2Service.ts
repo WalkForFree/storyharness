@@ -39,6 +39,7 @@ import {
   packSections,
   type SeededEntity,
 } from './genesisSeeding.ts';
+import { deskBudgetsOf, type BudgetSource } from './budgets.ts';
 import { loadPrompt } from './prompts.ts';
 
 export interface Slot2ServiceOptions {
@@ -60,6 +61,8 @@ export interface Slot2ServiceOptions {
   fallbackNCtx?: number;
   /** Profile budget slot count; overrides llama-server's reported total slots. */
   budgetSlots?: number;
+  /** Profile-derived slot context and desk limits. */
+  budgets?: BudgetSource;
   /** Profile genesis_concurrency. */
   genesisConcurrency?: number;
   /** Section tokens per genesis_entities request; defaults to GENESIS_BATCH_TOKENS. */
@@ -151,7 +154,7 @@ export interface SeedArchiveEntitiesResult {
   erasedSlot: number | null;
 }
 
-function isUnsupportedSlotErase(error: unknown): boolean {
+export function isUnsupportedSlotErase(error: unknown): boolean {
   if (!(error instanceof LlamaError)) return false;
 
   return error.status === 501
@@ -364,6 +367,36 @@ export class Slot2Service {
     this.systemPrompt = loadPrompt('slot2_assistant', options.promptsDir);
   }
 
+  private expandDeskFile(repoDir: string, desk: 'desk_showrunner.md' | 'desk_stage.md') {
+    const limits = this.options.budgets && deskBudgetsOf(this.options.budgets.current());
+    return expandDesk(repoDir, desk, limits?.[desk]);
+  }
+
+  private commit(repoDir: string, unitId: string) {
+    const budgets = this.options.budgets?.current();
+    return commitUnit(repoDir, unitId, { deskBudgets: budgets && deskBudgetsOf(budgets) });
+  }
+
+  private async slotCtx(signal?: AbortSignal): Promise<number> {
+    if (this.options.budgets) return (await this.options.budgets.refresh(signal)).slotCtx;
+    return fetchSlotCtx(this.options.client, this.options.fallbackNCtx, signal, this.options.budgetSlots);
+  }
+
+  /** Runner options shared by every Slot 2 tool loop: one context size and one set of desk limits. */
+  private async runnerLimits(repoDir: string, signal?: AbortSignal) {
+    const ctxLimit = await this.slotCtx(signal);
+    const budgets = this.options.budgets?.current();
+    if (!budgets) return { ctxLimit };
+    return {
+      ctxLimit,
+      deskBudgets: deskBudgetsOf(budgets),
+      deskMeter: () => ({
+        showrunner: { used: this.expandDeskFile(repoDir, 'desk_showrunner.md').totalTokens, max: budgets.deskShowrunnerTokens },
+        stage: { used: this.expandDeskFile(repoDir, 'desk_stage.md').totalTokens, max: budgets.deskStageTokens },
+      }),
+    };
+  }
+
   private runtimeFile(repoDir: string): string | undefined {
     return this.options.stateDir ? path.join(this.options.stateDir, `${path.basename(repoDir)}.json`) : undefined;
   }
@@ -399,8 +432,8 @@ export class Slot2Service {
       ? readTextNormalized(indexPath).trim()
       : '# Entity Index\n(empty)';
 
-    const showrunner = expandDesk(repoDir, 'desk_showrunner.md');
-    const stage = expandDesk(repoDir, 'desk_stage.md');
+    const showrunner = this.expandDeskFile(repoDir, 'desk_showrunner.md');
+    const stage = this.expandDeskFile(repoDir, 'desk_stage.md');
 
     const formatDeskBlock = (label: string, rawContent: string, d: ReturnType<typeof expandDesk>) => {
       const header = `- ${label}: ${d.totalTokens}/${d.maxTokens} tok${d.overBudget ? ' [OVER BUDGET]' : ''}`;
@@ -480,6 +513,7 @@ export class Slot2Service {
       reasoningBudgetMessage: this.options.reasoningBudgetMessage,
       repeatPenalty: this.options.repeatPenalty,
       revertOnFailure: true,
+      ...(await this.runnerLimits(repoDir, input.signal)),
     });
 
     const snapshot = this.buildFreshSnapshot(repoDir);
@@ -518,12 +552,7 @@ export class Slot2Service {
     input: ReconcileAndCurateInput,
     fixedText: string
   ): Promise<{ text: string; debtsPreloaded: boolean }> {
-    const slotCtx = await fetchSlotCtx(
-      this.options.client,
-      this.options.fallbackNCtx,
-      undefined,
-      this.options.budgetSlots
-    );
+    const slotCtx = await this.slotCtx(input.signal);
     const preload = createPreload(derivePreloadBudget(slotCtx, fixedText, this.options.compactionWarnRatio ?? DEFAULT_COMPACTION_WARN_RATIO));
     const addFile = (rel: string) => {
       const full = path.join(repoDir, rel);
@@ -539,8 +568,8 @@ export class Slot2Service {
     const debtsPreloaded = addFile('debts.yaml');
 
     const linkedEntities = new Set(
-      ['desk_stage.md', 'desk_showrunner.md'].flatMap((desk) =>
-        expandDesk(repoDir, desk).items.flatMap((item) => {
+      (['desk_stage.md', 'desk_showrunner.md'] as const).flatMap((desk) =>
+        this.expandDeskFile(repoDir, desk).items.flatMap((item) => {
           const match = item.resolvedPointer.match(/\[\[(entities\/[^#\]|]+)/);
           if (!match) return [];
           return [match[1]!.endsWith('.md') ? match[1]! : `${match[1]!}.md`];
@@ -561,7 +590,8 @@ export class Slot2Service {
     input: ReconcileAndCurateInput
   ): Promise<ReconcileAndCurateResult> {
     this.savePendingReconcile(repoDir, { unitId: input.unitId, unitPath: toPosixPath(input.unitPath) });
-    const beforeDesk = expandDesk(repoDir, 'desk_showrunner.md');
+    await this.options.budgets?.refresh(input.signal);
+    const beforeDesk = this.expandDeskFile(repoDir, 'desk_showrunner.md');
 
     const runner = new Slot2AgentRunner({
       client: this.options.client,
@@ -576,6 +606,7 @@ export class Slot2Service {
       reasoningBudgetMessage: this.options.reasoningBudgetMessage,
       repeatPenalty: this.options.repeatPenalty,
       revertOnFailure: true,
+      ...(await this.runnerLimits(repoDir, input.signal)),
     });
 
     const hookSection =
@@ -643,7 +674,7 @@ export class Slot2Service {
       }
     }
 
-    let commitRes = commitUnit(repoDir, input.unitId);
+    let commitRes = this.commit(repoDir, input.unitId);
     if (!commitRes.ok) {
       const lintErrText = commitRes.errors
         .map((e) => `- [${e.code}] ${e.file ?? ''} ${e.message}`.trim())
@@ -668,7 +699,7 @@ export class Slot2Service {
       totalCacheHits += repairRes.cacheHits;
       lastTimings = repairRes.timings ?? lastTimings;
 
-      commitRes = commitUnit(repoDir, input.unitId);
+      commitRes = this.commit(repoDir, input.unitId);
       if (!commitRes.ok) {
         const remaining = commitRes.errors
           .map((e) => `[${e.code}] ${e.message}`)
@@ -677,7 +708,7 @@ export class Slot2Service {
       }
     }
 
-    const afterDesk = expandDesk(repoDir, 'desk_showrunner.md');
+    const afterDesk = this.expandDeskFile(repoDir, 'desk_showrunner.md');
     const deskDelta = computeDeskDelta(beforeDesk, afterDesk);
     this.savePendingReconcile(repoDir, null);
 

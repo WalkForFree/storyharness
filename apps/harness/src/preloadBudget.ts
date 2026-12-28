@@ -9,7 +9,10 @@ export async function fetchSlotCtx(
   budgetSlots?: number
 ): Promise<number> {
   const props = await client.fetchProps(fallbackNCtx, signal);
-  const slotCount = budgetSlots ?? props.totalSlots;
+  // budgetSlots caps the server's slot count. A fallback result has no real count to cap.
+  const slotCount = props.source === 'fallback'
+    ? budgetSlots ?? props.totalSlots
+    : Math.min(props.totalSlots, budgetSlots ?? props.totalSlots);
   return Math.max(1024, Math.floor(props.nCtx / Math.max(1, Math.floor(slotCount))));
 }
 

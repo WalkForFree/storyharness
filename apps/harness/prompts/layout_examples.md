@@ -2,7 +2,7 @@
 ```md
 # entities/elena.md
 ---
-kind: person
+kind: character
 status: active
 aliases: [Elena, the courier]
 ---

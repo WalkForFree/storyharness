@@ -7,7 +7,7 @@ import {
   type ToolCall,
 } from './client.ts';
 import type { SlotScheduler, TaskPriority } from './scheduler.ts';
-import { executeSlot2ToolCallDetailed, getToolsForProfile, type Slot2ToolCallResult } from './tools.ts';
+import { executeSlot2ToolCallDetailed, getToolsForProfile, type BashExecOptions, type Slot2ToolCallResult } from './tools.ts';
 import { formatRuntimeMeter, runtimeContextLimit, type DeskMeterEntry } from './runtimeMeter.ts';
 
 // Kept as a compatibility export, but intentionally empty: host applications own their
@@ -57,6 +57,7 @@ export interface Slot2AgentRunnerOptions {
   maxOutputLines?: number;
   allowedTools?: ReadonlyArray<'bash' | 'str_replace'>;
   ctxLimit?: number;
+  deskBudgets?: BashExecOptions['deskBudgets'];
   deskMeter?: () => { showrunner?: DeskMeterEntry; stage?: DeskMeterEntry };
   allowGitWrite?: boolean;
   revertOnFailure?: boolean;
@@ -380,6 +381,7 @@ export class Slot2AgentRunner {
                 maxOutputLines,
                 remainingCtxTokens,
                 allowGitWrite: this.options.allowGitWrite,
+                deskBudgets: this.options.deskBudgets,
                 signal: req.signal,
               });
           const toolOutput = toolRes.output;
