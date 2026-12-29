@@ -6,7 +6,7 @@ import { LlamaClient, SlotScheduler } from '@story-harness/llm';
 import { countTokens, expandDesk, initStoryRepo, lintRepo, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { SessionZeroService, Slot1Session, Slot2Service } from '../src/index.ts';
 import { preserveIntentSections } from '../src/authorIntent.ts';
-import { emptyBrief, routeClaims, writeSeededDesks } from '../src/genesisSeeding.ts';
+import { emptyBrief, projectClaimBatch, routeClaims, trimSummaryAtBoundary, validateClaimPartition, writeSeededDesks } from '../src/genesisSeeding.ts';
 import { echoReduce, mapReply, startMockCycleServer, type MockClaim } from './mockCycleServer.ts';
 
 const mock = startMockCycleServer();
@@ -39,7 +39,7 @@ function setup() {
   fs.appendFileSync(path.join(dir, '.git', 'config'), '\n[user]\n\tname = T\n\temail = t@example.test\n');
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2Service = new Slot2Service({ client, scheduler });
+  const slot2Service = new Slot2Service({ client, scheduler, archiveCacheDir: path.join(dir, '.archive-cache') });
   return { dir, client, scheduler, slot2Service, sessionZero: new SessionZeroService({ client, scheduler, slot2Service }) };
 }
 const read = (dir: string, file: string) => readTextNormalized(path.join(dir, file));
@@ -49,7 +49,7 @@ const CLAIMS: MockClaim[] = [
   [['elias'], 'Elias is left-handed.'],
   [['the_ledger'], 'The ledger records every debt.'],
   [['ledger'], 'the ledger records every debt.'],
-  [['elias'], '[P7] Elias starts drinking and opens a second inn.', 'FUTURE'],
+  [['elias'], '[P7] Elias starts drinking and opens a second inn.', 'FACT'],
   [['elias'], 'Maybe Elias had a twin? Not decided.', 'IDEA'],
   [['elias'], 'Elias once burned a ledger page.', 'SECRET'],
   [['kethra', 'world'], 'Kethra believes the inn is cursed.', 'BELIEF'],
@@ -60,10 +60,27 @@ const CLAIMS: MockClaim[] = [
 async function ignite(premise = 'An inn.') {
   const env = setup();
   mock.genesis.brief = () => JSON.stringify({
-    t0_anchor: 'T0 is opening night.', entity_kinds: ['character', 'item', 'setting'], time_scheme: 'phases', epistemic_cues: '',
+    entity_kinds: ['character', 'item', 'setting'], time_scheme: 'phases', epistemic_cues: '',
     seed_entities: [{ slug: 'elias', kind: 'character' }, { slug: 'the_ledger', kind: 'item' }],
   });
   mock.genesis.map = () => mapReply(CLAIMS);
+  mock.genesis.project = () => JSON.stringify({
+    t0_state: 'Opening night at the inn.',
+    established_prior_and_now: ['[P1] Opening night'],
+    deferred_after_t0: ['[P7]'],
+    excluded_by_premise: [],
+    projection_notes: 'Linear phases.',
+  });
+  mock.genesis.project_claims = (user) => {
+    const active_ids: number[] = [];
+    const deferred_ids: number[] = [];
+    for (const m of user.matchAll(/^\[(\d+)\] \[[A-Z]+\] (.+)$/gm)) {
+      const id = Number(m[1]);
+      if (m[2]!.includes('[P7]')) deferred_ids.push(id);
+      else active_ids.push(id);
+    }
+    return JSON.stringify({ active_ids, deferred_ids, excluded_ids: [] });
+  };
   mock.enqueueChat(2, { content: INTENT });
   const bibleText = ['# Bible', '## Cast', ...Array(60).fill('cast'), '## Arcs', ...Array(60).fill('later')].join('\n');
   await env.sessionZero.igniteStory(env.dir, { premise, seedArchive: { sourceName: 'bible', type: 'md', bibleText } });
@@ -201,4 +218,100 @@ it('preserveIntentSections handles heading-style boundaries and a rewritten T0',
   expect(after).not.toContain('Old.');
   expect(after).toContain('## Non-negotiable Canon Boundaries\n### World\n- Rule.');
   expect(after).not.toContain('## Other');
+});
+
+it('caches Layer 1 per archive across different Premises and does not invalidate when adding a second archive', async () => {
+  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'layer1-cache-'));
+  dirs.push(cacheDir);
+  const bibleText = '# Bible\n## Cast\nElias keeps the ledger.\n';
+
+  let briefCalls = 0;
+  let mapCalls = 0;
+  let projectCalls = 0;
+  mock.genesis.brief = () => { briefCalls++; return JSON.stringify({ entity_kinds: ['character'], time_scheme: 'phases', epistemic_cues: '', seed_entities: [{ slug: 'elias', kind: 'character' }] }); };
+  mock.genesis.map = () => { mapCalls++; return mapReply([[['elias'], 'Elias keeps the ledger.'], [['elias'], '[P7] Elias burns the ledger.']]); };
+  mock.genesis.project = () => { projectCalls++; return JSON.stringify({ t0_state: 'Opening night.', established_prior_and_now: ['[P1]'], deferred_after_t0: ['[P7]'], excluded_by_premise: [], projection_notes: '' }); };
+
+  const runWithPremise = async (premise: string, extraArchive = false) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cache-repo-'));
+    dirs.push(dir);
+    initStoryRepo(dir);
+    fs.appendFileSync(path.join(dir, '.git', 'config'), '\n[user]\n\tname = T\n\temail = t@example.test\n');
+    const client = new LlamaClient({ baseUrl: mock.baseUrl });
+    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const slot2Service = new Slot2Service({ client, scheduler, archiveCacheDir: cacheDir });
+    const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
+    await slot2Service.ingestArchive(dir, { sourceName: 'bible', type: 'md', bibleText });
+    if (extraArchive) {
+      await slot2Service.ingestArchive(dir, { sourceName: 'lore', type: 'md', bibleText: '# Lore\n## Rules\nIron rusts.\n' });
+    }
+    mock.enqueueChat(2, { content: INTENT });
+    await sessionZero.igniteStory(dir, { premise });
+    return dir;
+  };
+
+  await runWithPremise('Premise A: opening night.');
+  expect([briefCalls, mapCalls, projectCalls]).toEqual([1, 1, 1]);
+
+  // Second run with different Premise: 0 Brief/Map calls, Layer 2 re-projects.
+  await runWithPremise('Premise B: alternate start.');
+  expect([briefCalls, mapCalls, projectCalls]).toEqual([1, 1, 2]);
+
+  // Adding a second archive does NOT invalidate the first archive's cache (only the new archive runs Layer 1).
+  await runWithPremise('Premise C: with lore.', true);
+  expect([briefCalls, mapCalls, projectCalls]).toEqual([2, 2, 3]);
+});
+
+it('fails closed to deferred (Call B) on missing/conflicting IDs after one retry and drops excluded_ids', async () => {
+  const part = validateClaimPartition(4, {
+    active_ids: [0, 1, 99],
+    deferred_ids: [1, 2],
+    excluded_ids: [],
+  });
+  expect([...part.active]).toEqual([0]);
+  expect([...part.deferred]).toEqual([2]);
+  expect(part.unresolved).toEqual([1, 3]);
+
+  const { client, scheduler } = setup();
+  let calls = 0;
+  mock.genesis.project_claims = () => {
+    calls++;
+    // First call omits 2 and conflicts on 1; retry resolves 1 to excluded and still omits 2 (idx 1 in retry).
+    return calls === 1
+      ? JSON.stringify({ active_ids: [0, 1], deferred_ids: [1], excluded_ids: [] })
+      : JSON.stringify({ active_ids: [], deferred_ids: [], excluded_ids: [0] });
+  };
+  const spec = { t0_state: 'Now.', established_prior_and_now: [], deferred_after_t0: [], excluded_by_premise: [], projection_notes: '' };
+  const batch = [
+    { id: 0, source: 's', claim: { entities: ['elias'], claim: 'Active fact.', tag: 'FACT' as const } },
+    { id: 1, source: 's', claim: { entities: ['elias'], claim: 'Excluded fact.', tag: 'FACT' as const } },
+    { id: 2, source: 's', claim: { entities: ['elias'], claim: 'Still missing.', tag: 'OVERRIDE' as const } },
+  ];
+  const res = await projectClaimBatch({ client, scheduler }, spec, batch);
+  expect(calls).toBe(2);
+  expect(res.active).toEqual([0]);
+  expect(res.excluded).toEqual([1]);
+  expect(res.deferred).toEqual([2]);
+  expect(res.unresolvedFailClosedCount).toBe(1);
+
+  const ir = JSON.parse(mapReply([
+    [['elias'], 'Active fact.', 'FACT'],
+    [['elias'], 'Excluded fact.', 'FACT'],
+    [['elias'], 'Deferred override.', 'OVERRIDE'],
+  ]));
+  const routed = routeClaims([['s', ir]], emptyBrief(), [], {
+    activeIds: new Set([0]),
+    excludedIds: new Set([1]),
+    deferredIds: new Set([2]),
+  });
+  const elias = routed.buckets.get('elias')!;
+  expect(elias.open.map((c) => c.claim)).toEqual(['Active fact.']);
+  expect(elias.withheld.map((c) => c.claim)).toEqual(['Deferred override.']);
+});
+
+it('trims multi-chunk INDEX summaries at clause boundaries, never mid-phrase', () => {
+  const longSummary = 'Elias keeps the harbor ledger and records every debt; Kethra patrols the northern docks at dusk, watching for smugglers and stray lanterns';
+  const trimmed = trimSummaryAtBoundary(longSummary, 16);
+  expect(trimmed).toBe('Elias keeps the harbor ledger and records every debt');
+  expect(trimmed).not.toContain('watching');
 });

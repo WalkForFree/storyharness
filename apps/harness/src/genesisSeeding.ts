@@ -2,6 +2,7 @@
  * Story Genesis as single-job model calls: each call has one small prompt and one output,
  * and TypeScript owns the file layout, schema keys and wikilinks.
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
@@ -20,15 +21,19 @@ import {
   type ParsedEntity,
 } from '@story-harness/repo';
 import {
+  ArchiveBriefSchema,
   CLAIM_TAGS,
   DebtEntrySchema,
   MapChunkOutputSchema,
-  WorkReadingBriefSchema,
+  ProjectedClaimIdsSchema,
+  ProjectionSpecSchema,
+  type ArchiveBrief,
   type DebtEntry,
   type GenesisTaxonomyConfig,
   type MapChunkOutput,
   type MapClaim,
-  type WorkReadingBrief,
+  type ProjectedClaimIds,
+  type ProjectionSpec,
 } from '@story-harness/shared';
 import { loadPrompt } from './prompts.ts';
 
@@ -49,6 +54,8 @@ export interface GenesisCallContext {
 interface CallOptions {
   temperature?: number;
   maxTokens?: number;
+  enableThinking?: boolean;
+  reasoningBudgetTokens?: number;
 }
 
 async function call(
@@ -62,6 +69,7 @@ async function call(
   const lane = ctx.slot === undefined ? { role: 'assistant' as const }
     : ctx.slot === null ? { unpinned: true as const }
       : { slotId: ctx.slot };
+  const enableThinking = options.enableThinking ?? false;
   const res = await ctx.scheduler.run(
     { ...lane, priority: 'NORMAL', signal: ctx.signal },
     (signal, physicalSlotId) => ctx.client.chatCompletions({
@@ -69,7 +77,10 @@ async function call(
       cache_prompt: true,
       temperature: options.temperature ?? 0.2,
       ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
-      chat_template_kwargs: { enable_thinking: false },
+      chat_template_kwargs: { enable_thinking: enableThinking },
+      ...(enableThinking && options.reasoningBudgetTokens !== undefined
+        ? { reasoning_budget_tokens: options.reasoningBudgetTokens }
+        : {}),
       ...(responseFormat ? { response_format: responseFormat } : {}),
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
       signal,
@@ -481,13 +492,14 @@ export async function seedEntitiesFromFile(
 }
 
 // ---------------------------------------------------------------------------
-// Compiler Pass 1: Work Reading Brief
+// Compiler Layer 1A: Archive Reading Brief (T0-independent)
 // ---------------------------------------------------------------------------
+
+export const IR_SCHEMA_VERSION = 2;
 
 const BRIEF_JSON_SCHEMA = {
   type: 'object',
   properties: {
-    t0_anchor: { type: 'string' },
     entity_kinds: stringArray,
     time_scheme: { type: 'string' },
     epistemic_cues: { type: 'string' },
@@ -501,15 +513,15 @@ const BRIEF_JSON_SCHEMA = {
       },
     },
   },
-  required: ['t0_anchor', 'entity_kinds', 'time_scheme', 'epistemic_cues', 'seed_entities'],
+  required: ['entity_kinds', 'time_scheme', 'epistemic_cues', 'seed_entities'],
   additionalProperties: false,
 };
 
-export function taxonomyBlock(taxonomy?: GenesisTaxonomyConfig): string {
+export function taxonomyBlock(taxonomy?: GenesisTaxonomyConfig, includeT0 = true): string {
   if (!taxonomy) return '';
   const lines = [
     taxonomy.entity_kinds?.length ? `entity_kinds: ${taxonomy.entity_kinds.join(', ')}` : '',
-    taxonomy.t0_override ? `t0_override: ${taxonomy.t0_override}` : '',
+    includeT0 && taxonomy.t0_override ? `t0_override: ${taxonomy.t0_override}` : '',
     taxonomy.epistemic_notes ? `epistemic_notes: ${taxonomy.epistemic_notes}` : '',
     taxonomy.time_notes ? `time_notes: ${taxonomy.time_notes}` : '',
   ].filter(Boolean);
@@ -517,11 +529,10 @@ export function taxonomyBlock(taxonomy?: GenesisTaxonomyConfig): string {
 }
 
 /** User config wins over the model's reading, whatever the model returned. */
-function applyTaxonomy(brief: WorkReadingBrief, taxonomy?: GenesisTaxonomyConfig): WorkReadingBrief {
+function applyTaxonomy(brief: ArchiveBrief, taxonomy?: GenesisTaxonomyConfig): ArchiveBrief {
   const join = (...parts: Array<string | undefined>) => parts.filter(Boolean).join(' ');
   return {
     ...brief,
-    t0_anchor: taxonomy?.t0_override ?? brief.t0_anchor,
     entity_kinds: taxonomy?.entity_kinds?.length ? taxonomy.entity_kinds : brief.entity_kinds,
     time_scheme: join(brief.time_scheme, taxonomy?.time_notes),
     epistemic_cues: join(brief.epistemic_cues, taxonomy?.epistemic_notes),
@@ -532,21 +543,141 @@ export async function seedWorkBrief(
   ctx: GenesisCallContext,
   user: string,
   taxonomy?: GenesisTaxonomyConfig
-): Promise<WorkReadingBrief> {
+): Promise<ArchiveBrief> {
   const brief = await callJson(ctx, 'genesis_brief', loadPrompt('genesis_brief', ctx.promptsDir), user, 'genesis_brief', BRIEF_JSON_SCHEMA,
-    (value) => WorkReadingBriefSchema.parse(value), { maxTokens: 2048 });
+    (value) => ArchiveBriefSchema.parse(value), { maxTokens: 2048 });
   return applyTaxonomy(brief, taxonomy);
 }
 
-export function emptyBrief(t0Anchor = ''): WorkReadingBrief {
-  return { t0_anchor: t0Anchor, entity_kinds: [], time_scheme: '', epistemic_cues: '', seed_entities: [] };
+export function emptyBrief(): ArchiveBrief {
+  return { entity_kinds: [], time_scheme: '', epistemic_cues: '', seed_entities: [] };
+}
+
+export function mergeBriefs(briefs: ArchiveBrief[]): ArchiveBrief {
+  if (briefs.length === 0) return emptyBrief();
+  if (briefs.length === 1) return briefs[0]!;
+  const kinds = [...new Set(briefs.flatMap((b) => b.entity_kinds).filter(Boolean))];
+  const timeScheme = [...new Set(briefs.map((b) => b.time_scheme.trim()).filter(Boolean))].join('; ');
+  const epistemicCues = [...new Set(briefs.map((b) => b.epistemic_cues.trim()).filter(Boolean))].join('; ');
+  const seeds = new Map<string, ArchiveBrief['seed_entities'][number]>();
+  for (const brief of briefs) {
+    for (const seed of brief.seed_entities) {
+      const slug = toSlug(seed.slug);
+      if (!slug || slug === 'index') continue;
+      const existing = seeds.get(slug);
+      if (!existing) {
+        seeds.set(slug, { slug, kind: seed.kind, ...(seed.aliases?.length ? { aliases: [...new Set(seed.aliases)] } : {}) });
+      } else {
+        const aliases = [...new Set([...(existing.aliases ?? []), ...(seed.aliases ?? [])])];
+        seeds.set(slug, {
+          slug,
+          kind: existing.kind || seed.kind,
+          ...(aliases.length ? { aliases } : {}),
+        });
+      }
+    }
+  }
+  return { entity_kinds: kinds, time_scheme: timeScheme, epistemic_cues: epistemicCues, seed_entities: [...seeds.values()] };
 }
 
 // ---------------------------------------------------------------------------
-// Compiler Pass 2: sub-chunked map
+// Per-Archive Layer 1 Cache (apps/harness/.state/archive-ir/<sha256>.json)
 // ---------------------------------------------------------------------------
 
-export const MAP_CHUNK_TOKENS = 850;
+const DEFAULT_ARCHIVE_CACHE_DIR = path.resolve(import.meta.dir, '../.state/archive-ir');
+
+export function resolveArchiveCacheDir(cacheDir?: string): string {
+  return cacheDir ?? DEFAULT_ARCHIVE_CACHE_DIR;
+}
+
+const ArchiveLayer1CacheSchema = z.object({
+  version: z.literal(IR_SCHEMA_VERSION),
+  brief: ArchiveBriefSchema,
+  map_ir: z.record(z.string(), MapChunkOutputSchema),
+});
+
+export function computeArchiveCacheKey(
+  repoDir: string,
+  archiveDir: string,
+  promptsDir?: string,
+  taxonomy?: GenesisTaxonomyConfig,
+  maxChunkTokens = MAP_CHUNK_TOKENS
+): string {
+  const sections = listArchiveSections(repoDir, archiveDir)
+    .map((s) => ({
+      rel: s.path.slice(archiveDir.length + 1).replace(/\\/g, '/'),
+      content: readTextNormalized(path.join(repoDir, s.path)),
+    }))
+    .sort((a, b) => a.rel.localeCompare(b.rel));
+  const briefPrompt = loadPrompt('genesis_brief', promptsDir);
+  const mapPrompt = loadPrompt('genesis_map', promptsDir);
+  const nonT0Taxonomy = taxonomy
+    ? {
+        entity_kinds: taxonomy.entity_kinds ?? [],
+        epistemic_notes: taxonomy.epistemic_notes ?? '',
+        time_notes: taxonomy.time_notes ?? '',
+      }
+    : null;
+  const payload = JSON.stringify({
+    version: IR_SCHEMA_VERSION,
+    maxChunkTokens,
+    briefPrompt,
+    mapPrompt,
+    nonT0Taxonomy,
+    sections,
+  });
+  return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+export function readArchiveLayer1Cache(
+  cacheDir: string,
+  key: string,
+  archiveDir: string,
+  expectedSectionPaths: string[]
+): { brief: ArchiveBrief; map_ir: Record<string, MapChunkOutput> } | undefined {
+  const file = path.join(cacheDir, `${key}.json`);
+  if (!fs.existsSync(file)) return undefined;
+  try {
+    const parsed = ArchiveLayer1CacheSchema.safeParse(JSON.parse(readTextNormalized(file)));
+    if (!parsed.success) return undefined;
+    const prefix = `${archiveDir}/`;
+    const map_ir: Record<string, MapChunkOutput> = {};
+    for (const [rel, ir] of Object.entries(parsed.data.map_ir)) {
+      map_ir[`${prefix}${rel}`] = ir;
+    }
+    if (!expectedSectionPaths.every((p) => p in map_ir)) return undefined;
+    return { brief: parsed.data.brief, map_ir };
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeArchiveLayer1Cache(
+  cacheDir: string,
+  key: string,
+  archiveDir: string,
+  brief: ArchiveBrief,
+  mapIr: Record<string, MapChunkOutput>
+): void {
+  const prefix = `${archiveDir}/`;
+  const relativeIr: Record<string, MapChunkOutput> = {};
+  for (const [fullPath, ir] of Object.entries(mapIr)) {
+    if (fullPath.startsWith(prefix)) {
+      relativeIr[fullPath.slice(prefix.length).replace(/\\/g, '/')] = ir;
+    }
+  }
+  fs.mkdirSync(cacheDir, { recursive: true });
+  writeTextNormalized(
+    path.join(cacheDir, `${key}.json`),
+    JSON.stringify({ version: IR_SCHEMA_VERSION, brief, map_ir: relativeIr }, null, 2) + '\n'
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Compiler Layer 1B: T0-independent sub-chunked map
+// ---------------------------------------------------------------------------
+
+export const MAP_CHUNK_TOKENS = 950;
 const MAP_MAX_TOKENS = 4096;
 
 const MAP_JSON_SCHEMA = {
@@ -626,13 +757,31 @@ export function splitIntoChunks(text: string, max = MAP_CHUNK_TOKENS): string[] 
 
 const oneLine = (text: string) => stripLinks(text).replace(/\s+/g, ' ').trim().replace(/^(?:#+|[-*+])\s+/, '');
 
+/** Trims a summary at a clause or sentence boundary, never mid-phrase. */
+export function trimSummaryAtBoundary(text: string, maxWords = 40): string {
+  const cleaned = text.replace(/[\[\]{}]/g, '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  const words = cleaned.split(' ').filter(Boolean);
+  if (words.length <= maxWords) return cleaned;
+  const sliced = words.slice(0, maxWords).join(' ');
+  const minPos = Math.floor(sliced.length * 0.4);
+  let cut = -1;
+  for (const re of [/[.!?。！？;](?=\s|$)/g, /,(?=\s|$)/g]) {
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(sliced)) !== null) {
+      if (match.index >= minPos) cut = match.index + (match[0] === ',' || match[0] === ';' ? 0 : 1);
+    }
+    if (cut > 0) break;
+  }
+  return (cut > 0 ? sliced.slice(0, cut) : sliced).replace(/[,;:\s]+$/, '').trim();
+}
+
 /** Maps one on-disk section; its chunks' summaries and claims are merged back under its path. */
 export async function mapSection(
   ctx: GenesisCallContext,
   repoDir: string,
   section: ArchiveSection,
-  premise: string,
-  brief: WorkReadingBrief
+  brief: ArchiveBrief
 ): Promise<MapChunkOutput> {
   const chunks = splitIntoChunks(readTextNormalized(path.join(repoDir, section.path)).trim());
   const system = loadPrompt('genesis_map', ctx.promptsDir);
@@ -641,19 +790,227 @@ export async function mapSection(
   for (const [i, chunk] of chunks.entries()) {
     // Shared context first, so parallel calls can reuse the slot's prefix cache.
     const user = [
-      `Premise:\n${premise.trim() || '(none)'}`,
-      '',
-      `WorkReadingBrief:\n${JSON.stringify(brief)}`,
+      `ArchiveBrief:\n${JSON.stringify(brief)}`,
       '',
       `SOURCE: ${section.path} — ${section.heading}${chunks.length > 1 ? ` (chunk ${i + 1} of ${chunks.length})` : ''}`,
       chunk,
     ].join('\n');
     const result = await callJson(ctx, 'genesis_map', system, user, 'genesis_map', MAP_JSON_SCHEMA,
-      (value) => MapChunkOutputSchema.parse(value), { temperature: 0.15, maxTokens: MAP_MAX_TOKENS });
-    summaries.push(oneLine(result.summary));
+      (value) => MapChunkOutputSchema.parse(value), { temperature: 0.15, maxTokens: MAP_MAX_TOKENS, enableThinking: false });
+    const summary = trimSummaryAtBoundary(oneLine(result.summary), 28);
+    if (summary) summaries.push(summary);
     claims.push(...result.claims.map((c) => ({ ...c, claim: oneLine(c.claim) })).filter((c) => c.claim));
   }
-  return { summary: summaries.filter(Boolean).join('; '), claims };
+  const combined = summaries.length <= 1
+    ? (summaries[0] ?? '')
+    : trimSummaryAtBoundary(summaries.map((s) => s.replace(/[.;]+$/, '')).join('; '), 45);
+  return { summary: combined, claims };
+}
+
+// ---------------------------------------------------------------------------
+// Layer 2: Temporal / Branch Projection (T0 Lens)
+// ---------------------------------------------------------------------------
+
+export const PROJECT_CLAIMS_BATCH_SIZE = 50;
+const PROJECT_EXCERPT_TOKENS = 1500;
+const intArray = { type: 'array', items: { type: 'integer', minimum: 0 } };
+
+const PROJECTION_SPEC_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    t0_state: { type: 'string' },
+    established_prior_and_now: stringArray,
+    deferred_after_t0: stringArray,
+    excluded_by_premise: stringArray,
+    projection_notes: { type: 'string' },
+  },
+  required: ['t0_state', 'established_prior_and_now', 'deferred_after_t0', 'excluded_by_premise', 'projection_notes'],
+  additionalProperties: false,
+};
+
+const PROJECTED_CLAIM_IDS_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    active_ids: intArray,
+    deferred_ids: intArray,
+    excluded_ids: intArray,
+  },
+  required: ['active_ids', 'deferred_ids', 'excluded_ids'],
+  additionalProperties: false,
+};
+
+export interface ProjectionResult {
+  spec: ProjectionSpec;
+  activeIds: Set<number>;
+  deferredIds: Set<number>;
+  excludedIds: Set<number>;
+  stats: {
+    activeCount: number;
+    deferredCount: number;
+    excludedCount: number;
+    unresolvedFailClosedCount: number;
+  };
+}
+
+export interface IndexedProjectableClaim {
+  id: number;
+  source: string;
+  claim: MapClaim;
+}
+
+const phaseMarkers = (text: string) => text.match(/\[[^\[\]]{0,12}\d[^\[\]]{0,12}\]/g) ?? [];
+
+/** Collects all FACT and OVERRIDE claims in document order with deterministic integer IDs 0..N-1. */
+export function collectProjectableClaims(mapped: Array<[string, MapChunkOutput]>): IndexedProjectableClaim[] {
+  const out: IndexedProjectableClaim[] = [];
+  for (const [source, ir] of mapped) {
+    for (const claim of ir.claims) {
+      if (claim.tag === 'FACT' || claim.tag === 'OVERRIDE') {
+        out.push({ id: out.length, source, claim });
+      }
+    }
+  }
+  return out;
+}
+
+/** Layer 2A: projects User Premise + Author Intent onto the archive's timeline/branches. */
+export async function projectWork(
+  ctx: GenesisCallContext,
+  repoDir: string,
+  premise: string,
+  authorIntent: string,
+  mapped: Array<[string, MapChunkOutput]>,
+  taxonomy?: GenesisTaxonomyConfig
+): Promise<ProjectionSpec> {
+  const indexSummaries = listArchiveDirs(repoDir)
+    .map((dir) => {
+      const indexFile = path.join(repoDir, dir, 'INDEX.md');
+      return fs.existsSync(indexFile) ? `### ${dir}/INDEX.md\n${readTextNormalized(indexFile).trim()}` : '';
+    })
+    .filter(Boolean)
+    .join('\n\n');
+  const mapSummaries = mapped
+    .filter(([, ir]) => ir.summary.trim().length > 0)
+    .map(([src, ir]) => `- ${src}: ${ir.summary.trim()}`)
+    .join('\n');
+
+  const temporalClaims: string[] = [];
+  for (const [, ir] of mapped) {
+    for (const c of ir.claims) {
+      if (c.tag === 'IDEA' || c.tag === 'CRAFT') continue;
+      if (c.tag === 'OVERRIDE' || phaseMarkers(c.claim).length > 0) {
+        const line = `- [${c.tag}] ${c.claim}`;
+        if (countTokens([...temporalClaims, line].join('\n')) > PROJECT_EXCERPT_TOKENS) break;
+        temporalClaims.push(line);
+      }
+    }
+  }
+
+  const user = [
+    `User Premise (sovereign):\n${premise.trim() || '(none)'}`,
+    ...(taxonomy?.t0_override ? ['', `T0 override (binding): ${taxonomy.t0_override}`] : []),
+    '',
+    `author_intent.md:\n${stripLinks(authorIntent).trim() || '(none)'}`,
+    ...(indexSummaries ? ['', `Archive INDEX:\n${indexSummaries}`] : mapSummaries ? ['', `Archive summaries:\n${mapSummaries}`] : []),
+    ...(temporalClaims.length > 0 ? ['', `Temporal / milestone claims excerpt:\n${temporalClaims.join('\n')}`] : []),
+  ].join('\n');
+
+  return callJson(
+    ctx,
+    'genesis_project',
+    loadPrompt('genesis_project', ctx.promptsDir),
+    user,
+    'genesis_project',
+    PROJECTION_SPEC_JSON_SCHEMA,
+    (value) => ProjectionSpecSchema.parse(value),
+    { temperature: 0.2, maxTokens: 2048, enableThinking: true, reasoningBudgetTokens: 1024 }
+  );
+}
+
+/**
+ * Validates explicit coverage of every ID 0..batchSize-1.
+ * Out-of-range IDs are ignored; missing or conflicting IDs are returned in `unresolved`.
+ */
+export function validateClaimPartition(
+  batchSize: number,
+  raw: ProjectedClaimIds
+): { active: Set<number>; deferred: Set<number>; excluded: Set<number>; unresolved: number[] } {
+  const inRange = (ids: number[]) => new Set(ids.filter((id) => Number.isInteger(id) && id >= 0 && id < batchSize));
+  const rawActive = inRange(raw.active_ids);
+  const rawDeferred = inRange(raw.deferred_ids);
+  const rawExcluded = inRange(raw.excluded_ids);
+
+  const active = new Set<number>();
+  const deferred = new Set<number>();
+  const excluded = new Set<number>();
+  const unresolved: number[] = [];
+
+  for (let id = 0; id < batchSize; id++) {
+    const inA = rawActive.has(id);
+    const inD = rawDeferred.has(id);
+    const inE = rawExcluded.has(id);
+    const count = Number(inA) + Number(inD) + Number(inE);
+    if (count !== 1) {
+      unresolved.push(id);
+    } else if (inA) {
+      active.add(id);
+    } else if (inD) {
+      deferred.add(id);
+    } else {
+      excluded.add(id);
+    }
+  }
+  return { active, deferred, excluded, unresolved };
+}
+
+/** Layer 2B: partitions one batch of 40–60 claims with 1 retry on missing/conflicting IDs, failing closed to deferred. */
+export async function projectClaimBatch(
+  ctx: GenesisCallContext,
+  spec: ProjectionSpec,
+  batch: IndexedProjectableClaim[]
+): Promise<{ active: number[]; deferred: number[]; excluded: number[]; unresolvedFailClosedCount: number }> {
+  if (batch.length === 0) return { active: [], deferred: [], excluded: [], unresolvedFailClosedCount: 0 };
+  const system = loadPrompt('genesis_project_claims', ctx.promptsDir);
+  const runBatch = async (items: IndexedProjectableClaim[]) => {
+    const user = [
+      `ProjectionSpec:\n${JSON.stringify(spec)}`,
+      '',
+      `Claims (${items.length}):`,
+      ...items.map((item, idx) => `[${idx}] [${item.claim.tag}] ${item.claim.claim}`),
+    ].join('\n');
+    const parsed = await callJson(
+      ctx,
+      'genesis_project_claims',
+      system,
+      user,
+      'genesis_project_claims',
+      PROJECTED_CLAIM_IDS_JSON_SCHEMA,
+      (value) => ProjectedClaimIdsSchema.parse(value),
+      { temperature: 0.15, maxTokens: 2048, enableThinking: true, reasoningBudgetTokens: 768 }
+    );
+    return validateClaimPartition(items.length, parsed);
+  };
+
+  const first = await runBatch(batch);
+  const active = [...first.active].map((idx) => batch[idx]!.id);
+  const deferred = [...first.deferred].map((idx) => batch[idx]!.id);
+  const excluded = [...first.excluded].map((idx) => batch[idx]!.id);
+  let unresolvedFailClosedCount = 0;
+
+  if (first.unresolved.length > 0) {
+    const retryItems = first.unresolved.map((idx) => batch[idx]!);
+    const second = await runBatch(retryItems);
+    for (const idx of second.active) active.push(retryItems[idx]!.id);
+    for (const idx of second.deferred) deferred.push(retryItems[idx]!.id);
+    for (const idx of second.excluded) excluded.push(retryItems[idx]!.id);
+    // Fail closed: any ID still unresolved after one retry goes to deferred (Call B), NEVER active (Call A).
+    for (const idx of second.unresolved) {
+      deferred.push(retryItems[idx]!.id);
+      unresolvedFailClosedCount += 1;
+    }
+  }
+
+  return { active, deferred, excluded, unresolvedFailClosedCount };
 }
 
 // ---------------------------------------------------------------------------
@@ -664,9 +1021,9 @@ export interface EntityBucket {
   slug: string;
   kind: string;
   aliases: string[];
-  /** CANON and OVERRIDE: the only claims the Invariants/Stage reduce ever sees. */
+  /** Active FACT and OVERRIDE claims at T0: the only claims Invariants/Stage reduce ever sees. */
   open: MapClaim[];
-  /** SECRET, BELIEF and FUTURE: reach ### Showrunner only. */
+  /** SECRET, BELIEF, and deferred (post-T0) claims: reach ### Showrunner only. */
   withheld: MapClaim[];
   /** Claim count per source section. */
   sources: Map<string, number>;
@@ -677,7 +1034,7 @@ export interface RoutedClaims {
   craft: string[];
   future: string[];
   sectionSlugs: Map<string, string[]>;
-  /** Phase markers such as "[P7]" that only post-T0 claims carry. */
+  /** Phase markers such as "[P7]" that only deferred/post-T0 claims carry. */
   futureMarkers: string[];
 }
 
@@ -687,12 +1044,11 @@ export function slugKey(slug: string): string {
   return bare.length > 3 && /[^s]s$/.test(bare) ? bare.slice(0, -1) : bare;
 }
 
-const phaseMarkers = (text: string) => text.match(/\[[^\[\]]{0,12}\d[^\[\]]{0,12}\]/g) ?? [];
-
 export function routeClaims(
   mapped: Array<[string, MapChunkOutput]>,
-  brief: WorkReadingBrief,
-  existingSlugs: string[] = []
+  brief: ArchiveBrief,
+  existingSlugs: string[] = [],
+  projection?: Pick<ProjectionResult, 'activeIds' | 'deferredIds' | 'excludedIds'>
 ): RoutedClaims {
   const exact = new Map<string, string>();
   const byKey = new Map<string, string>();
@@ -700,7 +1056,7 @@ export function routeClaims(
     if (!exact.has(name)) exact.set(name, slug);
     if (!byKey.has(slugKey(name))) byKey.set(slugKey(name), slug);
   };
-  const seeds = new Map<string, WorkReadingBrief['seed_entities'][number]>();
+  const seeds = new Map<string, ArchiveBrief['seed_entities'][number]>();
   for (const seed of brief.seed_entities) {
     const slug = toSlug(seed.slug);
     if (!slug || slug === 'index') continue;
@@ -749,6 +1105,8 @@ export function routeClaims(
   const openMarkers = new Set<string>();
   const laterMarkers = new Set<string>();
   const sectionSlugs = new Map<string, string[]>();
+  let factIdx = 0;
+
   for (const [source, ir] of mapped) {
     const touched = new Set<string>();
     for (const claim of ir.claims) {
@@ -758,18 +1116,31 @@ export function routeClaims(
         craft.push(claim.claim);
         continue;
       }
-      if (claim.tag === 'FUTURE') future.push(claim.claim);
-      if (claim.tag === 'FUTURE') phaseMarkers(claim.claim).forEach((m) => laterMarkers.add(m));
-      if (claim.tag === 'CANON') phaseMarkers(claim.claim).forEach((m) => openMarkers.add(m));
+
+      const isProjectable = claim.tag === 'FACT' || claim.tag === 'OVERRIDE';
+      let isDeferred = false;
+      if (isProjectable) {
+        const id = factIdx++;
+        if (projection?.excludedIds.has(id)) continue;
+        isDeferred = projection ? projection.deferredIds.has(id) : false;
+        if (isDeferred) {
+          future.push(claim.claim);
+          phaseMarkers(claim.claim).forEach((m) => laterMarkers.add(m));
+        } else {
+          phaseMarkers(claim.claim).forEach((m) => openMarkers.add(m));
+        }
+      }
 
       let targets = [...new Set(claim.entities.map(canonical).filter(Boolean))];
       // A belief is only its believer's (listed first), never a fact about the world.
       if (claim.tag === 'BELIEF') targets = targets.filter((slug) => slug !== 'world').slice(0, 1);
       // A rule with no named owner belongs to the world; a post-T0 event without one is roadmap only.
-      else if (targets.length === 0 && claim.tag !== 'FUTURE') targets = [canonical('world')];
+      else if (targets.length === 0 && !isDeferred) targets = [canonical('world')];
+
+      const goesToOpen = isProjectable && !isDeferred;
       for (const slug of targets) {
         const entry = bucket(slug);
-        (claim.tag === 'CANON' || claim.tag === 'OVERRIDE' ? entry.open : entry.withheld).push(claim);
+        (goesToOpen ? entry.open : entry.withheld).push(claim);
         entry.sources.set(source, (entry.sources.get(source) ?? 0) + 1);
         touched.add(slug);
       }
@@ -853,14 +1224,15 @@ export async function reduceEntity(
   ctx: GenesisCallContext,
   bucket: EntityBucket,
   premise: string,
-  brief: WorkReadingBrief,
-  futureMarkers: string[] = []
+  brief: ArchiveBrief,
+  futureMarkers: string[] = [],
+  t0State = ''
 ): Promise<SeededEntity> {
   const system = loadPrompt('genesis_reduce_entity', ctx.promptsDir);
   const request = (sections: string, claims: MapClaim[]) => [
     `User Premise (sovereign):\n${premise.trim() || '(none)'}`,
     '',
-    `t0_anchor: ${brief.t0_anchor}`,
+    `t0_state: ${t0State || '(none)'}`,
     `entity_slug: ${bucket.slug}`,
     `kind: ${bucket.kind || `(choose one: ${brief.entity_kinds.join(', ') || 'character, setting, faction, item, rule'})`}`,
     `Sections: ${sections}`,
@@ -875,8 +1247,8 @@ export async function reduceEntity(
     (claims) => callJson(ctx, 'genesis_reduce_entity', system, request('Invariants, Stage', claims), 'genesis_reduce_open', OPEN_JSON_SCHEMA,
       (value) => OpenSchema.parse(value), { maxTokens: 2048 }),
     (r) => [
-      ...r.invariants.map((claim) => ({ entities: [bucket.slug], claim, tag: 'CANON' as const })),
-      ...r.stage.map((claim) => ({ entities: [bucket.slug], claim: `(state at T0) ${claim.replace(/^\(state at T0\)\s*/i, '')}`, tag: 'CANON' as const })),
+      ...r.invariants.map((claim) => ({ entities: [bucket.slug], claim, tag: 'FACT' as const })),
+      ...r.stage.map((claim) => ({ entities: [bucket.slug], claim: `(state at T0) ${claim.replace(/^\(state at T0\)\s*/i, '')}`, tag: 'FACT' as const })),
     ],
     (all) => ({ kind: all[0]?.kind ?? '', invariants: all.flatMap((r) => r.invariants), stage: all.flatMap((r) => r.stage) })
   );
@@ -978,8 +1350,7 @@ export function enrichArchiveIndexes(
       const base = suffix.split(' :: ')[0]!;
       if (!ir) return suffix;
       const size = /\btok\b/.test(base) ? '' : ` — ~${countTokens(readTextNormalized(path.join(repoDir, dir, relPath)))} tok`;
-      const words = ir.summary.replace(/[\[\]{}]/g, '').split(' ').filter(Boolean);
-      const summary = words.slice(0, SUMMARY_WORDS).join(' ');
+      const summary = trimSummaryAtBoundary(ir.summary, SUMMARY_WORDS);
       const slugs = sectionSlugs.get(`${dir}/${relPath}`) ?? [];
       return `${base}${size} :: ${summary}${slugs.length > 0 ? ` {${slugs.join(', ')}}` : ''}`;
     };

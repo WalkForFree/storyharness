@@ -227,7 +227,7 @@ it('copies Story Bible Markdown from either a single file or a directory into th
   const sourceDir = path.join(repoDir, 'sources'); fs.mkdirSync(sourceDir, { recursive: true });
   writeTextNormalized(path.join(sourceDir, 'bible.md'), '# File Bible\n\nA lighthouse watches the inlet.\n');
   writeTextNormalized(path.join(sourceDir, 'characters.md'), '# Characters\n\nMara is the keeper.\n');
-  const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
+  const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }), archiveCacheDir: path.join(repoDir, '.archive-cache') });
   await service.ingestArchive(repoDir, { sourcePathOrUrl: path.join(sourceDir, 'bible.md'), sourceName: 'single_file', type: 'md' });
   await service.ingestArchive(repoDir, { sourcePathOrUrl: sourceDir, sourceName: 'directory', type: 'md' });
   expect(readTextNormalized(path.join(repoDir, 'archives', 'single_file', 'bible.md'))).toContain('lighthouse');
@@ -249,7 +249,7 @@ it('does not abort archive ingestion when the server explicitly lacks slot erase
       },
     );
   };
-  const service = new Slot2Service({ client, scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
+  const service = new Slot2Service({ client, scheduler: new SlotScheduler({ maxConcurrentActive: 2 }), archiveCacheDir: path.join(repoDir, '.archive-cache') });
   await service.ingestArchive(repoDir, { sourceName: 'archive', type: 'md', bibleText: '# Bible\n' });
   const result = await service.seedArchiveEntities(repoDir);
   expect(result.erasedSlot).toBeNull();
@@ -350,7 +350,7 @@ it('splits a 500-line Bible deterministically and seeds it one section at a time
 
   const seen: string[] = [];
   mock.genesis.map = (user) => { seen.push(user); return mapReply([]); };
-  const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
+  const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }), archiveCacheDir: path.join(repoDir, '.archive-cache') });
   await service.ingestArchive(repoDir, { sourcePathOrUrl: sourcePath, sourceName: 'long_bible', type: 'md' });
   await service.seedArchiveEntities(repoDir);
   // Each line of a section reaches the map exactly once, whole or across sub-chunks.

@@ -21,7 +21,7 @@ function setup() {
   fs.appendFileSync(path.join(dir, '.git', 'config'), '\n[user]\n\tname = T\n\temail = t@example.test\n');
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2Service = new Slot2Service({ client, scheduler });
+  const slot2Service = new Slot2Service({ client, scheduler, archiveCacheDir: path.join(dir, '.archive-cache') });
   return { dir, slot2Service, sessionZero: new SessionZeroService({ client, scheduler, slot2Service }) };
 }
 const read = (dir: string, file: string) => readTextNormalized(path.join(dir, file));

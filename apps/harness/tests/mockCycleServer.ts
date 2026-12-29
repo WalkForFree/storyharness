@@ -41,13 +41,15 @@ export interface GenesisScript {
   select: (user: string) => string;
   brief: (user: string) => string;
   map: (user: string) => string | Promise<string>;
+  project: (user: string) => string;
+  project_claims: (user: string) => string;
   reduce: (user: string) => string | Promise<string>;
 }
 
 export type MockClaim = [entities: string[], claim: string, tag?: string];
 
 export function mapReply(claims: MockClaim[], summary = 'Watch keeping and the ferry.'): string {
-  return JSON.stringify({ summary, claims: claims.map(([entities, claim, tag = 'CANON']) => ({ entities, claim, tag })) });
+  return JSON.stringify({ summary, claims: claims.map(([entities, claim, tag = 'FACT']) => ({ entities, claim, tag })) });
 }
 
 /** An obedient reducer: every claim it was given becomes a bullet of the requested section. */
@@ -81,8 +83,13 @@ const DEFAULT_GENESIS: GenesisScript = {
   // Everyone in the entity index is on stage.
   desks: (user) => JSON.stringify({ lod0_full: [...user.matchAll(/^- ([a-z0-9_]+) \(/gm)].map((m) => m[1]), lod1_invariants: [], lod2_index_only: [] }),
   select: () => JSON.stringify({ sections: [] }),
-  brief: () => JSON.stringify({ t0_anchor: 'The story opens now.', entity_kinds: ['character'], time_scheme: '', epistemic_cues: '', seed_entities: [] }),
+  brief: () => JSON.stringify({ entity_kinds: ['character'], time_scheme: '', epistemic_cues: '', seed_entities: [] }),
   map: () => mapReply([[['mara'], 'mara keeps the watch.'], [['mara'], 'mara hides a letter.', 'SECRET']]),
+  project: () => JSON.stringify({ t0_state: 'The story opens now.', established_prior_and_now: [], deferred_after_t0: [], excluded_by_premise: [], projection_notes: '' }),
+  project_claims: (user) => {
+    const ids = [...user.matchAll(/^\[(\d+)\]/gm)].map((m) => Number(m[1]));
+    return JSON.stringify({ active_ids: ids, deferred_ids: [], excluded_ids: [] });
+  },
   reduce: echoReduce,
 };
 
@@ -176,7 +183,9 @@ export function startMockCycleServer(): MockCycleServer {
               : system.startsWith('Choose the archive sections') ? 'select'
                 : system.startsWith('Read the work') ? 'brief'
                   : system.startsWith('Compile one archive chunk') ? 'map'
-                    : system.startsWith('Synthesize one entity') ? 'reduce' : undefined;
+                    : system.startsWith('Project the User Premise') ? 'project'
+                      : system.startsWith('Partition numbered claims') ? 'project_claims'
+                        : system.startsWith('Synthesize one entity') ? 'reduce' : undefined;
         const step: ScriptedChatResponse = job ? { content: await genesis[job](user) } : queue.shift() ?? {
           content: 'Done.',
           finish_reason: 'stop',

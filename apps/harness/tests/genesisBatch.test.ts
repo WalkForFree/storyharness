@@ -31,11 +31,15 @@ function repo(names: string[]): string {
 function services(totalSlots?: number, options: { genesisConcurrency?: number } = {}) {
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2, totalSlots });
-  return { client, scheduler, slot2Service: new Slot2Service({ client, scheduler, ...options }) };
+  return { client, scheduler, slot2Service: new Slot2Service({ client, scheduler, archiveCacheDir: tempDir(), ...options }) };
 }
 
 const sectionOf = (user: string) => user.match(/SECTION_(\w+)/)![1]!;
-const mapRequests = () => mock.requests.filter((r) => r.pathname === '/v1/chat/completions');
+const mapRequests = () => mock.requests.filter((r) => {
+  if (r.pathname !== '/v1/chat/completions') return false;
+  const msgs = (r.body?.messages as Array<{ content?: string }> | undefined) ?? [];
+  return String(msgs[0]?.content ?? '').startsWith('Compile one archive chunk');
+});
 const file = (dir: string, rel: string) => readTextNormalized(path.join(dir, rel));
 const until = async (ready: () => boolean) => { while (!ready()) await Bun.sleep(2); };
 

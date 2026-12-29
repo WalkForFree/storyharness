@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import type { MapChunkOutput, WorkReadingBrief } from '@story-harness/shared';
+import type { ArchiveBrief, GenesisTaxonomyConfig, MapChunkOutput } from '@story-harness/shared';
 import path from 'node:path';
 import {
   LlamaClient,
@@ -31,18 +31,32 @@ import {
   preloadOmission,
 } from './preloadBudget.ts';
 import {
+  collectProjectableClaims,
+  computeArchiveCacheKey,
   entitySlugs,
   emptyBrief,
   enrichArchiveIndexes,
   listAllArchiveSections,
+  listArchiveDirs,
   listArchiveSections,
   mapSection,
+  mergeBriefs,
+  PROJECT_CLAIMS_BATCH_SIZE,
+  projectClaimBatch,
+  projectWork,
+  readArchiveLayer1Cache,
   reduceEntity,
+  resolveArchiveCacheDir,
   routeClaims,
+  seedWorkBrief,
+  taxonomyBlock,
+  writeArchiveLayer1Cache,
   writeCompiledEntity,
   claimsHash,
   needsCompile,
   provisionalEntity,
+  type ProjectionResult,
+  type RoutedClaims,
   type WrittenEntity,
   type GenesisCallContext,
 } from './genesisSeeding.ts';
@@ -72,6 +86,8 @@ export interface Slot2ServiceOptions {
   budgets?: BudgetSource;
   /** Profile genesis_concurrency. */
   genesisConcurrency?: number;
+  /** Optional override for per-archive Layer 1 cache directory. */
+  archiveCacheDir?: string;
 }
 
 export interface ConsultAssistantInput {
@@ -134,11 +150,17 @@ export interface IngestArchiveInput {
 }
 
 export interface SeedArchiveEntitiesInput {
-  /** Where the story begins, taken from author_intent.md. */
-  t0Anchor?: string;
-  /** Pass 1 reading brief; without one, only the T0 anchor guides the map. */
-  brief?: WorkReadingBrief;
+  /** Layer 1 reading brief; when omitted, derived per-archive without T0. */
+  brief?: ArchiveBrief;
   premise?: string;
+  /** Author intent text used by Layer 2 projection; falls back to author_intent.md on disk. */
+  authorIntent?: string;
+  taxonomy?: GenesisTaxonomyConfig;
+  /** Optional precomputed Layer 2 projection. */
+  projection?: ProjectionResult;
+  onBriefSeeded?: (brief: ArchiveBrief) => void;
+  onProjection?: (projection: ProjectionResult) => void;
+  archiveCacheDir?: string;
   /** Map output of sections an earlier run finished; they are not mapped again. */
   mapped?: Record<string, MapChunkOutput>;
   /** Compile what `mapped` holds without mapping anything more (the user skipped the rest). */
@@ -164,6 +186,8 @@ export interface SeedArchiveEntitiesResult {
   erasedSlot: number | null;
   /** Entity slugs the compiler produced claims for. */
   compiled: string[];
+  brief?: ArchiveBrief;
+  routed?: RoutedClaims;
 }
 
 export function isUnsupportedSlotErase(error: unknown): boolean {
@@ -863,19 +887,19 @@ export class Slot2Service {
   }
 
   /**
-   * Compiles archive sections into entities: a parallel map to tagged claims (one step per
-   * section), deterministic routing, one reduce per entity, then a semantic INDEX.md.
-   * A step or duration pause leaves provisional entity files built from the claims so far.
+   * Compiles archive sections into entities:
+   * - Layer 1 (per-archive cached, T0-free): ArchiveBrief + parallel mapSection
+   * - Layer 2 (T0 projection): ProjectionSpec + batched parallel projectClaimBatch
+   * - Layer 3: deterministic routing, per-entity Split-Reduce, semantic INDEX.md.
    */
   async seedArchiveEntities(repoDir: string, input: SeedArchiveEntitiesInput = {}): Promise<SeedArchiveEntitiesResult> {
     const envDuration = Number(process.env.SLOT2_INGEST_MAX_DURATION_MS ?? 600_000);
     const maxDurationMs = input.ingestMaxDurationMs ?? (Number.isFinite(envDuration) && envDuration >= 0 ? envDuration : 600_000);
     const maxSteps = input.ingestMaxSteps ?? this.options.maxSteps ?? 25;
-    const brief = input.brief ?? emptyBrief(input.t0Anchor);
     const premise = input.premise ?? '';
+    const archiveDirs = listArchiveDirs(repoDir);
     const sections = listAllArchiveSections(repoDir);
     const mapped = new Map(Object.entries(input.mapped ?? {}));
-    const pending = input.reduceOnly ? [] : sections.filter((section) => !mapped.has(section.path));
     const startedAt = performance.now();
     const deadline = AbortSignal.timeout(Math.min(maxDurationMs, 2 ** 31 - 1));
     const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
@@ -885,6 +909,7 @@ export class Slot2Service {
     });
 
     const { scheduler, client, promptsDir, genesisConcurrency: cap } = this.options;
+    const cacheDir = resolveArchiveCacheDir(input.archiveCacheDir ?? this.options.archiveCacheDir ?? (this.options.stateDir ? path.join(this.options.stateDir, 'archive-ir') : undefined));
     const totalSlots = await scheduler.knownTotalSlots();
     const slotLimit = Math.max(1, totalSlots === undefined ? cap ?? 3 : Math.min(cap ?? totalSlots, totalSlots));
     const used = new Set<number>();
@@ -916,8 +941,65 @@ export class Slot2Service {
       ));
     };
 
+    // Layer 1: Per-archive cache check, then T0-free brief + parallel map for uncached archives.
+    const archiveBriefs: ArchiveBrief[] = input.brief ? [input.brief] : [];
+    const uncachedDirs: string[] = [];
+    const cacheKeys = new Map<string, string>();
+    const perArchiveBriefs = new Map<string, ArchiveBrief>();
+    for (const dir of archiveDirs) {
+      const dirSections = listArchiveSections(repoDir, dir);
+      if (dirSections.length === 0) continue;
+      const key = computeArchiveCacheKey(repoDir, dir, promptsDir, input.taxonomy);
+      cacheKeys.set(dir, key);
+      if (!input.reduceOnly) {
+        const cached = readArchiveLayer1Cache(cacheDir, key, dir, dirSections.map((s) => s.path));
+        if (cached) {
+          if (!input.brief) archiveBriefs.push(cached.brief);
+          perArchiveBriefs.set(dir, cached.brief);
+          for (const [secPath, ir] of Object.entries(cached.map_ir)) {
+            if (!mapped.has(secPath)) {
+              mapped.set(secPath, ir);
+              input.onSectionSeeded?.(secPath, ir);
+            }
+          }
+          continue;
+        }
+      }
+      uncachedDirs.push(dir);
+    }
+
+    if (!input.reduceOnly && !input.brief && uncachedDirs.length > 0) {
+      const slotCtx = await fetchSlotCtx(client, this.options.fallbackNCtx, signal, this.options.budgetSlots);
+      const briefPrompt = loadPrompt('genesis_brief', promptsDir);
+      const taxBlock = taxonomyBlock(input.taxonomy, false);
+      for (const dir of uncachedDirs) {
+        const indexPath = path.join(repoDir, dir, 'INDEX.md');
+        const indexBlock = fs.existsSync(indexPath)
+          ? preloadFileBlock(`${dir}/INDEX.md`, readTextNormalized(indexPath))
+          : '';
+        const head = [taxBlock, indexBlock].filter(Boolean).join('\n\n');
+        const budget = derivePreloadBudget(slotCtx, [briefPrompt, head].filter(Boolean).join('\n'));
+        const preload = createPreload(budget);
+        for (const sec of listArchiveSections(repoDir, dir)) {
+          preload.add(preloadFileBlock(sec.path, readTextNormalized(path.join(repoDir, sec.path))), `Omitted (does not fit): ${sec.path}`);
+        }
+        const user = [head, preload.text()].filter(Boolean).join('\n\n');
+        const dirBrief = await seedWorkBrief(
+          { client, scheduler, promptsDir, signal, storyId: path.basename(repoDir) },
+          user,
+          input.taxonomy
+        );
+        archiveBriefs.push(dirBrief);
+        perArchiveBriefs.set(dir, dirBrief);
+      }
+    }
+
+    const brief = input.brief ?? mergeBriefs(archiveBriefs);
+    if (!input.brief && archiveBriefs.length > 0) input.onBriefSeeded?.(brief);
+
+    const pending = input.reduceOnly ? [] : sections.filter((section) => !mapped.has(section.path));
     await pool(pending, async (ctx, section) => {
-      const ir = await mapSection(ctx, repoDir, section, premise, brief);
+      const ir = await mapSection(ctx, repoDir, section, brief);
       mapped.set(section.path, ir);
       input.onSectionSeeded?.(section.path, ir);
     }, () => {
@@ -926,29 +1008,87 @@ export class Slot2Service {
       input.onProgress?.({ type: 'step_start', step, maxSteps: pending.length });
     });
 
+    if (!failure && !input.reduceOnly) {
+      for (const dir of uncachedDirs) {
+        const dirSections = listArchiveSections(repoDir, dir);
+        if (dirSections.length > 0 && dirSections.every((s) => mapped.has(s.path))) {
+          const dirMap: Record<string, MapChunkOutput> = {};
+          for (const s of dirSections) dirMap[s.path] = mapped.get(s.path)!;
+          writeArchiveLayer1Cache(cacheDir, cacheKeys.get(dir)!, dir, perArchiveBriefs.get(dir) ?? brief, dirMap);
+        }
+      }
+    }
+
     const compiled: string[] = [];
+    let routed: RoutedClaims | undefined;
     const paused = failure?.error instanceof Slot2LimitError;
     if (!failure || paused) {
       // Document order decides spellings and sources, whatever order replies arrived in.
       const ordered = sections.flatMap((s) => mapped.has(s.path) ? [[s.path, mapped.get(s.path)!] as [string, MapChunkOutput]] : []);
-      const routed = routeClaims(ordered, brief, entitySlugs(repoDir));
-      const written = { ...input.written };
-      const buckets = [...routed.buckets.values()].sort((a, b) => a.slug.localeCompare(b.slug));
-      compiled.push(...buckets.map((b) => b.slug));
-      const due = buckets.filter((b) => needsCompile(repoDir, b, written));
-      const save = (slug: string, entry: WrittenEntity) => {
-        written[slug] = entry;
-        input.onEntityWritten?.(slug, entry);
-      };
-      if (paused) {
-        // No more model calls once a fuse has blown. The empty claims hash marks these for reducing.
-        for (const bucket of due) save(bucket.slug, writeCompiledEntity(repoDir, provisionalEntity(bucket, routed.futureMarkers), ''));
-      } else {
-        await pool(due, async (ctx, bucket) => {
-          const entity = await reduceEntity(ctx, bucket, premise, brief, routed.futureMarkers);
-          save(bucket.slug, writeCompiledEntity(repoDir, entity, claimsHash(bucket)));
-        }, () => {});
-        if (!failure) enrichArchiveIndexes(repoDir, ordered, routed.sectionSlugs);
+
+      let projection = input.projection;
+      if (!paused && !projection && ordered.length > 0) {
+        const projectable = collectProjectableClaims(ordered);
+        if (projectable.length > 0) {
+          const intentPath = path.join(repoDir, 'author_intent.md');
+          const authorIntent = input.authorIntent ?? (fs.existsSync(intentPath) ? readTextNormalized(intentPath) : '');
+          const spec = await projectWork(
+            { client, scheduler, promptsDir, signal, storyId: path.basename(repoDir) },
+            repoDir,
+            premise,
+            authorIntent,
+            ordered,
+            input.taxonomy
+          );
+          const batches: typeof projectable[] = [];
+          for (let i = 0; i < projectable.length; i += PROJECT_CLAIMS_BATCH_SIZE) {
+            batches.push(projectable.slice(i, i + PROJECT_CLAIMS_BATCH_SIZE));
+          }
+          const activeIds = new Set<number>();
+          const deferredIds = new Set<number>();
+          const excludedIds = new Set<number>();
+          let unresolvedFailClosedCount = 0;
+          await pool(batches, async (ctx, batch) => {
+            const res = await projectClaimBatch(ctx, spec, batch);
+            for (const id of res.active) activeIds.add(id);
+            for (const id of res.deferred) deferredIds.add(id);
+            for (const id of res.excluded) excludedIds.add(id);
+            unresolvedFailClosedCount += res.unresolvedFailClosedCount;
+          }, () => {});
+          if (!failure) {
+            const stats = {
+              activeCount: activeIds.size,
+              deferredCount: deferredIds.size,
+              excludedCount: excludedIds.size,
+              unresolvedFailClosedCount,
+            };
+            console.info('[genesis_project_claims]', stats);
+            projection = { spec, activeIds, deferredIds, excludedIds, stats };
+            input.onProjection?.(projection);
+          }
+        }
+      }
+
+      if (!failure || paused) {
+        routed = routeClaims(ordered, brief, entitySlugs(repoDir), projection);
+        const written = { ...input.written };
+        const buckets = [...routed.buckets.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+        compiled.push(...buckets.map((b) => b.slug));
+        const due = buckets.filter((b) => needsCompile(repoDir, b, written));
+        const save = (slug: string, entry: WrittenEntity) => {
+          written[slug] = entry;
+          input.onEntityWritten?.(slug, entry);
+        };
+        if (paused) {
+          // No more model calls once a fuse has blown. The empty claims hash marks these for reducing.
+          for (const bucket of due) save(bucket.slug, writeCompiledEntity(repoDir, provisionalEntity(bucket, routed.futureMarkers), ''));
+        } else {
+          await pool(due, async (ctx, bucket) => {
+            const entity = await reduceEntity(ctx, bucket, premise, brief, routed!.futureMarkers, projection?.spec.t0_state ?? '');
+            save(bucket.slug, writeCompiledEntity(repoDir, entity, claimsHash(bucket)));
+          }, () => {});
+          if (!failure) enrichArchiveIndexes(repoDir, ordered, routed.sectionSlugs);
+        }
       }
     }
 
@@ -968,6 +1108,6 @@ export class Slot2Service {
       if (!failure) throw error;
     }
     if (failure) throw failure.error;
-    return { stepsUsed: step, erasedSlot, compiled };
+    return { stepsUsed: step, erasedSlot, compiled, brief, routed };
   }
 }

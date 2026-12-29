@@ -387,10 +387,8 @@ export const GenesisTaxonomyConfigSchema = z.object({
 });
 export type GenesisTaxonomyConfig = z.infer<typeof GenesisTaxonomyConfigSchema>;
 
-/** Genesis Pass 1: how to read this particular work. */
-export const WorkReadingBriefSchema = z.object({
-  /** Where <= T0 ends and > T0 begins. */
-  t0_anchor: z.string().min(1),
+/** Genesis Layer 1 brief: archive-only, T0-independent reading guide. */
+export const ArchiveBriefSchema = z.object({
   entity_kinds: z.array(z.string()).default([]),
   time_scheme: z.string().default(''),
   epistemic_cues: z.string().default(''),
@@ -398,15 +396,35 @@ export const WorkReadingBriefSchema = z.object({
     .array(z.object({ slug: z.string().min(1), kind: z.string().default(''), aliases: z.array(z.string()).optional() }))
     .default([]),
 });
-export type WorkReadingBrief = z.infer<typeof WorkReadingBriefSchema>;
+export type ArchiveBrief = z.infer<typeof ArchiveBriefSchema>;
+export const WorkReadingBriefSchema = ArchiveBriefSchema;
+export type WorkReadingBrief = ArchiveBrief;
 
-export const CLAIM_TAGS = ['CANON', 'SECRET', 'FUTURE', 'BELIEF', 'OVERRIDE', 'IDEA', 'CRAFT'] as const;
+export const CLAIM_TAGS = ['FACT', 'SECRET', 'BELIEF', 'OVERRIDE', 'IDEA', 'CRAFT'] as const;
 export type ClaimTag = (typeof CLAIM_TAGS)[number];
 
-/** Genesis Pass 2 output for one archive chunk. Kept flat so it compiles to a safe GBNF grammar. */
+/** Genesis Layer 1 output for one archive chunk. Kept flat so it compiles to a safe GBNF grammar. */
 export const MapChunkOutputSchema = z.object({
   summary: z.string(),
   claims: z.array(z.object({ entities: z.array(z.string()), claim: z.string(), tag: z.enum(CLAIM_TAGS) })),
 });
 export type MapChunkOutput = z.infer<typeof MapChunkOutputSchema>;
 export type MapClaim = MapChunkOutput['claims'][number];
+
+/** Genesis Layer 2A output: projects User Premise + Author Intent onto the work's timeline/branches. */
+export const ProjectionSpecSchema = z.object({
+  t0_state: z.string(),
+  established_prior_and_now: z.array(z.string()),
+  deferred_after_t0: z.array(z.string()),
+  excluded_by_premise: z.array(z.string()),
+  projection_notes: z.string(),
+});
+export type ProjectionSpec = z.infer<typeof ProjectionSpecSchema>;
+
+/** Genesis Layer 2B output: explicit partition of numbered claims (no silent default). */
+export const ProjectedClaimIdsSchema = z.object({
+  active_ids: z.array(z.number().int().nonnegative()),
+  deferred_ids: z.array(z.number().int().nonnegative()),
+  excluded_ids: z.array(z.number().int().nonnegative()),
+});
+export type ProjectedClaimIds = z.infer<typeof ProjectedClaimIdsSchema>;

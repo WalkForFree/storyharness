@@ -21,13 +21,14 @@ import {
   countTokens,
 } from '@story-harness/repo';
 import {
+  ArchiveBriefSchema,
   GenesisTaxonomyConfigSchema,
   MapChunkOutputSchema,
-  WorkReadingBriefSchema,
+  ProjectionSpecSchema,
+  type ArchiveBrief,
   type GenesisTaxonomyConfig,
   type MapChunkOutput,
   type NarrativeProfile,
-  type WorkReadingBrief,
 } from '@story-harness/shared';
 import type { GenesisStep, GenesisStepStatus } from '@story-harness/shared';
 import {
@@ -49,12 +50,11 @@ import {
   seedDesks,
   seedEntitiesFromFile,
   seedThreadsAndTaste,
-  seedWorkBrief,
   selectIntentSections,
-  taxonomyBlock,
   writeReaderTaste,
   type ArchiveSection,
   type GenesisCallContext,
+  type ProjectionResult,
   type RoutedClaims,
   type WrittenEntity,
 } from './genesisSeeding.ts';
@@ -229,22 +229,6 @@ export class SessionZeroService {
     const blocks = this.sectionBlocks(repoDir, sections);
     sections.forEach((section, i) => preload.add(blocks[i]!, `Omitted (does not fit): ${section.path}`));
     return sections.length > 0 ? `${head}\n\n${preload.text()}` : head;
-  }
-
-  /** Pass 1: the reading brief, from the premise, the T0 document and the core sections. */
-  private async buildBriefRequest(
-    genesis: GenesisCallContext, repoDir: string, premise: string, authorIntent: string,
-    core: ArchiveSection[], taxonomy?: GenesisTaxonomyConfig
-  ): Promise<string> {
-    const head = [
-      `Premise:\n${premise.trim() || '(none)'}`,
-      ...(taxonomy ? ['', taxonomyBlock(taxonomy)] : []),
-      '',
-      'T0 anchor from author_intent.md:',
-      extractT0Anchor(authorIntent),
-    ].join('\n');
-    const budget = derivePreloadBudget(await this.slotCtx(genesis.signal), [loadPrompt('genesis_brief', this.options.promptsDir), head].join('\n'));
-    return this.withSections(repoDir, head, core, budget);
   }
 
   private async deskBudgets(signal?: AbortSignal): Promise<GenesisCallContext['deskBudgets']> {
@@ -460,8 +444,9 @@ export class SessionZeroService {
         writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
       }
 
-      // 3. Entities. With archives: reading brief, map, firewalls, per-entity reduce.
+      // 3. Entities. With archives: Layer 1 (cached T0-free IR), Layer 2 (T0 projection), Layer 3 (split-reduce).
       const t0Anchor = extractT0Anchor(authorIntent);
+      let routedFromSeed: RoutedClaims | undefined;
       if (ignition.bootstrap_done !== true) input.onCheckpoint?.('entities', 'running');
       if (ignition.entities_done !== true && ignition.bootstrap_done !== true) {
         const fromIntent = () => seedEntitiesFromFile(genesis, repoDir, 'author_intent.md', new Set(), { citeSource: false, t0Anchor });
@@ -471,13 +456,7 @@ export class SessionZeroService {
         const compile = listAllArchiveSections(repoDir).length > 0 && (!skipped || Object.keys(mapped).length > 0);
         if (compile) {
           setPhase('ingesting_canon');
-          let brief: WorkReadingBrief | undefined = WorkReadingBriefSchema.safeParse(ignition.brief).data;
-          if (!brief) {
-            core ??= (await this.buildIntentRequest(genesis, repoDir, input.premise, loadPrompt('slot1_author_intent', this.options.promptsDir))).core;
-            brief = await seedWorkBrief(genesis, await this.buildBriefRequest(genesis, repoDir, input.premise, authorIntent, core, taxonomy), taxonomy);
-            ignition = { ...ignition, brief };
-            saveIgnition();
-          }
+          const brief: ArchiveBrief | undefined = ArchiveBriefSchema.safeParse(ignition.brief).data;
           // Kept across re-uploads and new intent: it only records which files the compiler wrote.
           const written = { ...(ignition.written as Record<string, WrittenEntity> | undefined) };
           const result = await this.options.slot2Service.seedArchiveEntities(repoDir, {
@@ -487,9 +466,27 @@ export class SessionZeroService {
               ignition = { ...ignition, written };
               saveIgnition();
             },
-            t0Anchor,
             brief,
+            onBriefSeeded: (seededBrief) => {
+              ignition = { ...ignition, brief: seededBrief };
+              saveIgnition();
+            },
+            onProjection: (proj) => {
+              ignition = {
+                ...ignition,
+                projection: {
+                  spec: proj.spec,
+                  activeIds: [...proj.activeIds],
+                  deferredIds: [...proj.deferredIds],
+                  excludedIds: [...proj.excludedIds],
+                  stats: proj.stats,
+                },
+              };
+              saveIgnition();
+            },
             premise: input.premise,
+            authorIntent,
+            taxonomy,
             mapped,
             reduceOnly: skipped,
             onSectionSeeded: (section, ir) => {
@@ -501,6 +498,7 @@ export class SessionZeroService {
             signal: input.signal,
             onProgress: input.onProgress,
           });
+          routedFromSeed = result.routed;
           ignition = { ...ignition, compiled: result.compiled };
         }
         if (!hasEntities(repoDir)) await fromIntent();
@@ -525,8 +523,9 @@ export class SessionZeroService {
       if (ignition.bootstrap_done !== true) {
         // 5. Threads still open at T0.
         if (ignition.threads_done !== true) {
-          const brief = WorkReadingBriefSchema.safeParse(ignition.brief).data;
-          const routed = brief && routeClaims(Object.entries(readMapIr(ignition.map_ir)), brief);
+          const brief = ArchiveBriefSchema.safeParse(ignition.brief).data;
+          const savedProj = readSavedProjection(ignition.projection);
+          const routed = routedFromSeed ?? (brief && routeClaims(Object.entries(readMapIr(ignition.map_ir)), brief, [], savedProj));
           await seedThreadsAndTaste(genesis, repoDir, buildThreadContext(repoDir, input.premise, routed));
           ignition = { ...ignition, threads_done: true };
           saveIgnition();
@@ -707,6 +706,17 @@ export function validateGenesisBootstrap(repoDir: string, offStage: string[] = [
 function hasEntities(repoDir: string): boolean {
   const dir = path.join(repoDir, 'entities');
   return fs.existsSync(dir) && fs.readdirSync(dir).some((name) => /\.md$/i.test(name) && name.toLowerCase() !== 'index.md');
+}
+
+function readSavedProjection(value: unknown): Pick<ProjectionResult, 'activeIds' | 'deferredIds' | 'excludedIds'> | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const obj = value as Record<string, unknown>;
+  if (!Array.isArray(obj.activeIds) || !Array.isArray(obj.deferredIds) || !Array.isArray(obj.excludedIds)) return undefined;
+  return {
+    activeIds: new Set(obj.activeIds.map(Number)),
+    deferredIds: new Set(obj.deferredIds.map(Number)),
+    excludedIds: new Set(obj.excludedIds.map(Number)),
+  };
 }
 
 /** Map output saved by an earlier run; anything malformed is mapped again. */

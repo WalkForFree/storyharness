@@ -25,7 +25,7 @@ import {
 } from '@story-harness/repo';
 import { cleanAuthorIntent, isValidAuthorIntent, preserveIntentSections } from './authorIntent.ts';
 import { createPreload, derivePreloadBudget, fetchSlotCtx } from './preloadBudget.ts';
-import { GENESIS_UNIT_ID } from './genesisSeeding.ts';
+import { GENESIS_UNIT_ID, trimSummaryAtBoundary } from './genesisSeeding.ts';
 import type { BudgetSource } from './budgets.ts';
 import { loadPrompt } from './prompts.ts';
 import { formatArchiveListing, isUnsupportedSlotErase, type Slot2Service } from './slot2Service.ts';
@@ -205,7 +205,8 @@ function fitIndex(titles: string[], rel: string, budget: number): string {
   const entries = titles.filter((line) => /^\s*[-*]\s/.test(line));
   const shorten = (words: number) => titles.map((line) => {
     const [head, summary] = line.split(' :: ');
-    const short = summary?.replace(/\s*\{[^}]*\}$/, '').split(' ').slice(0, words).join(' ');
+    const cleaned = summary?.replace(/\s*\{[^}]*\}$/, '').trim() ?? '';
+    const short = words > 0 && cleaned ? trimSummaryAtBoundary(cleaned, words) : '';
     return short ? `${head} :: ${short}` : head!;
   }).join('\n');
   for (const text of [titles.join('\n'), shorten(16), shorten(8), shorten(0)]) if (fits(text)) return text.trim();

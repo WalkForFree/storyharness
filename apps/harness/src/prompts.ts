@@ -17,6 +17,8 @@ export type PromptName =
   | 'genesis_bible_policy'
   | 'genesis_brief'
   | 'genesis_map'
+  | 'genesis_project'
+  | 'genesis_project_claims'
   | 'genesis_reduce_entity'
   | 'genesis_entities'
   | 'genesis_threads'
