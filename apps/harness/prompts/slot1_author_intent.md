@@ -13,7 +13,13 @@ Where the story opens, who is there and the situation in motion.
 What has not happened yet or is not yet revealed.
 
 Choose one concrete opening: a definite place, moment and action. Never hedge or offer alternatives ("likely", "perhaps", "or"); if the sources leave it open, decide.
-Keep the T0 section short. Then, under the exact heading `## Core Premise`, write one paragraph that the reader will see: only the opening situation, with no secrets, later events or how anyone changes. After it, write the primary conflicts, starting character stances and relationships, non-negotiable canon boundaries.
+Keep the T0 section short. Then, under the exact heading `## Core Premise`, write one paragraph that the reader will see: only the opening situation, with no secrets, later events or how anyone changes. After it, write these, each under its bold title:
+**Primary Conflicts**
+The central conflicts, starting character stances and relationships.
+**Planned Phase Roadmap**
+Only when the sources plan later phases: one short line per phase, with its marker (e.g. [P5]). Omit the title otherwise.
+**Non-negotiable Canon Boundaries**
+Rules of the world and story that no later unit may break.
 
 Copy every explicit POV, tense, tone or prose-style directive in the sources, in its own wording, under `## Style Directives`; omit that heading if they state none.
 

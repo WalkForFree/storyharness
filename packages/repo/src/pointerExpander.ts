@@ -36,7 +36,21 @@ export interface DeskExpansionResult {
   errors: string[];
   expandedText: string;
   diagnostic?: string;
+  /** Items left out under omitOverflow; `items` then holds only what was kept. */
+  omitted: ExpandedDeskItem[];
 }
+
+export interface ExpandDeskOptions {
+  budgetTokens?: number;
+  /** A 'stage' desk is never trimmed: its reader has no tools to fetch what is left out. */
+  audience?: 'showrunner' | 'stage';
+  /** Drop lower-priority items past the budget: archives/ pointers first, then trailing items. */
+  omitOverflow?: boolean;
+  /** Items the caller renders elsewhere: left out before the budget is measured. */
+  exclude?: (resolvedPointer: string) => boolean;
+}
+
+export const OMITTED_HEADING = 'Omitted (token budget); use consult_assistant:';
 
 function formatDebtEntry(debt: DebtEntry): string {
   const lines: string[] = [
@@ -248,10 +262,11 @@ export function diffDeskItems<T extends DeskItemSnapshot>(before: readonly DeskI
 export function expandDesk(
   repoDir: string,
   deskFile: DeskName | string,
-  maxTokensOverride?: number
+  optionsOrMaxTokens?: number | ExpandDeskOptions
 ): DeskExpansionResult {
+  const options = typeof optionsOrMaxTokens === 'object' ? optionsOrMaxTokens : { budgetTokens: optionsOrMaxTokens };
   const maxTokens =
-    maxTokensOverride ??
+    options.budgetTokens ??
     (deskFile in DESK_BUDGETS ? DESK_BUDGETS[deskFile as DeskName] : 3500);
   const fullPath = path.join(repoDir, deskFile);
 
@@ -265,6 +280,7 @@ export function expandDesk(
       items: [],
       errors: [`Missing desk manifest "${deskFile}"`],
       expandedText: '',
+      omitted: [],
       diagnostic: `Missing desk manifest "${deskFile}"`,
     };
   }
@@ -278,8 +294,8 @@ export function expandDesk(
   const raw = readTextNormalized(fullPath);
   const lines = raw.split('\n');
 
-  const items: ExpandedDeskItem[] = [];
-  const expandedBlocks: string[] = [];
+  let items: ExpandedDeskItem[] = [];
+  let expandedBlocks: string[] = [];
 
   for (let i = 0; i < lines.length; i++) {
     const lineNum = i + 1;
@@ -314,6 +330,8 @@ export function expandDesk(
       continue;
     }
 
+    if (options.exclude?.(`[[${resolved.resolvedPointer}]]`)) continue;
+
     const header = sticky
       ? `### [[${resolved.resolvedPointer}]] | sticky: ${sticky}`
       : `### [[${resolved.resolvedPointer}]]`;
@@ -331,8 +349,8 @@ export function expandDesk(
     });
   }
 
-  const expandedText = expandedBlocks.join('\n\n');
-  const totalTokens = countTokens(expandedText);
+  let expandedText = expandedBlocks.join('\n\n');
+  let totalTokens = countTokens(expandedText);
   const overBudget = totalTokens > maxTokens;
 
   let diagnostic: string | undefined;
@@ -348,6 +366,30 @@ export function expandDesk(
     errors.push(diagnostic);
   }
 
+  const omitted: ExpandedDeskItem[] = [];
+  const trim = options.omitOverflow === true && options.audience !== 'stage' && deskFile !== 'desk_stage.md';
+  if (overBudget && trim) {
+    diagnostic = `[DESK_BUDGET_EXCEEDED] ${diagnostic}`;
+    errors[errors.length - 1] = diagnostic;
+    // Dropped first to last: archive pointers, then other items from the end; sticky ones outlast both.
+    const rank = (item: ExpandedDeskItem) => (item.sticky ? 2 : 0) + (item.resolvedPointer.startsWith('[[archives/') ? 0 : 1);
+    const queue = [...items].reverse().sort((a, b) => rank(a) - rank(b));
+    const dropped = new Set<ExpandedDeskItem>();
+    const render = () => {
+      const kept = expandedBlocks.filter((_, i) => !dropped.has(items[i]!));
+      const pointers = items.filter((item) => dropped.has(item) && item.resolvedPointer !== '(note)').map((item) => `- ${item.resolvedPointer}`);
+      return [...kept, ...(pointers.length > 0 ? [[OMITTED_HEADING, ...pointers].join('\n')] : [])].join('\n\n');
+    };
+    for (const item of queue) {
+      if (countTokens(expandedText) <= maxTokens) break;
+      dropped.add(item);
+      expandedText = render();
+    }
+    omitted.push(...items.filter((item) => dropped.has(item)));
+    items = items.filter((item) => !dropped.has(item));
+    totalTokens = countTokens(expandedText);
+  }
+
   return {
     ok: errors.length === 0 && !overBudget,
     desk: deskFile,
@@ -358,5 +400,6 @@ export function expandDesk(
     errors,
     expandedText,
     diagnostic,
+    omitted,
   };
 }

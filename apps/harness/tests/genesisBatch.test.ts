@@ -5,8 +5,8 @@ import path from 'node:path';
 import { LlamaClient, SlotScheduler } from '@story-harness/llm';
 import { countTokens, initStoryRepo, lintRepo, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { SessionZeroService, Slot2Service } from '../src/index.ts';
-import { packSections } from '../src/genesisSeeding.ts';
-import { entityBlock, startMockCycleServer } from './mockCycleServer.ts';
+import { splitIntoChunks } from '../src/genesisSeeding.ts';
+import { entityBlock, mapReply, startMockCycleServer } from './mockCycleServer.ts';
 
 const mock = startMockCycleServer();
 const dirs: string[] = [];
@@ -28,43 +28,46 @@ function repo(names: string[]): string {
   return dir;
 }
 
-function services(totalSlots?: number, options: { genesisBatchTokens?: number; genesisConcurrency?: number } = { genesisBatchTokens: 1 }) {
+function services(totalSlots?: number, options: { genesisConcurrency?: number } = {}) {
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2, totalSlots });
   return { client, scheduler, slot2Service: new Slot2Service({ client, scheduler, ...options }) };
 }
 
 const sectionOf = (user: string) => user.match(/SECTION_(\w+)/)![1]!;
-const entityRequests = () => mock.requests.filter((r) => r.pathname === '/v1/chat/completions');
+const mapRequests = () => mock.requests.filter((r) => r.pathname === '/v1/chat/completions');
 const file = (dir: string, rel: string) => readTextNormalized(path.join(dir, rel));
 const until = async (ready: () => boolean) => { while (!ready()) await Bun.sleep(2); };
 
-it('packs adjacent sections in document order up to the target and runs oversized ones alone', () => {
-  const dir = tempDir();
-  const sizes = [700, 700, 700, 2500, 100, 100];
-  const paths = sizes.map((words, i) => {
-    writeTextNormalized(path.join(dir, `s${i}.md`), 'word '.repeat(words));
-    return `s${i}.md`;
-  });
-  expect(countTokens('word '.repeat(700).trim())).toBe(700);
-  expect(packSections(dir, paths)).toEqual([['s0.md', 's1.md'], ['s2.md'], ['s3.md'], ['s4.md', 's5.md']]);
+it('splits an oversized section on paragraphs, repeating the headings in force', () => {
+  const paragraphs = Array.from({ length: 6 }, (_, i) => `P${i} ${'word '.repeat(300)}`.trim());
+  const chunks = splitIntoChunks(['## Timeline', '### Phase 7', ...paragraphs].join('\n\n'), 850);
+  expect(chunks.length).toBeGreaterThan(1);
+  for (const chunk of chunks) {
+    expect(chunk).toContain('## Timeline\n');
+    expect(chunk).toContain('### Phase 7');
+    expect(countTokens(chunk)).toBeLessThanOrEqual(900);
+  }
+  for (let i = 0; i < 6; i++) expect(chunks.filter((c) => c.includes(`P${i} `))).toHaveLength(1);
+  expect(splitIntoChunks('word '.repeat(3000).trim(), 850).every((c) => countTokens(c) <= 850)).toBe(true);
 });
 
-it('sends one request per batch with every SOURCE header, and keeps only sources from that batch', async () => {
+it('sends one map request per section and writes entities only after all are mapped', async () => {
   const dir = repo(['a', 'c']);
   const users: string[] = [];
-  const block = (slug: string, source: string) => entityBlock(slug).replace('[[archives/wrong/path.md]]', source);
-  mock.genesis.entities = (user) => {
+  mock.genesis.map = (user) => {
     users.push(user);
-    return `${block('mara', '[[archives/b/c.md]]')}\n${block('ghost', '[[archives/wrong/path.md]]')}`;
+    expect(fs.existsSync(path.join(dir, 'entities', 'mara.md'))).toBe(false);
+    return mapReply([[['mara'], `From ${sectionOf(user)}.`]]);
   };
   const steps: number[] = [];
-  const result = await services(1, {}).slot2Service.seedArchiveEntities(dir, { onProgress: (ev) => { if (ev.type === 'step_start') steps.push(ev.step); } });
-  expect(users).toHaveLength(1);
-  expect(users[0]).toContain('SOURCE: [[archives/b/a.md]]\nSECTION_a\n\nSOURCE: [[archives/b/c.md]]\nSECTION_c');
-  expect([result.stepsUsed, steps]).toEqual([1, [1]]);
-  expect(file(dir, 'entities/mara.md')).toContain('source: "[[archives/b/c.md]]"');
-  expect(file(dir, 'entities/ghost.md')).not.toContain('source:');
+  const result = await services(1).slot2Service.seedArchiveEntities(dir, { onProgress: (ev) => { if (ev.type === 'step_start') steps.push(ev.step); } });
+  expect(users.map(sectionOf)).toEqual(['a', 'c']);
+  expect(users[0]).toContain('SOURCE: archives/b/a.md');
+  expect([result.stepsUsed, steps, result.compiled]).toEqual([2, [1, 2], ['mara']]);
+  expect(file(dir, 'entities/mara.md')).toContain('## Invariants\n- From a.\n- From c.\n');
+  expect(file(dir, 'archives/b/INDEX.md')).toContain('- [a.md](./a.md)');
+  expect(file(dir, 'archives/b/INDEX.md')).toContain(':: Watch keeping and the ferry. {mara}');
   expect(lintRepo(dir).errors).toEqual([]);
 });
 
@@ -79,7 +82,7 @@ it.each([
 ])('runs $workers workers (totalSlots=$totalSlots, cap=$cap), pulling work as each finishes', async ({ totalSlots, cap, workers }) => {
   const names = ['a', 'b', 'c', 'd', 'e', 'f'];
   const dir = repo(names);
-  const { scheduler, client, slot2Service } = services(totalSlots, { genesisBatchTokens: 1, genesisConcurrency: cap });
+  const { scheduler, client, slot2Service } = services(totalSlots, { genesisConcurrency: cap });
   // As the server does: an absent /props leaves the count unknown.
   if (totalSlots === undefined) scheduler.setTotalSlotsProbe(async () => {
     const props = await client.fetchProps();
@@ -88,18 +91,18 @@ it.each([
   let active = 0;
   let peak = 0;
   let started = 0;
-  mock.genesis.entities = async (user) => {
+  mock.genesis.map = async (user) => {
     started++;
     peak = Math.max(peak, ++active);
     // The first batch is slow: with a spare worker, the rest must not wait for it.
     if (sectionOf(user) === 'a' && workers > 1) await until(() => started === names.length);
     else await Bun.sleep(5);
     active--;
-    return 'NONE';
+    return mapReply([]);
   };
   await slot2Service.seedArchiveEntities(dir);
   expect(peak).toBe(workers);
-  const used = new Set(entityRequests().map((r) => r.slotId));
+  const used = new Set(mapRequests().map((r) => r.slotId));
   expect(used).toEqual(new Set(totalSlots === undefined ? [null] : Array.from({ length: workers }, (_, i) => i)));
   expect(scheduler.maxConcurrentActive).toBe(2);
 });
@@ -109,11 +112,11 @@ it.each(['error', 'abort'])('restores the concurrency limit after an %s', async 
   const { scheduler, slot2Service } = services(4);
   const controller = new AbortController();
   const limits: number[] = [];
-  mock.genesis.entities = async () => {
+  mock.genesis.map = async () => {
     limits.push(scheduler.maxConcurrentActive);
-    if (kind === 'error') return 'not an entity file';
+    if (kind === 'error') return 'not json';
     controller.abort();
-    return 'NONE';
+    return mapReply([]);
   };
   const seeded: string[] = [];
   await expect(slot2Service.seedArchiveEntities(dir, { signal: controller.signal, onSectionSeeded: (s) => seeded.push(s) })).rejects.toThrow();
@@ -124,61 +127,44 @@ it.each(['error', 'abort'])('restores the concurrency limit after an %s', async 
   if (kind === 'error') expect(seeded).toEqual([]);
 });
 
-it('merges a shared slug in batch order, marks only merged sections, and resumes the rest', async () => {
+it('keeps document order whatever order replies arrive in, and re-maps only unfinished sections', async () => {
   const dir = repo(['a', 'b', 'c']);
   const { slot2Service } = services(3);
   let answered = 0;
-  const reply = (name: string) => entityBlock('mara', 'character', `From ${name}.`);
-  mock.genesis.entities = async (user) => {
+  const reply = (name: string) => mapReply([[['mara'], `From ${name}.`]]);
+  mock.genesis.map = async (user) => {
     const name = sectionOf(user);
-    // Replies arrive c, b, a; b never yields an entity file.
+    // Replies arrive c, b, a; b never yields JSON.
     await until(() => answered >= { c: 0, b: 1, a: 2 }[name as 'a' | 'b' | 'c']);
     setTimeout(() => answered++, 20);
-    return name === 'b' ? 'not an entity file' : reply(name);
+    return name === 'b' ? 'not json' : reply(name);
   };
-  const seeded: string[] = [];
-  await expect(slot2Service.seedArchiveEntities(dir, { onSectionSeeded: (s) => {
-    expect(file(dir, 'entities/mara.md')).toContain(`From ${path.basename(s, '.md')}.`);
-    seeded.push(s);
-  } })).rejects.toThrow('no entity files for archives/b/b.md');
-  expect(seeded).toEqual(['archives/b/a.md', 'archives/b/c.md']);
+  const mapped: Record<string, import('@story-harness/shared').MapChunkOutput> = {};
+  await expect(slot2Service.seedArchiveEntities(dir, { onSectionSeeded: (s, ir) => { mapped[s] = ir; } }))
+    .rejects.toThrow('genesis_map returned invalid JSON');
+  expect(Object.keys(mapped).sort()).toEqual(['archives/b/a.md', 'archives/b/c.md']);
+  expect(fs.existsSync(path.join(dir, 'entities', 'mara.md'))).toBe(false);
 
   const again: string[] = [];
-  mock.genesis.entities = (user) => { again.push(sectionOf(user)); return reply(sectionOf(user)); };
-  await slot2Service.seedArchiveEntities(dir, { done: seeded });
+  mock.genesis.map = (user) => { again.push(sectionOf(user)); return reply(sectionOf(user)); };
+  await slot2Service.seedArchiveEntities(dir, { mapped });
   expect(again).toEqual(['b']);
-  expect(file(dir, 'entities/mara.md')).toContain('## Invariants\n- From a.\n- From c.\n- From b.\n## Epoch: main');
+  expect(file(dir, 'entities/mara.md')).toContain('## Invariants\n- From a.\n- From b.\n- From c.\n## Epoch: main');
 });
 
-it('after a step pause, adds later facts to an earlier entity without rewriting the rest of it', async () => {
+it('after a step pause, leaves a hand-written entity as written', async () => {
   const dir = repo(['a', 'c']);
   const stateDir = tempDir();
   const { client, scheduler, slot2Service } = services(undefined);
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service, stateDir });
-  mock.genesis.entities = () => entityBlock('mara', 'character', 'Before the pause.');
   mock.enqueueChat(2, { content: '# Author Intent\n\nMara waits.' });
   await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', ingestMaxSteps: 1 })).rejects.toThrow('maxSteps (1)');
 
   const mara = path.join(dir, 'entities', 'mara.md');
-  writeTextNormalized(mara, `${readTextNormalized(mara)}\n## Epoch: later\n### Stage\n- Hand-written later.\n`);
-  mock.genesis.entities = () => `=== FILE: entities/mara.md ===
-## Invariants
-- before the PAUSE.
-- After the pause.
-- N/A
-## Epoch: main
-### Showrunner
-  - Indented secret.
-### Stage
-- mara stands watch in a weathered coat.
-- Now soaked.`;
+  const hand = '---\nkind: character\n---\n## Invariants\n- Hand-written.\n## Epoch: main\n### Stage\n- Waiting.\n';
+  writeTextNormalized(mara, hand);
   await sessionZero.igniteStory(dir, { premise: 'A watch.', ingestAction: 'continue' });
-  const text = readTextNormalized(mara);
-  expect(text).toContain('## Invariants\n- Before the pause.\n- After the pause.\n## Epoch: main');
-  expect(text).toContain('- mara hides a letter.\n- Indented secret.\n### Stage');
-  expect(text).toContain('- mara stands watch in a weathered coat.\n- Now soaked.');
-  expect(text).toContain('## Epoch: later\n### Stage\n- Hand-written later.');
-  expect(text).toContain('source: "[[archives/b/a.md]]"');
+  expect(readTextNormalized(mara)).toBe(hand);
 });
 
 it('re-renders desk_stage.md when a repair adds Invariants but not their pointer', async () => {

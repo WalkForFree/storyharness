@@ -7,7 +7,7 @@ import { initStoryRepo, runGit, readRepoId } from '../../../packages/repo/src/in
 import { createHarnessServer } from '../../harness/src/server';
 import { FreehandEngine } from '../../harness/src/freehandEngine';
 import { loadModelProfile } from '../../harness/src/profile';
-import { entityBlock, startMockCycleServer, type MockCycleServer } from '../../harness/tests/mockCycleServer';
+import { entityBlock, mapReply, startMockCycleServer, type MockCycleServer } from '../../harness/tests/mockCycleServer';
 
 const servers: ReturnType<typeof createHarnessServer>[] = [];
 const dirs: string[] = [];
@@ -169,7 +169,7 @@ it('maps a genesis Slot 2 max-step failure to a recoverable SSE error and preser
     modelProfile: { ...profile, safety: { ...profile.safety, safety_max_steps: 1 } },
   });
   servers.push(server);
-  mock.genesis.entities = () => entityBlock('partial', 'character', 'Written before the fuse.');
+  mock.genesis.map = () => mapReply([[['partial'], 'Written before the fuse.']]);
   const bibleText = ['# Canon', '## Cast', ...Array.from({ length: 400 }, (_, i) => `cast fact ${i}`), '## Setting', ...Array.from({ length: 400 }, (_, i) => `setting fact ${i}`)].join('\n') + '\n';
   const response = await fetch(new URL('/api/stories?stream=1&keep=1', server.url), {
     method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream' },
@@ -187,7 +187,7 @@ it('maps a genesis Slot 2 max-step failure to a recoverable SSE error and preser
   expect(JSON.parse(fs.readFileSync(metadataPath, 'utf8'))).toMatchObject({ lastPhase: 'ingesting_canon', lastCode: 'SLOT2_MAX_STEPS', stepsUsed: 1, ingestCompleted: false });
   const listed = await fetch(new URL('/api/stories', server.url)).then((r) => r.json()) as { summaries: Array<Record<string, unknown>> };
   expect(listed.summaries[0]).toMatchObject({ lastCode: 'SLOT2_MAX_STEPS', ingestCompleted: false });
-  mock.genesis.entities = () => entityBlock('partial', 'character', 'Preserved by the HTTP path.');
+  mock.genesis.map = () => mapReply([[['partial'], 'Preserved by the HTTP path.']]);
   const nonStream = await fetch(new URL('/api/stories', server.url), {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ id: 'slot2_limit_http', premise: 'A paused canon story.', seedArchive: { sourceName: 'story_bible', type: 'md', bibleText } }),

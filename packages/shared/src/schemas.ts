@@ -127,6 +127,7 @@ export const EntityFrontmatterSchema = z
     /** Backlink to the authoritative archive section, e.g. "[[archives/bible/sections/cast.md]]". */
     source: z.string().optional(),
   })
+  .passthrough()
   .superRefine((val, ctx) => {
     if (!val.merged_into && !val.kind) {
       ctx.addIssue({
@@ -376,3 +377,36 @@ export const StoryResultSchema = z.object({
   warnings: z.array(z.string()).default([]),
 });
 export type StoryResult = z.infer<typeof StoryResultSchema>;
+
+/** Optional per-story hints for the Genesis compiler; anything omitted is derived from the work. */
+export const GenesisTaxonomyConfigSchema = z.object({
+  entity_kinds: z.array(z.string().trim().min(1)).optional(),
+  t0_override: z.string().trim().min(1).optional(),
+  epistemic_notes: z.string().optional(),
+  time_notes: z.string().optional(),
+});
+export type GenesisTaxonomyConfig = z.infer<typeof GenesisTaxonomyConfigSchema>;
+
+/** Genesis Pass 1: how to read this particular work. */
+export const WorkReadingBriefSchema = z.object({
+  /** Where <= T0 ends and > T0 begins. */
+  t0_anchor: z.string().min(1),
+  entity_kinds: z.array(z.string()).default([]),
+  time_scheme: z.string().default(''),
+  epistemic_cues: z.string().default(''),
+  seed_entities: z
+    .array(z.object({ slug: z.string().min(1), kind: z.string().default(''), aliases: z.array(z.string()).optional() }))
+    .default([]),
+});
+export type WorkReadingBrief = z.infer<typeof WorkReadingBriefSchema>;
+
+export const CLAIM_TAGS = ['CANON', 'SECRET', 'FUTURE', 'BELIEF', 'OVERRIDE', 'IDEA', 'CRAFT'] as const;
+export type ClaimTag = (typeof CLAIM_TAGS)[number];
+
+/** Genesis Pass 2 output for one archive chunk. Kept flat so it compiles to a safe GBNF grammar. */
+export const MapChunkOutputSchema = z.object({
+  summary: z.string(),
+  claims: z.array(z.object({ entities: z.array(z.string()), claim: z.string(), tag: z.enum(CLAIM_TAGS) })),
+});
+export type MapChunkOutput = z.infer<typeof MapChunkOutputSchema>;
+export type MapClaim = MapChunkOutput['claims'][number];

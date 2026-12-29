@@ -9,15 +9,27 @@ import { z } from 'zod';
 import type { LlamaClient, SlotScheduler } from '@story-harness/llm';
 import {
   countTokens,
+  DESK_BUDGETS,
   loadDebts,
   loadEntities,
   parseEntityMarkdown,
   parseFrontmatter,
   readTextNormalized,
+  resolvePointerTarget,
   writeTextNormalized,
   type ParsedEntity,
 } from '@story-harness/repo';
-import { DebtEntrySchema, type DebtEntry } from '@story-harness/shared';
+import {
+  CLAIM_TAGS,
+  DebtEntrySchema,
+  MapChunkOutputSchema,
+  WorkReadingBriefSchema,
+  type DebtEntry,
+  type GenesisTaxonomyConfig,
+  type MapChunkOutput,
+  type MapClaim,
+  type WorkReadingBrief,
+} from '@story-harness/shared';
 import { loadPrompt } from './prompts.ts';
 
 export const GENESIS_UNIT_ID = 'unit_00';
@@ -30,6 +42,13 @@ export interface GenesisCallContext {
   storyId?: string;
   /** Physical slot for a parallel worker, or null to send no id_slot. Unset: the assistant slot. */
   slot?: number | null;
+  /** Desk limits Genesis packs within; the DESK_BUDGETS defaults apply when unset. */
+  deskBudgets?: { showrunner: number; stage: number };
+}
+
+interface CallOptions {
+  temperature?: number;
+  maxTokens?: number;
 }
 
 async function call(
@@ -37,7 +56,8 @@ async function call(
   phase: string,
   system: string,
   user: string,
-  responseFormat?: Record<string, unknown>
+  responseFormat?: Record<string, unknown>,
+  options: CallOptions = {}
 ): Promise<string> {
   const lane = ctx.slot === undefined ? { role: 'assistant' as const }
     : ctx.slot === null ? { unpinned: true as const }
@@ -47,7 +67,8 @@ async function call(
     (signal, physicalSlotId) => ctx.client.chatCompletions({
       ...(physicalSlotId >= 0 ? { id_slot: physicalSlotId } : {}),
       cache_prompt: true,
-      temperature: 0.2,
+      temperature: options.temperature ?? 0.2,
+      ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
       chat_template_kwargs: { enable_thinking: false },
       ...(responseFormat ? { response_format: responseFormat } : {}),
       messages: [{ role: 'system', content: system }, { role: 'user', content: user }],
@@ -65,12 +86,13 @@ async function callJson<T>(
   user: string,
   name: string,
   jsonSchema: Record<string, unknown>,
-  parse: (value: unknown) => T
+  parse: (value: unknown) => T,
+  options: CallOptions = {}
 ): Promise<T> {
   const format = { type: 'json_schema', json_schema: { name, strict: true, schema: jsonSchema } };
   let problem = '';
   for (let attempt = 0; attempt < 2; attempt++) {
-    const content = await call(ctx, phase, system, problem ? `${user}\n\nYour last reply was rejected: ${problem}` : user, format);
+    const content = await call(ctx, phase, system, problem ? `${user}\n\nYour last reply was rejected: ${problem}` : user, format, options);
     try {
       const fenced = content.trim().match(/```(?:json)?\s*\n?([\s\S]*?)\n?```/i);
       return parse(JSON.parse(fenced ? fenced[1]! : content.trim()));
@@ -187,6 +209,7 @@ export interface SeededEntity {
   kind: string;
   status: string;
   source?: string;
+  aliases?: string[];
   /** Opening epoch when the section names one; `main` otherwise. */
   epoch?: string;
   invariants: string[];
@@ -289,7 +312,12 @@ function parseEntityBlocks(reply: string, sources: string[]): SeededEntity[] {
 
 function renderEntity(entity: SeededEntity): string {
   const frontmatter = YAML.stringify(
-    { kind: entity.kind, status: entity.status, ...(entity.source ? { source: entity.source } : {}) },
+    {
+      kind: entity.kind,
+      status: entity.status,
+      ...(entity.aliases?.length ? { aliases: entity.aliases } : {}),
+      ...(entity.source ? { source: entity.source } : {}),
+    },
     { lineWidth: 0 }
   ).trimEnd();
   return [
@@ -302,31 +330,13 @@ function renderEntity(entity: SeededEntity): string {
   ].join('\n');
 }
 
-export const GENESIS_BATCH_TOKENS = 1800;
-
-/** Packs sections in the given order up to `target` tokens. A section is never split; a larger one goes alone. */
-export function packSections(repoDir: string, paths: string[], target = GENESIS_BATCH_TOKENS): string[][] {
-  const batches: string[][] = [];
-  let size = 0;
-  for (const file of paths) {
-    const tokens = countTokens(readTextNormalized(path.join(repoDir, file)).trim());
-    if (batches.length === 0 || size + tokens > target) {
-      batches.push([]);
-      size = 0;
-    }
-    batches.at(-1)!.push(file);
-    size += tokens;
-  }
-  return batches;
-}
-
 export function entitySlugs(repoDir: string): string[] {
   const dir = path.join(repoDir, 'entities');
   if (!fs.existsSync(dir)) return [];
   return fs.readdirSync(dir).filter((n) => /\.md$/i.test(n) && n.toLowerCase() !== 'index.md').map((n) => n.replace(/\.md$/i, ''));
 }
 
-/** One request over preloaded files. Reads only: the caller merges the result with mergeEntities(). */
+/** Zero-archive seeding: one request over preloaded files. Reads only: the caller merges with mergeEntities(). */
 export async function extractEntities(
   ctx: GenesisCallContext,
   repoDir: string,
@@ -470,19 +480,525 @@ export async function seedEntitiesFromFile(
   mergeEntities(repoDir, await extractEntities(ctx, repoDir, [relPath], options), mergeable);
 }
 
-/** Sections an interrupted run already turned into entities. */
-export function citedSources(repoDir: string): Set<string> {
-  const entityDir = path.join(repoDir, 'entities');
-  const cited = new Set<string>();
-  if (!fs.existsSync(entityDir)) return cited;
-  for (const name of fs.readdirSync(entityDir).filter((n) => /\.md$/i.test(n))) {
-    try {
-      const data = parseFrontmatter(readTextNormalized(path.join(entityDir, name))).data as { source?: unknown } | undefined;
-      const link = typeof data?.source === 'string' ? data.source.match(/^\[\[(.+)\]\]$/)?.[1] : undefined;
-      if (link) cited.add(link);
-    } catch { /* the linter reports malformed frontmatter */ }
+// ---------------------------------------------------------------------------
+// Compiler Pass 1: Work Reading Brief
+// ---------------------------------------------------------------------------
+
+const BRIEF_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    t0_anchor: { type: 'string' },
+    entity_kinds: stringArray,
+    time_scheme: { type: 'string' },
+    epistemic_cues: { type: 'string' },
+    seed_entities: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { slug: { type: 'string' }, kind: { type: 'string' }, aliases: stringArray },
+        required: ['slug', 'kind'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['t0_anchor', 'entity_kinds', 'time_scheme', 'epistemic_cues', 'seed_entities'],
+  additionalProperties: false,
+};
+
+export function taxonomyBlock(taxonomy?: GenesisTaxonomyConfig): string {
+  if (!taxonomy) return '';
+  const lines = [
+    taxonomy.entity_kinds?.length ? `entity_kinds: ${taxonomy.entity_kinds.join(', ')}` : '',
+    taxonomy.t0_override ? `t0_override: ${taxonomy.t0_override}` : '',
+    taxonomy.epistemic_notes ? `epistemic_notes: ${taxonomy.epistemic_notes}` : '',
+    taxonomy.time_notes ? `time_notes: ${taxonomy.time_notes}` : '',
+  ].filter(Boolean);
+  return lines.length > 0 ? ['User taxonomy (overrides your own reading):', ...lines].join('\n') : '';
+}
+
+/** User config wins over the model's reading, whatever the model returned. */
+function applyTaxonomy(brief: WorkReadingBrief, taxonomy?: GenesisTaxonomyConfig): WorkReadingBrief {
+  const join = (...parts: Array<string | undefined>) => parts.filter(Boolean).join(' ');
+  return {
+    ...brief,
+    t0_anchor: taxonomy?.t0_override ?? brief.t0_anchor,
+    entity_kinds: taxonomy?.entity_kinds?.length ? taxonomy.entity_kinds : brief.entity_kinds,
+    time_scheme: join(brief.time_scheme, taxonomy?.time_notes),
+    epistemic_cues: join(brief.epistemic_cues, taxonomy?.epistemic_notes),
+  };
+}
+
+export async function seedWorkBrief(
+  ctx: GenesisCallContext,
+  user: string,
+  taxonomy?: GenesisTaxonomyConfig
+): Promise<WorkReadingBrief> {
+  const brief = await callJson(ctx, 'genesis_brief', loadPrompt('genesis_brief', ctx.promptsDir), user, 'genesis_brief', BRIEF_JSON_SCHEMA,
+    (value) => WorkReadingBriefSchema.parse(value), { maxTokens: 2048 });
+  return applyTaxonomy(brief, taxonomy);
+}
+
+export function emptyBrief(t0Anchor = ''): WorkReadingBrief {
+  return { t0_anchor: t0Anchor, entity_kinds: [], time_scheme: '', epistemic_cues: '', seed_entities: [] };
+}
+
+// ---------------------------------------------------------------------------
+// Compiler Pass 2: sub-chunked map
+// ---------------------------------------------------------------------------
+
+export const MAP_CHUNK_TOKENS = 850;
+const MAP_MAX_TOKENS = 4096;
+
+const MAP_JSON_SCHEMA = {
+  type: 'object',
+  properties: {
+    summary: { type: 'string' },
+    claims: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: { entities: stringArray, claim: { type: 'string' }, tag: { type: 'string', enum: CLAIM_TAGS } },
+        required: ['entities', 'claim', 'tag'],
+        additionalProperties: false,
+      },
+    },
+  },
+  required: ['summary', 'claims'],
+  additionalProperties: false,
+};
+
+/** Cuts one oversized block at lines, then sentences, then characters. */
+function splitBlock(text: string, max: number): string[] {
+  if (countTokens(text) <= max) return [text];
+  for (const [pattern, glue] of [[/\n/, '\n'], [/(?<=[.!?。！？])\s+/, ' ']] as const) {
+    const parts = text.split(pattern);
+    if (parts.length < 2) continue;
+    const out: string[] = [];
+    let current = '';
+    for (const part of parts.flatMap((p) => splitBlock(p, max))) {
+      const next = current ? `${current}${glue}${part}` : part;
+      if (current && countTokens(next) > max) {
+        out.push(current);
+        current = part;
+      } else current = next;
+    }
+    return current ? [...out, current] : out;
   }
-  return cited;
+  const size = max * 2;
+  return Array.from({ length: Math.ceil(text.length / size) }, (_, i) => text.slice(i * size, (i + 1) * size));
+}
+
+/**
+ * Splits a section in memory on paragraph boundaries. Every continuation chunk repeats the
+ * headings in force, so a later-phase passage never loses the heading that says it is later.
+ */
+export function splitIntoChunks(text: string, max = MAP_CHUNK_TOKENS): string[] {
+  if (countTokens(text) <= max) return [text];
+  const headings: Array<{ level: number; line: string }> = [];
+  const blocks: Array<{ text: string; context: string[] }> = [];
+  for (const paragraph of text.split(/\n\s*\n|\n(?=#{1,6}\s)/)) {
+    if (!paragraph.trim()) continue;
+    const context = headings.map((h) => h.line);
+    const own = paragraph.match(/^\s*(#{1,6})\s/)?.[1]?.length;
+    for (const [i, part] of splitBlock(paragraph, max).entries()) {
+      blocks.push({ text: part, context: i === 0 ? context.filter((_, j) => !own || headings[j]!.level < own) : headings.map((h) => h.line) });
+      for (const line of part.split('\n')) {
+        const level = line.match(/^(#{1,6})\s/)?.[1]?.length;
+        if (!level) continue;
+        while (headings.length > 0 && headings.at(-1)!.level >= level) headings.pop();
+        headings.push({ level, line });
+      }
+    }
+  }
+  const chunks: string[] = [];
+  let current: string[] = [];
+  for (const block of blocks) {
+    if (current.length > 0 && countTokens([...current, block.text].join('\n\n')) > max) {
+      chunks.push(current.join('\n\n'));
+      current = [];
+    }
+    if (current.length === 0 && block.context.length > 0) current.push(block.context.join('\n'));
+    current.push(block.text);
+  }
+  if (current.length > 0) chunks.push(current.join('\n\n'));
+  return chunks;
+}
+
+const oneLine = (text: string) => stripLinks(text).replace(/\s+/g, ' ').trim().replace(/^(?:#+|[-*+])\s+/, '');
+
+/** Maps one on-disk section; its chunks' summaries and claims are merged back under its path. */
+export async function mapSection(
+  ctx: GenesisCallContext,
+  repoDir: string,
+  section: ArchiveSection,
+  premise: string,
+  brief: WorkReadingBrief
+): Promise<MapChunkOutput> {
+  const chunks = splitIntoChunks(readTextNormalized(path.join(repoDir, section.path)).trim());
+  const system = loadPrompt('genesis_map', ctx.promptsDir);
+  const summaries: string[] = [];
+  const claims: MapClaim[] = [];
+  for (const [i, chunk] of chunks.entries()) {
+    // Shared context first, so parallel calls can reuse the slot's prefix cache.
+    const user = [
+      `Premise:\n${premise.trim() || '(none)'}`,
+      '',
+      `WorkReadingBrief:\n${JSON.stringify(brief)}`,
+      '',
+      `SOURCE: ${section.path} — ${section.heading}${chunks.length > 1 ? ` (chunk ${i + 1} of ${chunks.length})` : ''}`,
+      chunk,
+    ].join('\n');
+    const result = await callJson(ctx, 'genesis_map', system, user, 'genesis_map', MAP_JSON_SCHEMA,
+      (value) => MapChunkOutputSchema.parse(value), { temperature: 0.15, maxTokens: MAP_MAX_TOKENS });
+    summaries.push(oneLine(result.summary));
+    claims.push(...result.claims.map((c) => ({ ...c, claim: oneLine(c.claim) })).filter((c) => c.claim));
+  }
+  return { summary: summaries.filter(Boolean).join('; '), claims };
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic routing: firewalls and slug normalization
+// ---------------------------------------------------------------------------
+
+export interface EntityBucket {
+  slug: string;
+  kind: string;
+  aliases: string[];
+  /** CANON and OVERRIDE: the only claims the Invariants/Stage reduce ever sees. */
+  open: MapClaim[];
+  /** SECRET, BELIEF and FUTURE: reach ### Showrunner only. */
+  withheld: MapClaim[];
+  /** Claim count per source section. */
+  sources: Map<string, number>;
+}
+
+export interface RoutedClaims {
+  buckets: Map<string, EntityBucket>;
+  craft: string[];
+  future: string[];
+  sectionSlugs: Map<string, string[]>;
+  /** Phase markers such as "[P7]" that only post-T0 claims carry. */
+  futureMarkers: string[];
+}
+
+/** Articles and plurals do not make a different entity. */
+export function slugKey(slug: string): string {
+  const bare = slug.replace(/^(?:the|a|an)_(?=.)/, '');
+  return bare.length > 3 && /[^s]s$/.test(bare) ? bare.slice(0, -1) : bare;
+}
+
+const phaseMarkers = (text: string) => text.match(/\[[^\[\]]{0,12}\d[^\[\]]{0,12}\]/g) ?? [];
+
+export function routeClaims(
+  mapped: Array<[string, MapChunkOutput]>,
+  brief: WorkReadingBrief,
+  existingSlugs: string[] = []
+): RoutedClaims {
+  const exact = new Map<string, string>();
+  const byKey = new Map<string, string>();
+  const known = (name: string, slug: string) => {
+    if (!exact.has(name)) exact.set(name, slug);
+    if (!byKey.has(slugKey(name))) byKey.set(slugKey(name), slug);
+  };
+  const seeds = new Map<string, WorkReadingBrief['seed_entities'][number]>();
+  for (const seed of brief.seed_entities) {
+    const slug = toSlug(seed.slug);
+    if (!slug || slug === 'index') continue;
+    seeds.set(slug, seed);
+    known(slug, slug);
+  }
+  for (const [slug, seed] of seeds) for (const alias of seed.aliases ?? []) if (toSlug(alias)) known(toSlug(alias), slug);
+  for (const slug of existingSlugs) known(slug, slug);
+
+  // New entities take the shortest article-less spelling seen anywhere.
+  const fresh = new Map<string, string>();
+  for (const [, ir] of mapped) {
+    for (const name of ir.claims.flatMap((c) => c.entities).map(toSlug)) {
+      if (!name || name === 'index' || exact.has(name) || byKey.has(slugKey(name))) continue;
+      const bare = name.replace(/^(?:the|a|an)_(?=.)/, '');
+      const best = fresh.get(slugKey(name));
+      if (!best || bare.length < best.length) fresh.set(slugKey(name), bare);
+    }
+  }
+  const canonical = (raw: string) => {
+    const name = toSlug(raw);
+    if (!name || name === 'index') return '';
+    return exact.get(name) ?? byKey.get(slugKey(name)) ?? fresh.get(slugKey(name)) ?? name;
+  };
+
+  const buckets = new Map<string, EntityBucket>();
+  const bucket = (slug: string) => {
+    let found = buckets.get(slug);
+    if (!found) {
+      const seed = seeds.get(slug);
+      found = {
+        slug,
+        kind: seed?.kind.trim() || (slug === 'world' ? 'setting' : ''),
+        aliases: seed?.aliases ?? [],
+        open: [],
+        withheld: [],
+        sources: new Map(),
+      };
+      buckets.set(slug, found);
+    }
+    return found;
+  };
+
+  const craft: string[] = [];
+  const future: string[] = [];
+  const openMarkers = new Set<string>();
+  const laterMarkers = new Set<string>();
+  const sectionSlugs = new Map<string, string[]>();
+  for (const [source, ir] of mapped) {
+    const touched = new Set<string>();
+    for (const claim of ir.claims) {
+      // Unconfirmed ideas stay in archives/ and nowhere else.
+      if (claim.tag === 'IDEA') continue;
+      if (claim.tag === 'CRAFT') {
+        craft.push(claim.claim);
+        continue;
+      }
+      if (claim.tag === 'FUTURE') future.push(claim.claim);
+      if (claim.tag === 'FUTURE') phaseMarkers(claim.claim).forEach((m) => laterMarkers.add(m));
+      if (claim.tag === 'CANON') phaseMarkers(claim.claim).forEach((m) => openMarkers.add(m));
+
+      let targets = [...new Set(claim.entities.map(canonical).filter(Boolean))];
+      // A belief is only its believer's (listed first), never a fact about the world.
+      if (claim.tag === 'BELIEF') targets = targets.filter((slug) => slug !== 'world').slice(0, 1);
+      // A rule with no named owner belongs to the world; a post-T0 event without one is roadmap only.
+      else if (targets.length === 0 && claim.tag !== 'FUTURE') targets = [canonical('world')];
+      for (const slug of targets) {
+        const entry = bucket(slug);
+        (claim.tag === 'CANON' || claim.tag === 'OVERRIDE' ? entry.open : entry.withheld).push(claim);
+        entry.sources.set(source, (entry.sources.get(source) ?? 0) + 1);
+        touched.add(slug);
+      }
+    }
+    sectionSlugs.set(source, [...touched].sort());
+  }
+  return { buckets, craft, future, sectionSlugs, futureMarkers: [...laterMarkers].filter((m) => !openMarkers.has(m)) };
+}
+
+// ---------------------------------------------------------------------------
+// Compiler Pass 3: per-entity reduce
+// ---------------------------------------------------------------------------
+
+export const REDUCE_BATCH_TOKENS = 2500;
+
+const reduceSchema = (keys: string[], extra: Record<string, unknown> = {}) => ({
+  type: 'object',
+  properties: { ...extra, ...Object.fromEntries(keys.map((key) => [key, stringArray])) },
+  required: [...Object.keys(extra), ...keys],
+  additionalProperties: false,
+});
+const OPEN_JSON_SCHEMA = reduceSchema(['invariants', 'stage'], { kind: { type: 'string' } });
+const SHOWRUNNER_JSON_SCHEMA = reduceSchema(['showrunner']);
+const OpenSchema = z.object({ kind: z.string().default(''), invariants: z.array(z.string()), stage: z.array(z.string()) });
+const ShowrunnerSchema = z.object({ showrunner: z.array(z.string()) });
+
+const claimLine = (claim: MapClaim) => `- [${claim.tag}] ${claim.claim}`;
+const bullets = (entries: string[]) => cleanBullets(entries.map(oneLine).filter(Boolean).map((text) => `- ${text}`));
+
+function uniqueClaims(claims: MapClaim[]): MapClaim[] {
+  const seen = new Map<string, MapClaim>();
+  for (const claim of claims) {
+    const key = `${claim.tag}\n${bulletKey(claim.claim)}`;
+    if (!seen.has(key)) seen.set(key, claim);
+  }
+  return [...seen.values()];
+}
+
+/** Batches within the token target. Overrides join every batch, so none is applied to only part. */
+function claimBatches(claims: MapClaim[]): MapClaim[][] {
+  const overrides = claims.filter((c) => c.tag === 'OVERRIDE');
+  const base = countTokens(overrides.map(claimLine).join('\n'));
+  const batches: MapClaim[][] = [];
+  let size = 0;
+  for (const claim of claims.filter((c) => c.tag !== 'OVERRIDE')) {
+    const tokens = countTokens(claimLine(claim));
+    if (batches.length === 0 || (size + tokens > REDUCE_BATCH_TOKENS && batches.at(-1)!.length > overrides.length)) {
+      batches.push([...overrides]);
+      size = base;
+    }
+    batches.at(-1)!.push(claim);
+    size += tokens;
+  }
+  return batches.length > 0 ? batches : [overrides];
+}
+
+/** Reduces in batches until one request holds everything, or a round stops shrinking. */
+async function treeReduce<T>(
+  claims: MapClaim[],
+  run: (batch: MapClaim[]) => Promise<T>,
+  asClaims: (result: T) => MapClaim[],
+  concat: (results: T[]) => T
+): Promise<T> {
+  let pending = claims;
+  for (;;) {
+    const batches = claimBatches(pending);
+    if (batches.length === 1) return run(batches[0]!);
+    const results: T[] = [];
+    for (const batch of batches) results.push(await run(batch));
+    const next = uniqueClaims([...pending.filter((c) => c.tag === 'OVERRIDE'), ...results.flatMap(asClaims)]);
+    if (countTokens(next.map(claimLine).join('\n')) >= countTokens(pending.map(claimLine).join('\n'))) return concat(results);
+    pending = next;
+  }
+}
+
+/**
+ * One entity, two isolated requests: Invariants/Stage is written from open claims alone, so
+ * nothing secret, believed or later than T0 can reach it; Showrunner gets the rest.
+ */
+export async function reduceEntity(
+  ctx: GenesisCallContext,
+  bucket: EntityBucket,
+  premise: string,
+  brief: WorkReadingBrief,
+  futureMarkers: string[] = []
+): Promise<SeededEntity> {
+  const system = loadPrompt('genesis_reduce_entity', ctx.promptsDir);
+  const request = (sections: string, claims: MapClaim[]) => [
+    `User Premise (sovereign):\n${premise.trim() || '(none)'}`,
+    '',
+    `t0_anchor: ${brief.t0_anchor}`,
+    `entity_slug: ${bucket.slug}`,
+    `kind: ${bucket.kind || `(choose one: ${brief.entity_kinds.join(', ') || 'character, setting, faction, item, rule'})`}`,
+    `Sections: ${sections}`,
+    '',
+    'Claims:',
+    ...claims.map(claimLine),
+  ].join('\n');
+
+  const open = uniqueClaims(bucket.open);
+  const openResult = open.length === 0 ? { kind: '', invariants: [], stage: [] } : await treeReduce(
+    open,
+    (claims) => callJson(ctx, 'genesis_reduce_entity', system, request('Invariants, Stage', claims), 'genesis_reduce_open', OPEN_JSON_SCHEMA,
+      (value) => OpenSchema.parse(value), { maxTokens: 2048 }),
+    (r) => [
+      ...r.invariants.map((claim) => ({ entities: [bucket.slug], claim, tag: 'CANON' as const })),
+      ...r.stage.map((claim) => ({ entities: [bucket.slug], claim: `(state at T0) ${claim.replace(/^\(state at T0\)\s*/i, '')}`, tag: 'CANON' as const })),
+    ],
+    (all) => ({ kind: all[0]?.kind ?? '', invariants: all.flatMap((r) => r.invariants), stage: all.flatMap((r) => r.stage) })
+  );
+
+  const withheld = uniqueClaims(bucket.withheld);
+  const hidden = withheld.length === 0 ? { showrunner: [] } : await treeReduce(
+    withheld,
+    (claims) => callJson(ctx, 'genesis_reduce_entity', system, request('Showrunner', claims), 'genesis_reduce_showrunner', SHOWRUNNER_JSON_SCHEMA,
+      (value) => ShowrunnerSchema.parse(value), { maxTokens: 2048 }),
+    (r) => r.showrunner.map((claim) => ({ entities: [bucket.slug], claim, tag: 'SECRET' as const })),
+    (all) => ({ showrunner: all.flatMap((r) => r.showrunner) })
+  );
+
+  // Belt and braces: the open reply may not repeat a withheld claim or carry a later phase marker.
+  const barred = new Set(withheld.map((c) => bulletKey(c.claim)));
+  const safe = (entries: string[]) => bullets(entries)
+    .filter((item) => !barred.has(bulletKey(item)) && !futureMarkers.some((marker) => item.includes(marker)));
+  const invariants = safe(openResult.invariants);
+  const stage = safe(openResult.stage);
+  // A present entity needs an Invariants line for the stage desk to link.
+  if (invariants.length === 0 && stage.length > 0) invariants.push(stage.shift()!);
+
+  const [source] = [...bucket.sources].sort((a, b) => b[1] - a[1])[0] ?? [];
+  return {
+    slug: bucket.slug,
+    kind: bucket.kind || openResult.kind.trim() || 'character',
+    status: 'active',
+    aliases: bucket.aliases,
+    source: source && `[[${source}]]`,
+    invariants,
+    showrunner: bullets(hidden.showrunner),
+    stage,
+  };
+}
+
+/** What the compiler last wrote for an entity, so it may replace its own file but no one else's. */
+export interface WrittenEntity {
+  file: string;
+  /** Hash of the claims behind it; unchanged claims are not reduced again. */
+  claims: string;
+}
+
+const hash = (text: string) => Bun.hash(text).toString(36);
+export const claimsHash = (bucket: EntityBucket) => hash([...bucket.open, ...bucket.withheld].map(claimLine).join('\n'));
+const entityPath = (repoDir: string, slug: string) => path.join(repoDir, 'entities', `${slug}.md`);
+
+/** True unless the file holds hand-written or edited text, or is already built from these claims. */
+export function needsCompile(repoDir: string, bucket: EntityBucket, written: Record<string, WrittenEntity>): boolean {
+  const file = entityPath(repoDir, bucket.slug);
+  if (!fs.existsSync(file)) return true;
+  const last = written[bucket.slug];
+  return !!last && last.file === hash(readTextNormalized(file)) && last.claims !== claimsHash(bucket);
+}
+
+export function writeCompiledEntity(repoDir: string, entity: SeededEntity, claims: string): WrittenEntity {
+  const file = entityPath(repoDir, entity.slug);
+  writeTextNormalized(file, renderEntity(entity));
+  return { file: hash(readTextNormalized(file)), claims };
+}
+
+/**
+ * The claims as they stand, without a model call: what a paused run leaves on disk. The same
+ * firewall applies, and the next run replaces it with a reduced file.
+ */
+export function provisionalEntity(bucket: EntityBucket, futureMarkers: string[]): SeededEntity {
+  const [source] = [...bucket.sources].sort((a, b) => b[1] - a[1])[0] ?? [];
+  return {
+    slug: bucket.slug,
+    kind: bucket.kind || 'character',
+    status: 'active',
+    aliases: bucket.aliases,
+    source: source && `[[${source}]]`,
+    invariants: bullets(bucket.open.map((c) => c.claim)).filter((item) => !futureMarkers.some((m) => item.includes(m))),
+    showrunner: bullets(bucket.withheld.map((c) => c.claim)),
+    stage: [],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Compiler Pass 4: semantic archive INDEX.md
+// ---------------------------------------------------------------------------
+
+const INDEX_ENTRY = /^- \[(.+)\]\(\.\/([^)]+)\)(.*)$/;
+const SUMMARY_WORDS = 40;
+
+/** Adds each section's summary, entities and size to its INDEX.md entry. Safe to run again. */
+export function enrichArchiveIndexes(
+  repoDir: string,
+  mapped: Array<[string, MapChunkOutput]>,
+  sectionSlugs: Map<string, string[]>
+): void {
+  const irs = new Map(mapped);
+  for (const dir of listArchiveDirs(repoDir)) {
+    const indexFile = path.join(repoDir, dir, 'INDEX.md');
+    const sections = listArchiveSections(repoDir, dir);
+    if (sections.length === 0) continue;
+    const describe = (relPath: string, suffix: string) => {
+      const ir = irs.get(`${dir}/${relPath}`);
+      const base = suffix.split(' :: ')[0]!;
+      if (!ir) return suffix;
+      const size = /\btok\b/.test(base) ? '' : ` — ~${countTokens(readTextNormalized(path.join(repoDir, dir, relPath)))} tok`;
+      const words = ir.summary.replace(/[\[\]{}]/g, '').split(' ').filter(Boolean);
+      const summary = words.slice(0, SUMMARY_WORDS).join(' ');
+      const slugs = sectionSlugs.get(`${dir}/${relPath}`) ?? [];
+      return `${base}${size} :: ${summary}${slugs.length > 0 ? ` {${slugs.join(', ')}}` : ''}`;
+    };
+    const lines = fs.existsSync(indexFile) ? readTextNormalized(indexFile).replace(/\n+$/, '').split('\n') : ['# Archive INDEX'];
+    const listed = new Set<string>();
+    const next = lines.map((line) => {
+      const match = line.match(INDEX_ENTRY);
+      if (!match) return line;
+      listed.add(match[2]!);
+      return `- [${match[1]}](./${match[2]})${describe(match[2]!, match[3]!)}`;
+    });
+    if (listed.size === 0) {
+      next.push('', '## Section map', ...sections.map((s) => {
+        const rel = s.path.slice(dir.length + 1);
+        return `- [${s.heading}](./${rel})${describe(rel, '')}`;
+      }));
+    }
+    writeTextNormalized(indexFile, `${next.join('\n')}\n`);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -641,16 +1157,89 @@ export interface SeededDesks {
   offStage: string[];
 }
 
-/** One call assigns each entity a level of detail; both desk files are rendered here. */
-export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promise<SeededDesks> {
+const MAX_SHOWRUNNER_ARCHIVES = 2;
+
+/**
+ * Picks what fits each desk, in priority order, then renders both. Stage: lod0 (Invariants
+ * and Stage), then lod1 Invariants; an entity that no longer fits is demoted, never cut in half
+ * unseen. Showrunner: lod0, debts, lod1, then archive pointers while room remains.
+ */
+export function writeSeededDesks(
+  repoDir: string,
+  tiers: Required<DeskTiers>,
+  budgets: { showrunner: number; stage: number }
+): { lod0: string[]; lod1: string[] } {
+  const ctx = { repoDir, entities: loadEntities(repoDir).entities, debtMap: loadDebts(repoDir).debtMap };
+  const cost = (target: string) => {
+    const resolved = resolvePointerTarget(ctx, target);
+    return resolved.ok ? countTokens(`### [[${resolved.resolvedPointer}]]\n${resolved.content}\n\n`) : 0;
+  };
+  const linksOf = (desk: string) => [...desk.matchAll(/\[\[([^\]]+)\]\]/g)].map((m) => m[1]!);
+
+  const lod0: string[] = [];
+  const lod1: string[] = [];
+  let used = 0;
+  const stageCost = (slug: string, full: boolean) =>
+    linksOf(renderDesks(repoDir, { lod0: full ? [slug] : [], lod1: full ? [] : [slug] }).stage)
+      .filter((target) => target.startsWith(`entities/${slug}.md`))
+      .reduce((sum, target) => sum + cost(target), 0);
+  for (const [slug, wantsFull] of [...tiers.lod0.map((s) => [s, true] as const), ...tiers.lod1.map((s) => [s, false] as const)]) {
+    const full = wantsFull && used + stageCost(slug, true) <= budgets.stage;
+    const tokens = stageCost(slug, full);
+    // The opening scene always keeps at least one entity, however large.
+    if (used + tokens > budgets.stage && lod0.length + lod1.length > 0) {
+      console.warn(`[Genesis] ${slug} does not fit desk_stage.md (${budgets.stage} tok); left off stage.`);
+      continue;
+    }
+    const keepFull = full || (wantsFull && lod0.length + lod1.length === 0);
+    (keepFull ? lod0 : lod1).push(slug);
+    used += stageCost(slug, keepFull);
+  }
+
+  const desk = renderDesks(repoDir, { lod0: tiers.lod0, lod1: tiers.lod1, showrunnerArchives: tiers.showrunnerArchives });
+  const all = linksOf(desk.showrunner);
+  const ofTier = (slugs: string[]) => slugs.flatMap((slug) => all.filter((target) => target.startsWith(`entities/${slug}.md`)));
+  const priority = [
+    ...ofTier(tiers.lod0),
+    ...all.filter((target) => target.startsWith('debts.yaml#')),
+    ...ofTier(tiers.lod1),
+    ...all.filter((target) => target.startsWith('archives/')),
+  ];
+  const kept = new Set<string>();
+  let spent = 0;
+  for (const target of priority) {
+    const tokens = cost(target);
+    if (spent + tokens > budgets.showrunner) continue;
+    kept.add(target);
+    spent += tokens;
+  }
+  const showrunner = desk.showrunner.split('\n').filter((line) => {
+    const target = line.match(/\[\[([^\]]+)\]\]/)?.[1];
+    return !target || kept.has(target);
+  }).join('\n');
+
+  writeTextNormalized(path.join(repoDir, 'desk_showrunner.md'), showrunner);
+  writeTextNormalized(path.join(repoDir, 'desk_stage.md'), renderDesks(repoDir, { lod0, lod1 }).stage);
+  return { lod0, lod1 };
+}
+
+/**
+ * One call assigns each entity a level of detail; both desk files are rendered here.
+ * `compiled` names compiler-written entities, whose tiers are held to what their files contain.
+ */
+export async function seedDesks(ctx: GenesisCallContext, repoDir: string, compiled: string[] = []): Promise<SeededDesks> {
   const entities = [...loadEntities(repoDir).entities.values()].filter((e) => !e.isRedirect);
   const slugs = entities.map((e) => e.slug);
+  // Nothing open at T0 (only secrets or later arcs): there is nothing Slot 0 may see.
+  const hidden = new Set(entities
+    .filter((e) => compiled.includes(e.slug) && !hasRealContent(e.invariantsRaw) && !epochWith(e, 'Stage'))
+    .map((e) => e.slug));
+  const stageless = new Set(entities.filter((e) => compiled.includes(e.slug) && !epochWith(e, 'Stage')).map((e) => e.slug));
   let lod0: string[] = [];
   let lod1: string[] = [];
   let showrunnerArchives: string[] = [];
   if (entities.length > 0) {
-    const cast = entities.filter((e) => !isSettingKind(e.frontmatter.kind ?? '')).map((e) => e.slug);
-    // Section bodies only: Slot 1 always gets every INDEX.md, so none is ever pinned.
+    const cast = entities.filter((e) => !isSettingKind(e.frontmatter.kind ?? '') && !hidden.has(e.slug)).map((e) => e.slug);
     const archives = listAllArchiveSections(repoDir).map((section) => section.path);
     const user = [
       readTextNormalized(path.join(repoDir, 'entities', 'INDEX.md')).trim(),
@@ -660,7 +1249,7 @@ export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promi
     ].join('\n');
     const picked = await callJson(ctx, 'genesis_desks', loadPrompt('genesis_desks', ctx.promptsDir), user, 'genesis_desks', DESKS_JSON_SCHEMA, (value) => {
       const parsed = DesksSchema.parse(value);
-      const known = (list: string[]) => [...new Set(list.map(toSlug))].filter((s) => slugs.includes(s));
+      const known = (list: string[]) => [...new Set(list.map(toSlug))].filter((s) => slugs.includes(s) && !hidden.has(s));
       // Higher detail wins when a slug is listed in more than one tier.
       const full = known(parsed.lod0_full);
       const invariants = known(parsed.lod1_invariants).filter((s) => !full.includes(s));
@@ -671,18 +1260,19 @@ export async function seedDesks(ctx: GenesisCallContext, repoDir: string): Promi
       return {
         full,
         invariants,
-        archives: [...new Set(parsed.showrunner_archives.map((p) => p.trim().replace(/^\.\//, '')))].filter((p) => archives.includes(p)),
+        archives: [...new Set(parsed.showrunner_archives.map((p) => p.trim().replace(/^\.\//, '')))]
+          .filter((p) => archives.includes(p))
+          .slice(0, MAX_SHOWRUNNER_ARCHIVES),
       };
     });
-    lod0 = picked.full;
-    lod1 = picked.invariants;
+    lod0 = picked.full.filter((s) => !stageless.has(s));
+    lod1 = [...picked.invariants, ...picked.full.filter((s) => stageless.has(s))];
     showrunnerArchives = picked.archives;
   }
-  const desks = renderDesks(repoDir, { lod0, lod1, showrunnerArchives });
-  writeTextNormalized(path.join(repoDir, 'desk_showrunner.md'), desks.showrunner);
-  writeTextNormalized(path.join(repoDir, 'desk_stage.md'), desks.stage);
+  const budgets = ctx.deskBudgets ?? { showrunner: DESK_BUDGETS['desk_showrunner.md'], stage: DESK_BUDGETS['desk_stage.md'] };
+  const fitted = writeSeededDesks(repoDir, { lod0, lod1, showrunnerArchives }, budgets);
   // Omitted slugs count as index-only, so Slot 0 never sees them early.
-  return { lod0, lod1, offStage: slugs.filter((s) => !lod0.includes(s) && !lod1.includes(s)) };
+  return { ...fitted, offStage: slugs.filter((s) => !fitted.lod0.includes(s) && !fitted.lod1.includes(s)) };
 }
 
 // ---------------------------------------------------------------------------

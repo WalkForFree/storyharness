@@ -4,7 +4,7 @@ import YAML from 'yaml';
 import { z, ZodError } from 'zod';
 import { LlamaClient, LlamaError, runtimeContextLimit, Slot2LimitError, SlotScheduler, type LlamaTelemetryEvent } from '@story-harness/llm';
 import { expandDesk, listMarkdownFiles, loadDebts, loadEntities, loadUnits, readRepoId, readTextNormalized, runGit, writeTextNormalized } from '@story-harness/repo';
-import { deriveBudgetsFromProps, NarrativeProfileSchema, resolveThinkingBudget, TurnRequestSchema, type ContextProps, type DerivedContextBudgets, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
+import { deriveBudgetsFromProps, GenesisTaxonomyConfigSchema, NarrativeProfileSchema, resolveThinkingBudget, TurnRequestSchema, type ContextProps, type DerivedContextBudgets, type GenesisStep, type StoryRecoveryState, type StorySummary } from '@story-harness/shared';
 import { createBudgetSource } from './budgets.ts';
 import { CycleAEngine } from './cycleAEngine.ts';
 import { CycleBEngine } from './cycleBEngine.ts';
@@ -448,12 +448,14 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
         return response({ stories: ids, summaries });
       }
       if (url.pathname === '/api/stories' && req.method === 'POST') {
-        const body = await req.json() as { id?: string; premise?: string; pitch?: string; narrative_profile?: unknown; bibleText?: string; resume?: boolean; archivePaths?: string[]; biblePath?: string; seedArchive?: Parameters<SessionZeroService['igniteStory']>[1]['seedArchive']; ingestAction?: unknown; extraSteps?: unknown; readerTaste?: unknown; narrativeProfile?: unknown; onConflict?: unknown };
+        const body = await req.json() as { id?: string; premise?: string; pitch?: string; narrative_profile?: unknown; bibleText?: string; resume?: boolean; archivePaths?: string[]; biblePath?: string; seedArchive?: Parameters<SessionZeroService['igniteStory']>[1]['seedArchive']; ingestAction?: unknown; extraSteps?: unknown; readerTaste?: unknown; narrativeProfile?: unknown; onConflict?: unknown; genesisTaxonomy?: unknown };
         if (body.readerTaste !== undefined && typeof body.readerTaste !== 'string') return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'readerTaste must be a string.' }), 400);
         if (body.ingestAction !== undefined && body.ingestAction !== 'continue' && body.ingestAction !== 'skip') return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'ingestAction must be continue or skip.' }), 400);
         if (body.extraSteps !== undefined && (typeof body.extraSteps !== 'number' || !Number.isFinite(body.extraSteps) || !Number.isInteger(body.extraSteps) || body.extraSteps <= 0)) return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'extraSteps must be a finite positive integer.' }), 400);
         if (body.onConflict !== undefined && body.onConflict !== 'replace') return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'onConflict must be replace.' }), 400);
         if (body.onConflict === 'replace' && body.resume === true) return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'onConflict cannot be combined with resume.' }), 400);
+        const taxonomyInput = body.genesisTaxonomy === undefined ? undefined : GenesisTaxonomyConfigSchema.safeParse(body.genesisTaxonomy);
+        if (taxonomyInput && !taxonomyInput.success) return response(errorBody({ status: 400, code: 'VALIDATION_ERROR', message: 'genesisTaxonomy accepts entity_kinds (strings), t0_override, epistemic_notes and time_notes.' }), 400);
         const ingestAction = body.ingestAction as 'continue' | 'skip' | undefined;
         const extraSteps = ingestAction === 'continue' ? Math.max(5, Math.min(100, typeof body.extraSteps === 'number' ? body.extraSteps : 25)) : undefined;
         const ingestMaxSteps = extraSteps === undefined ? undefined : modelProfile.safety.safety_max_steps + extraSteps;
@@ -510,7 +512,7 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
         const submittedBibleText = body.bibleText ?? (seedArchive?.type === 'md' ? seedArchive.bibleText : undefined);
         const submittedBiblePath = body.biblePath ?? (seedArchive?.type === 'md' ? seedArchive.sourcePathOrUrl : undefined);
         if (submittedBibleText && !resume) writeTextNormalized(bibleTempPath, submittedBibleText);
-        saved = { ...saved, premise, narrative_profile: profile ?? saved.narrative_profile, ...(readerTaste !== undefined ? { readerTaste } : {}), ...(body.archivePaths ? { archivePaths: body.archivePaths } : {}), ...(submittedBiblePath ? { biblePath: submittedBiblePath } : {}), ...(submittedBibleText ? { bibleTempPath } : {}), ...(ingestAction === 'skip' || (seedArchive && saved.ingestCompleted !== true) ? { ingestCompleted: false } : {}), updatedAt: new Date().toISOString() };
+        saved = { ...saved, premise, narrative_profile: profile ?? saved.narrative_profile, ...(taxonomyInput?.data ? { genesisTaxonomy: taxonomyInput.data } : {}), ...(readerTaste !== undefined ? { readerTaste } : {}), ...(body.archivePaths ? { archivePaths: body.archivePaths } : {}), ...(submittedBiblePath ? { biblePath: submittedBiblePath } : {}), ...(submittedBibleText ? { bibleTempPath } : {}), ...(ingestAction === 'skip' || (seedArchive && saved.ingestCompleted !== true) ? { ingestCompleted: false } : {}), updatedAt: new Date().toISOString() };
         writeTextNormalized(genesisFile, JSON.stringify(saved, null, 2) + '\n');
         const persistLimitFailure = (error: unknown) => {
           if (!(error instanceof Slot2LimitError)) return;
@@ -536,13 +538,14 @@ export function createHarnessServer(opts: HarnessServerOptions = {}): ReturnType
             onToken: (token: string) => emit('token', { token }),
           };
           const input = { premise, narrativeProfile: profile, readerTaste, signal, ...callbacks };
+          const taxonomy = taxonomyInput?.data ?? GenesisTaxonomyConfigSchema.safeParse(saved.genesisTaxonomy).data;
           return modelProfile.execution_mode === 'freehand_single'
             ? new FreehandEngine({ client, scheduler, repoDir, stateDir, storyId: id, profile: modelProfile }).igniteStory({
                 ...input,
                 onCheckpoint: (step, status, message) => { if (status === 'running') activeStep = step; emit('phase', { phase: saved.lastPhase ?? 'genesis_checkpoint', message, step, status }); },
               })
             : sessionZero.igniteStory(repoDir, {
-                ...input, seedArchive, keepOnAbort, ingestAction, ingestMaxSteps,
+                ...input, taxonomy, seedArchive, keepOnAbort, ingestAction, ingestMaxSteps,
                 ingestCompleted: typeof saved.ingestCompleted === 'boolean' ? saved.ingestCompleted : undefined,
                 onIngestionComplete: (completed) => {
                   saved = { ...saved, ingestCompleted: completed, updatedAt: new Date().toISOString() };

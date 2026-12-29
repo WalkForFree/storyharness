@@ -8,3 +8,5 @@ Return strict JSON only: {"debts": [...], "extracted_reader_taste": ""}
 Exclude threads resolved before T0, threads that only begin after T0, the author's "TBD", "undecided" and brainstorm notes, static background facts and finished transactions. Use [] if there are none.
 
 `extracted_reader_taste` holds only POV, tense, tone or prose-style rules the source states explicitly. Use "" if it states none. Do not invent preferences.
+
+The context may list claims after T0 and craft constraints. Use the after-T0 claims only to recognise a setup already in force at T0 that they pay off; never copy a later event into a summary. Fill `extracted_reader_taste` from the craft constraints that are prose-style, tone, tense or POV rules.

@@ -6,7 +6,7 @@ import { LlamaClient, LlamaError, SlotScheduler } from '@story-harness/llm';
 import { countTokens, initStoryRepo, readTextNormalized, runGit, writeTextNormalized, readRepoId } from '@story-harness/repo';
 import { createHarnessServer } from '../src/server.ts';
 import { SessionZeroService, Slot2Service, isValidAuthorIntent, validateGenesisBootstrap, splitLongMarkdownArchive } from '../src/index.ts';
-import { entityBlock, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
+import { entityBlock, mapReply, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
 
 const mock: MockCycleServer = startMockCycleServer();
 const tempDirs: string[] = [];
@@ -21,10 +21,10 @@ it('ingests an uploaded Story Bible before author intent and extracts its canon'
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
   const slot2Service = new Slot2Service({ client, scheduler });
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
-  mock.genesis.entities = () => [
-    entityBlock('elena', 'character', 'Elena is a courier and never abandons a promise.'),
-    entityBlock('pier_09', 'location', 'Pier 09 is under permanent quarantine.'),
-  ].join('\n');
+  mock.genesis.map = () => mapReply([
+    [['elena'], 'Elena is a courier and never abandons a promise.'],
+    [['pier_09'], 'Pier 09 is under permanent quarantine.'],
+  ]);
   mock.genesis.threads = () => JSON.stringify({
     debts: [{ debt_id: 'reveal_seal_maker', type: 'FORWARD_PREREQUISITE', summary: 'Reveal the seal-maker at the third harbor visit.', entities: ['elena'] }],
     extracted_reader_taste: '',
@@ -170,15 +170,15 @@ async function intentRun(nCtx: number, picks: string[]) {
   };
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
   let selectorCalls = 0;
-  mock.genesis.entities = () => 'NONE';
+  mock.genesis.map = () => mapReply([]);
   mock.genesis.select = () => { selectorCalls++; return JSON.stringify({ sections: picks }); };
   let intentPrompt = '';
   mock.enqueueChat(2, {
     content: '# Author Intent\n\nThe keeper waits.',
     onReceive: (body) => { intentPrompt = String((body.messages as Array<{ content?: string }>).at(-1)?.content ?? ''); },
   });
-  // Every section replies NONE, so entities fall back to author_intent.md.
-  mock.genesis.entities = (user) => user.includes('(none: omit the source line)') ? entityBlock('mara') : 'NONE';
+  // No section yields a claim, so entities fall back to author_intent.md.
+  mock.genesis.entities = () => entityBlock('mara');
   await sessionZero.igniteStory(repoDir, { premise: 'A lighthouse mystery.', seedArchive: { sourceName: 'bible', type: 'md' } });
   return { intentPrompt, selectorCalls };
 }
@@ -349,13 +349,15 @@ it('splits a 500-line Bible deterministically and seeds it one section at a time
   expect(toc).toMatch(/\d+ lines, ~[\d.]+k? tok \(source: bible\.md\)/);
 
   const seen: string[] = [];
-  mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
+  mock.genesis.map = (user) => { seen.push(user); return mapReply([]); };
   const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }) });
   await service.ingestArchive(repoDir, { sourcePathOrUrl: sourcePath, sourceName: 'long_bible', type: 'md' });
   await service.seedArchiveEntities(repoDir);
-  // One call per section, each with that file in full.
+  // Each line of a section reaches the map exactly once, whole or across sub-chunks.
   const facts = readTextNormalized(path.join(repoDir, 'archives', 'long_bible', 'sections', '002_characters_character_facts.md')).trim();
-  expect(seen.filter((user) => user.includes(facts))).toHaveLength(1);
+  for (const line of facts.split('\n').filter((l) => l.startsWith('Characters canon fact'))) {
+    expect(seen.filter((user) => user.split('\n').includes(line))).toHaveLength(1);
+  }
   expect(seen.length).toBeGreaterThan(1);
   expect(readTextNormalized(path.join(repoDir, 'archives', 'long_bible', 'bible.md'))).toBe(bible);
 }, 20000);

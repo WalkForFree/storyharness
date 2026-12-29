@@ -28,3 +28,5 @@ debts:
     status: OPEN # or DEFERRED | RESOLVED
     created_unit: unit_00
 ```
+
+`author_intent.md` includes `## T0`, `## Core Premise`, `**Primary Conflicts**`, a concise `**Planned Phase Roadmap**` when later phases exist, and `**Non-negotiable Canon Boundaries**`.

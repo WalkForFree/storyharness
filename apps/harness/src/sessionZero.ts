@@ -20,7 +20,15 @@ import {
   parseEntityMarkdown,
   countTokens,
 } from '@story-harness/repo';
-import type { NarrativeProfile } from '@story-harness/shared';
+import {
+  GenesisTaxonomyConfigSchema,
+  MapChunkOutputSchema,
+  WorkReadingBriefSchema,
+  type GenesisTaxonomyConfig,
+  type MapChunkOutput,
+  type NarrativeProfile,
+  type WorkReadingBrief,
+} from '@story-harness/shared';
 import type { GenesisStep, GenesisStepStatus } from '@story-harness/shared';
 import {
   createPreload,
@@ -37,12 +45,18 @@ import {
   listArchiveDirs,
   renderDesks,
   renderGenesisUnit,
+  routeClaims,
   seedDesks,
   seedEntitiesFromFile,
   seedThreadsAndTaste,
+  seedWorkBrief,
   selectIntentSections,
+  taxonomyBlock,
   writeReaderTaste,
+  type ArchiveSection,
   type GenesisCallContext,
+  type RoutedClaims,
+  type WrittenEntity,
 } from './genesisSeeding.ts';
 import { Slot0Writer } from './slot0Writer.ts';
 import { Slot1Session, type Slot1SessionOptions } from './slot1Session.ts';
@@ -81,6 +95,8 @@ export interface IgniteStoryInput {
   /** User-written prose preferences; kept as is in reader_taste.md. */
   readerTaste?: string;
   seedArchive?: IngestArchiveInput;
+  /** Optional hints for how to read the work (entity kinds, T0, time and knowledge cues). */
+  taxonomy?: GenesisTaxonomyConfig;
   ingestAction?: 'continue' | 'skip';
   ingestMaxSteps?: number;
   ingestCompleted?: boolean;
@@ -180,26 +196,60 @@ export class SessionZeroService {
     return { reply: res.content.trim(), messages };
   }
 
-  /** Premise, archive indexes, then sections in document order (model-selected if too large). */
-  private async buildIntentRequest(genesis: GenesisCallContext, repoDir: string, premise: string, intentPrompt: string): Promise<string> {
+  /**
+   * Premise, archive indexes, then sections in document order (model-selected if too large).
+   * `core` is what was preloaded, so the reading brief can reuse the selection.
+   */
+  private async buildIntentRequest(
+    genesis: GenesisCallContext, repoDir: string, premise: string, intentPrompt: string, extra = ''
+  ): Promise<{ request: string; core: ArchiveSection[] }> {
     const indexText = listArchiveDirs(repoDir)
       .map((dir) => `${dir}/INDEX.md`)
       .filter((file) => fs.existsSync(path.join(repoDir, file)))
       .map((file) => preloadFileBlock(file, readTextNormalized(path.join(repoDir, file))))
       .join('\n\n');
-    const head = [`Premise:\n${premise}`, ...(indexText ? ['', indexText] : [])].join('\n');
+    const head = [`Premise:\n${premise}`, ...(extra ? ['', extra] : []), ...(indexText ? ['', indexText] : [])].join('\n');
     let sections = listAllArchiveSections(repoDir);
-    if (sections.length === 0) return head;
+    if (sections.length === 0) return { request: head, core: [] };
 
     const slotCtx = await this.slotCtx(genesis.signal);
     const budget = derivePreloadBudget(slotCtx, [intentPrompt, head].join('\n'));
-    const blockOf = (file: string) => preloadFileBlock(file, readTextNormalized(path.join(repoDir, file)));
-    if (countTokens(sections.map((s) => blockOf(s.path)).join('\n\n')) > budget) {
+    if (countTokens(this.sectionBlocks(repoDir, sections).join('\n\n')) > budget) {
       sections = await selectIntentSections(genesis, repoDir, premise, indexText);
     }
+    return { request: this.withSections(repoDir, head, sections, budget), core: sections };
+  }
+
+  private sectionBlocks(repoDir: string, sections: ArchiveSection[]): string[] {
+    return sections.map((s) => preloadFileBlock(s.path, readTextNormalized(path.join(repoDir, s.path))));
+  }
+
+  private withSections(repoDir: string, head: string, sections: ArchiveSection[], budget: number): string {
     const preload = createPreload(budget);
-    for (const section of sections) preload.add(blockOf(section.path), `Omitted (does not fit): ${section.path}`);
+    const blocks = this.sectionBlocks(repoDir, sections);
+    sections.forEach((section, i) => preload.add(blocks[i]!, `Omitted (does not fit): ${section.path}`));
     return sections.length > 0 ? `${head}\n\n${preload.text()}` : head;
+  }
+
+  /** Pass 1: the reading brief, from the premise, the T0 document and the core sections. */
+  private async buildBriefRequest(
+    genesis: GenesisCallContext, repoDir: string, premise: string, authorIntent: string,
+    core: ArchiveSection[], taxonomy?: GenesisTaxonomyConfig
+  ): Promise<string> {
+    const head = [
+      `Premise:\n${premise.trim() || '(none)'}`,
+      ...(taxonomy ? ['', taxonomyBlock(taxonomy)] : []),
+      '',
+      'T0 anchor from author_intent.md:',
+      extractT0Anchor(authorIntent),
+    ].join('\n');
+    const budget = derivePreloadBudget(await this.slotCtx(genesis.signal), [loadPrompt('genesis_brief', this.options.promptsDir), head].join('\n'));
+    return this.withSections(repoDir, head, core, budget);
+  }
+
+  private async deskBudgets(signal?: AbortSignal): Promise<GenesisCallContext['deskBudgets']> {
+    const budgets = await this.options.budgets?.refresh(signal);
+    return budgets && { showrunner: budgets.deskShowrunnerTokens, stage: budgets.deskStageTokens };
   }
 
   private async slotCtx(signal?: AbortSignal): Promise<number> {
@@ -298,7 +348,11 @@ export class SessionZeroService {
         input.onCheckpoint?.('entities', 'skipped', message);
       } else if (shouldIngest) {
         // An unfinished canon pass invalidates everything built from it.
-        ignition = { ...ignition, ingestCompleted: false, entities_done: false, threads_done: false, bootstrap_done: false };
+        ignition = {
+          ...ignition, ingestCompleted: false, entities_done: false, threads_done: false, bootstrap_done: false,
+          // A fresh upload invalidates everything compiled from the old one.
+          ...(input.ingestAction === 'continue' || input.ingestCompleted === false ? {} : { map_ir: {}, seeded_sections: [], brief: undefined, compiled: [] }),
+        };
         saveIgnition();
         input.onCheckpoint?.('archives', 'running');
         setPhase('splitting_bible');
@@ -323,7 +377,15 @@ export class SessionZeroService {
         promptsDir: this.options.promptsDir,
         signal: input.signal,
         storyId,
+        deskBudgets: await this.deskBudgets(input.signal),
       };
+      if (input.taxonomy) {
+        ignition = { ...ignition, taxonomy: GenesisTaxonomyConfigSchema.parse(input.taxonomy) };
+        saveIgnition();
+      }
+      const taxonomy = GenesisTaxonomyConfigSchema.safeParse(ignition.taxonomy).data;
+      // Sections chosen for intent synthesis; the reading brief reuses them.
+      let core: ArchiveSection[] | undefined;
       // 2. Slot 2 fixes T0 in author_intent.md; everything seeded afterwards is conditioned on it.
       setPhase('synthesizing_intent');
       input.onCheckpoint?.('intent', ignition.intent_done === true ? 'skipped' : 'running');
@@ -344,10 +406,13 @@ export class SessionZeroService {
         }
       }
       if (ignition.intent_done !== true) {
-        ignition = { ...ignition, intent_done: false, entities_done: false, threads_done: false, bootstrap_done: false, seeded_sections: [] };
+        ignition = { ...ignition, intent_done: false, entities_done: false, threads_done: false, bootstrap_done: false, seeded_sections: [], map_ir: {}, brief: undefined, compiled: [] };
         saveIgnition();
         const intentPrompt = loadPrompt('slot1_author_intent', this.options.promptsDir);
-        const baseIntentRequest = await this.buildIntentRequest(genesis, repoDir, input.premise, intentPrompt);
+        const override = taxonomy?.t0_override ? `T0 override (binding): ${taxonomy.t0_override}` : '';
+        const intentRequest = await this.buildIntentRequest(genesis, repoDir, input.premise, intentPrompt, override);
+        const baseIntentRequest = intentRequest.request;
+        core = intentRequest.core;
         const requestIntent = async (content: string, phase: 'genesis_intent' | 'genesis_intent_retry') => this.options.scheduler.run(
           { role: 'assistant', priority: 'HIGH', signal: input.signal },
           (slotSignal, physicalSlotId) => this.options.client.chatCompletions({
@@ -395,33 +460,51 @@ export class SessionZeroService {
         writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
       }
 
-      // 3. Entities, sorted into Invariants / Stage / Showrunner against T0.
+      // 3. Entities. With archives: reading brief, map, firewalls, per-entity reduce.
       const t0Anchor = extractT0Anchor(authorIntent);
       if (ignition.bootstrap_done !== true) input.onCheckpoint?.('entities', 'running');
       if (ignition.entities_done !== true && ignition.bootstrap_done !== true) {
         const fromIntent = () => seedEntitiesFromFile(genesis, repoDir, 'author_intent.md', new Set(), { citeSource: false, t0Anchor });
-        if (ignition.seeding_skipped === true) {
-          if (!hasEntities(repoDir)) await fromIntent();
-        } else if (listAllArchiveSections(repoDir).length > 0) {
+        const mapped = readMapIr(ignition.map_ir);
+        const skipped = ignition.seeding_skipped === true;
+        // A skip still compiles what was already mapped.
+        const compile = listAllArchiveSections(repoDir).length > 0 && (!skipped || Object.keys(mapped).length > 0);
+        if (compile) {
           setPhase('ingesting_canon');
-          const seeded = new Set(Array.isArray(ignition.seeded_sections) ? ignition.seeded_sections.map(String) : []);
-          await this.options.slot2Service.seedArchiveEntities(repoDir, {
+          let brief: WorkReadingBrief | undefined = WorkReadingBriefSchema.safeParse(ignition.brief).data;
+          if (!brief) {
+            core ??= (await this.buildIntentRequest(genesis, repoDir, input.premise, loadPrompt('slot1_author_intent', this.options.promptsDir))).core;
+            brief = await seedWorkBrief(genesis, await this.buildBriefRequest(genesis, repoDir, input.premise, authorIntent, core, taxonomy), taxonomy);
+            ignition = { ...ignition, brief };
+            saveIgnition();
+          }
+          // Kept across re-uploads and new intent: it only records which files the compiler wrote.
+          const written = { ...(ignition.written as Record<string, WrittenEntity> | undefined) };
+          const result = await this.options.slot2Service.seedArchiveEntities(repoDir, {
+            written,
+            onEntityWritten: (slug, entry) => {
+              written[slug] = entry;
+              ignition = { ...ignition, written };
+              saveIgnition();
+            },
             t0Anchor,
-            // Without a state file there is no checkpoint; entity sources stand in.
-            done: stateFile ? seeded : undefined,
-            onSectionSeeded: (section) => {
-              seeded.add(section);
-              ignition = { ...ignition, seeded_sections: [...seeded] };
+            brief,
+            premise: input.premise,
+            mapped,
+            reduceOnly: skipped,
+            onSectionSeeded: (section, ir) => {
+              mapped[section] = ir;
+              ignition = { ...ignition, seeded_sections: Object.keys(mapped), map_ir: mapped };
               saveIgnition();
             },
             ingestMaxSteps: input.ingestMaxSteps,
             signal: input.signal,
             onProgress: input.onProgress,
           });
-          if (!hasEntities(repoDir)) await fromIntent();
-        } else {
-          await fromIntent();
+          ignition = { ...ignition, compiled: result.compiled };
         }
+        if (!hasEntities(repoDir)) await fromIntent();
+        else if (!compile && !skipped) await fromIntent();
         ignition = { ...ignition, entities_done: true };
         saveIgnition();
       }
@@ -442,12 +525,14 @@ export class SessionZeroService {
       if (ignition.bootstrap_done !== true) {
         // 5. Threads still open at T0.
         if (ignition.threads_done !== true) {
-          await seedThreadsAndTaste(genesis, repoDir, buildThreadContext(repoDir, input.premise));
+          const brief = WorkReadingBriefSchema.safeParse(ignition.brief).data;
+          const routed = brief && routeClaims(Object.entries(readMapIr(ignition.map_ir)), brief);
+          await seedThreadsAndTaste(genesis, repoDir, buildThreadContext(repoDir, input.premise, routed));
           ignition = { ...ignition, threads_done: true };
           saveIgnition();
         }
         // 6. Desks.
-        const desks = await seedDesks(genesis, repoDir);
+        const desks = await seedDesks(genesis, repoDir, Array.isArray(ignition.compiled) ? ignition.compiled.map(String) : []);
         ignition = { ...ignition, bootstrap_done: true, lod0: desks.lod0, lod1: desks.lod1, off_stage: desks.offStage };
         saveIgnition();
         input.onCheckpoint?.('entities', 'done');
@@ -624,11 +709,36 @@ function hasEntities(repoDir: string): boolean {
   return fs.existsSync(dir) && fs.readdirSync(dir).some((name) => /\.md$/i.test(name) && name.toLowerCase() !== 'index.md');
 }
 
-/** The T0 document, the entity index and the premise: what decides which threads are open. */
-function buildThreadContext(repoDir: string, premise: string): string {
+/** Map output saved by an earlier run; anything malformed is mapped again. */
+function readMapIr(value: unknown): Record<string, MapChunkOutput> {
+  const out: Record<string, MapChunkOutput> = {};
+  if (!value || typeof value !== 'object') return out;
+  for (const [section, ir] of Object.entries(value)) {
+    const parsed = MapChunkOutputSchema.safeParse(ir);
+    if (parsed.success) out[section] = parsed.data;
+  }
+  return out;
+}
+
+const THREAD_CLAIM_TOKENS = 1200;
+
+/** Whole claim lines up to the token cap. */
+function claimBlock(title: string, claims: string[]): string[] {
+  const kept: string[] = [];
+  for (const claim of new Set(claims)) {
+    if (countTokens([...kept, `- ${claim}`].join('\n')) > THREAD_CLAIM_TOKENS) break;
+    kept.push(`- ${claim}`);
+  }
+  return kept.length > 0 ? [`#### ${title}\n${kept.join('\n')}`] : [];
+}
+
+/** The T0 document, the entity index, the premise and the compiler's later-arc and craft claims. */
+function buildThreadContext(repoDir: string, premise: string, routed?: RoutedClaims): string {
   return [
     ...(premise.trim() ? [`#### Premise\n${premise.trim()}`] : []),
     ...['author_intent.md', 'entities/INDEX.md']
       .map((file) => preloadFileBlock(file, readTextNormalized(path.join(repoDir, file)))),
+    ...claimBlock('After T0 (only to judge which threads are open at T0)', routed?.future ?? []),
+    ...claimBlock('Craft constraints (source of extracted_reader_taste)', routed?.craft ?? []),
   ].join('\n\n');
 }

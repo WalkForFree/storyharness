@@ -39,6 +39,24 @@ export interface GenesisScript {
   threads: (user: string) => string;
   desks: (user: string) => string;
   select: (user: string) => string;
+  brief: (user: string) => string;
+  map: (user: string) => string | Promise<string>;
+  reduce: (user: string) => string | Promise<string>;
+}
+
+export type MockClaim = [entities: string[], claim: string, tag?: string];
+
+export function mapReply(claims: MockClaim[], summary = 'Watch keeping and the ferry.'): string {
+  return JSON.stringify({ summary, claims: claims.map(([entities, claim, tag = 'CANON']) => ({ entities, claim, tag })) });
+}
+
+/** An obedient reducer: every claim it was given becomes a bullet of the requested section. */
+export function echoReduce(user: string): string {
+  const slug = user.match(/^entity_slug: (.+)$/m)![1]!;
+  const claims = [...user.matchAll(/^- \[[A-Z]+\] (.+)$/gm)].map((m) => m[1]!);
+  return /^Sections: Showrunner$/m.test(user)
+    ? JSON.stringify({ showrunner: claims })
+    : JSON.stringify({ kind: 'character', invariants: claims, stage: [`${slug} stands watch in a weathered coat.`] });
 }
 
 export function entityBlock(slug: string, kind = 'character', invariant = `${slug} keeps the watch.`): string {
@@ -63,6 +81,9 @@ const DEFAULT_GENESIS: GenesisScript = {
   // Everyone in the entity index is on stage.
   desks: (user) => JSON.stringify({ lod0_full: [...user.matchAll(/^- ([a-z0-9_]+) \(/gm)].map((m) => m[1]), lod1_invariants: [], lod2_index_only: [] }),
   select: () => JSON.stringify({ sections: [] }),
+  brief: () => JSON.stringify({ t0_anchor: 'The story opens now.', entity_kinds: ['character'], time_scheme: '', epistemic_cues: '', seed_entities: [] }),
+  map: () => mapReply([[['mara'], 'mara keeps the watch.'], [['mara'], 'mara hides a letter.', 'SECRET']]),
+  reduce: echoReduce,
 };
 
 export interface MockCycleServer {
@@ -152,7 +173,10 @@ export function startMockCycleServer(): MockCycleServer {
         const job: keyof GenesisScript | undefined = system.startsWith('Extract story entities') ? 'entities'
           : system.includes('"extracted_reader_taste"') ? 'threads'
             : system.startsWith("Sort the story's entities") ? 'desks'
-              : system.startsWith('Choose the archive sections') ? 'select' : undefined;
+              : system.startsWith('Choose the archive sections') ? 'select'
+                : system.startsWith('Read the work') ? 'brief'
+                  : system.startsWith('Compile one archive chunk') ? 'map'
+                    : system.startsWith('Synthesize one entity') ? 'reduce' : undefined;
         const step: ScriptedChatResponse = job ? { content: await genesis[job](user) } : queue.shift() ?? {
           content: 'Done.',
           finish_reason: 'stop',

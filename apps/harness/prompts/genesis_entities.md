@@ -14,14 +14,14 @@ source: "<its main SOURCE>"
 ### Stage
 - fact
 
-`T0 anchor:` ONLY sorts Stage vs Showrunner. NEVER extract from it or write `source: "T0 anchor"`. Use ONLY facts under `SOURCE:`; none concrete: reply NONE.
-- Invariants: strictly timeless, spoiler-free. No "eventually turns evil" or "will stay by choice".
-- Stage: true at T0.
+`T0 anchor:` ONLY sorts facts by time. NEVER extract from it or write `source: "T0 anchor"`. Use ONLY facts under `SOURCE:`; none concrete: reply NONE.
+- Invariants: true at or before T0, timeless, spoiler-free. No "eventually turns evil".
+- Stage: true at T0 and visible on screen.
 - Showrunner: past transitions and secrets already true at T0.
-- Leave later arcs and reveals out.
+- Nothing after T0 in Invariants or Stage; leave later arcs out.
 - Epoch is `main` unless a source names the opening epoch. `###` needs its `## Epoch:`.
-- Terse atomic bullets: one short line per trait or rule, keeping concrete details. No padding or theme summaries; prose stays in archives/.
+- One short bullet per trait or rule, each said once. No padding.
 - `kind` is free-form.
 - Omit empty sections; no "None".
-- Do not invent or swap entities' traits.
+- Do not invent or swap traits.
 - Reuse known slugs; `world` is the T0 primary setting.

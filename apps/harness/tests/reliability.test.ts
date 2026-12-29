@@ -6,7 +6,7 @@ import { LlamaClient, Slot2AgentRunner, SlotScheduler } from '@story-harness/llm
 import { initStoryRepo, lintRepo, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { Slot0Writer, Slot2Service, splitLongMarkdownArchive } from '../src/index.ts';
 import { createTraceLogger } from '../src/traceLogger.ts';
-import { startMockCycleServer } from './mockCycleServer.ts';
+import { mapReply, startMockCycleServer } from './mockCycleServer.ts';
 
 const mock = startMockCycleServer();
 const tempDirs: string[] = [];
@@ -30,7 +30,7 @@ it('entity seeding preloads dense sections in full', async () => {
   const bible = `# Bible\n${Array.from({ length: 180 }, (_, i) => `Fact ${i}: ${'x'.repeat(60)}`).join('\n')}\n`;
   expect(bible.length).toBeGreaterThan(12_000);
   const seen: string[] = [];
-  mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
+  mock.genesis.map = (user) => { seen.push(user); return mapReply([]); };
   const { slot2 } = services();
   await slot2.ingestArchive(dir, { sourceName: 'dense', type: 'md', bibleText: bible });
   await slot2.seedArchiveEntities(dir);

@@ -16,3 +16,45 @@ export function isValidAuthorIntent(content: string): boolean {
     .trim();
   return prose.length > 0;
 }
+
+const BOUNDARY_TITLE = /^\s*(?:#{1,6}\s*)?(?:\d+[.)]\s*)?(?:\*\*)?\s*non-negotiable canon boundaries\b/i;
+const T0_TITLE = /^##\s+T0\b/i;
+
+/** [start, end) of a titled section: up to the next heading of its level, or the next bold title or rule. */
+function sectionRange(lines: string[], title: RegExp): [number, number] | undefined {
+  const start = lines.findIndex((line) => title.test(line));
+  if (start < 0) return undefined;
+  const level = lines[start]!.match(/^\s*(#{1,6})\s/)?.[1]?.length;
+  const end = lines.findIndex((line, i) => {
+    if (i <= start) return false;
+    const depth = line.match(/^(#{1,6})\s/)?.[1]?.length;
+    if (depth) return depth <= (level ?? 6);
+    return !level && /^\s*(?:\*\*[^*]+\*\*:?|---)\s*$/.test(line);
+  });
+  return [start, end < 0 ? lines.length : end];
+}
+
+/**
+ * Holds a consolidation rewrite to the previous document: canon boundaries stay verbatim, and
+ * a dropped `## T0` comes back (a rewritten one stands, since it states the current phase).
+ */
+export function preserveIntentSections(previous: string, next: string): string {
+  const before = previous.split('\n');
+  let lines = next.split('\n');
+  const take = (title: RegExp) => {
+    const range = sectionRange(before, title);
+    return range && before.slice(...range).join('\n').trimEnd().split('\n');
+  };
+  const t0 = take(T0_TITLE);
+  if (t0 && !sectionRange(lines, T0_TITLE)) {
+    const at = /^#\s/.test(lines[0] ?? '') ? 1 : 0;
+    lines = [...lines.slice(0, at), '', ...t0, '', ...lines.slice(at)];
+  }
+  const boundaries = take(BOUNDARY_TITLE);
+  if (boundaries) {
+    const range = sectionRange(lines, BOUNDARY_TITLE);
+    if (range) lines.splice(range[0], range[1] - range[0], ...boundaries, '');
+    else lines.push('', ...boundaries);
+  }
+  return lines.join('\n').trim();
+}

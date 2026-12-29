@@ -7,7 +7,7 @@ import { countTokens, initStoryRepo, lintRepo, loadDebts, readTextNormalized, wr
 import { Slot2AgentRunner } from '@story-harness/llm';
 import { CycleAEngine, SessionZeroService, Slot0Writer, Slot1Session, Slot2Service } from '../src/index.ts';
 import { derivePreloadBudget, fetchSlotCtx } from '../src/preloadBudget.ts';
-import { startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
+import { mapReply, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
 
 const mock: MockCycleServer = startMockCycleServer();
 const tempDirs: string[] = [];
@@ -88,12 +88,12 @@ it('lists archives/ paths in the snapshot without preloading prose, or (none)', 
   expect(snapshot).not.toContain('SECTION_PROSE');
 });
 
-it('entity seeding sends each section in full, without the INDEX or agent tools', async () => {
+it('entity mapping sends each section in full, without the INDEX or agent tools', async () => {
   const dir = repo();
   const { slot2Service } = services();
   const bible = ['# Bible', '## Cast', ...Array.from({ length: 120 }, (_, i) => `fact ${i}`)].join('\n') + '\n';
   const seen: string[] = [];
-  mock.genesis.entities = (user) => { seen.push(user); return 'NONE'; };
+  mock.genesis.map = (user) => { seen.push(user); return mapReply([]); };
   await slot2Service.ingestArchive(dir, { sourceName: 'long', type: 'md', bibleText: bible });
   await slot2Service.seedArchiveEntities(dir);
   const cast = readTextNormalized(path.join(dir, 'archives', 'long', 'sections', '002_cast.md')).trim();

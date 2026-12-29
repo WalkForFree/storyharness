@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import type { MapChunkOutput, WorkReadingBrief } from '@story-harness/shared';
 import path from 'node:path';
 import {
   LlamaClient,
@@ -30,14 +31,20 @@ import {
   preloadOmission,
 } from './preloadBudget.ts';
 import {
-  citedSources,
   entitySlugs,
-  extractEntities,
+  emptyBrief,
+  enrichArchiveIndexes,
   listAllArchiveSections,
   listArchiveSections,
-  mergeEntities,
-  packSections,
-  type SeededEntity,
+  mapSection,
+  reduceEntity,
+  routeClaims,
+  writeCompiledEntity,
+  claimsHash,
+  needsCompile,
+  provisionalEntity,
+  type WrittenEntity,
+  type GenesisCallContext,
 } from './genesisSeeding.ts';
 import { deskBudgetsOf, type BudgetSource } from './budgets.ts';
 import { loadPrompt } from './prompts.ts';
@@ -65,8 +72,6 @@ export interface Slot2ServiceOptions {
   budgets?: BudgetSource;
   /** Profile genesis_concurrency. */
   genesisConcurrency?: number;
-  /** Section tokens per genesis_entities request; defaults to GENESIS_BATCH_TOKENS. */
-  genesisBatchTokens?: number;
 }
 
 export interface ConsultAssistantInput {
@@ -131,12 +136,17 @@ export interface IngestArchiveInput {
 export interface SeedArchiveEntitiesInput {
   /** Where the story begins, taken from author_intent.md. */
   t0Anchor?: string;
-  /**
-   * Sections an earlier run already merged, including those that yielded nothing. When omitted,
-   * the sources cited by existing entities. A non-empty set marks a resume.
-   */
-  done?: Iterable<string>;
-  onSectionSeeded?: (path: string) => void;
+  /** Pass 1 reading brief; without one, only the T0 anchor guides the map. */
+  brief?: WorkReadingBrief;
+  premise?: string;
+  /** Map output of sections an earlier run finished; they are not mapped again. */
+  mapped?: Record<string, MapChunkOutput>;
+  /** Compile what `mapped` holds without mapping anything more (the user skipped the rest). */
+  reduceOnly?: boolean;
+  onSectionSeeded?: (path: string, ir: MapChunkOutput) => void;
+  /** Entity files earlier runs compiled; those still unedited may be replaced. */
+  written?: Record<string, WrittenEntity>;
+  onEntityWritten?: (slug: string, written: WrittenEntity) => void;
   ingestMaxSteps?: number;
   /** Whole-pass duration fuse; defaults to SLOT2_INGEST_MAX_DURATION_MS or 10 minutes. */
   ingestMaxDurationMs?: number;
@@ -152,6 +162,8 @@ export interface IngestArchiveResult {
 export interface SeedArchiveEntitiesResult {
   stepsUsed: number;
   erasedSlot: number | null;
+  /** Entity slugs the compiler produced claims for. */
+  compiled: string[];
 }
 
 export function isUnsupportedSlotErase(error: unknown): boolean {
@@ -851,18 +863,19 @@ export class Slot2Service {
   }
 
   /**
-   * Seeds entities from batches of archive sections, several requests at a time, under one step
-   * (one per batch) and duration budget. Workers only parse; merging to disk happens here.
+   * Compiles archive sections into entities: a parallel map to tagged claims (one step per
+   * section), deterministic routing, one reduce per entity, then a semantic INDEX.md.
+   * A step or duration pause leaves provisional entity files built from the claims so far.
    */
   async seedArchiveEntities(repoDir: string, input: SeedArchiveEntitiesInput = {}): Promise<SeedArchiveEntitiesResult> {
     const envDuration = Number(process.env.SLOT2_INGEST_MAX_DURATION_MS ?? 600_000);
     const maxDurationMs = input.ingestMaxDurationMs ?? (Number.isFinite(envDuration) && envDuration >= 0 ? envDuration : 600_000);
     const maxSteps = input.ingestMaxSteps ?? this.options.maxSteps ?? 25;
-    const done = new Set(input.done ?? citedSources(repoDir));
-    const pending = listAllArchiveSections(repoDir).map((section) => section.path).filter((file) => !done.has(file));
-    const batches = packSections(repoDir, pending, this.options.genesisBatchTokens);
-    // A resumed run also adds to the entities written before it paused.
-    const mergeable = new Set(done.size > 0 ? entitySlugs(repoDir) : []);
+    const brief = input.brief ?? emptyBrief(input.t0Anchor);
+    const premise = input.premise ?? '';
+    const sections = listAllArchiveSections(repoDir);
+    const mapped = new Map(Object.entries(input.mapped ?? {}));
+    const pending = input.reduceOnly ? [] : sections.filter((section) => !mapped.has(section.path));
     const startedAt = performance.now();
     const deadline = AbortSignal.timeout(Math.min(maxDurationMs, 2 ** 31 - 1));
     const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
@@ -873,67 +886,74 @@ export class Slot2Service {
 
     const { scheduler, client, promptsDir, genesisConcurrency: cap } = this.options;
     const totalSlots = await scheduler.knownTotalSlots();
-    const workers = Math.max(1, Math.min(
-      totalSlots === undefined ? cap ?? 3 : Math.min(cap ?? totalSlots, totalSlots),
-      batches.length
-    ));
-
-    const results: Array<SeededEntity[] | undefined> = [];
-    const merged = new Set<number>();
-    const merge = (index: number) => {
-      mergeEntities(repoDir, results[index]!, mergeable);
-      merged.add(index);
-      for (const file of batches[index]!) input.onSectionSeeded?.(file);
-    };
-    // Batch order decides which spelling and source win, whatever order replies arrive in.
-    let nextToMerge = 0;
-    const mergeReady = () => {
-      for (; results[nextToMerge]; nextToMerge++) merge(nextToMerge);
-    };
-
+    const slotLimit = Math.max(1, totalSlots === undefined ? cap ?? 3 : Math.min(cap ?? totalSlots, totalSlots));
+    const used = new Set<number>();
     let failure = undefined as { error: unknown } | undefined;
-    let cursor = 0;
     // A real failure outranks a pause.
     const fail = (error: unknown) => {
       if (!failure || (failure.error instanceof Slot2LimitError && !(error instanceof Slot2LimitError))) failure = { error };
     };
-    const worker = async (slot: number | null) => {
-      while (!failure && cursor < batches.length) {
-        try {
-          input.signal?.throwIfAborted();
-          if (performance.now() - startedAt >= maxDurationMs) throw limit('max_duration');
-          if (step >= maxSteps) throw limit('max_steps');
-          step += 1;
-          const index = cursor++;
-          input.onProgress?.({ type: 'step_start', step, maxSteps: batches.length });
-          results[index] = await extractEntities(
-            { client, scheduler, promptsDir, signal, storyId: path.basename(repoDir), slot },
-            repoDir,
-            batches[index]!,
-            {
-              t0Anchor: input.t0Anchor,
-              known: [...new Set([...entitySlugs(repoDir), ...results.flatMap((r) => r?.map((e) => e.slug) ?? [])])].sort(),
-            }
-          );
-          mergeReady();
-        } catch (error) {
-          const actual = deadline.aborted && !input.signal?.aborted ? limit('max_duration') : error;
-          fail(actual);
+    /** Workers pull jobs as they finish; each keeps its own physical slot. */
+    const pool = async <T>(jobs: T[], run: (ctx: GenesisCallContext, job: T) => Promise<void>, admit: () => void) => {
+      const workers = Math.min(slotLimit, jobs.length);
+      if (workers === 0 || failure) return;
+      let cursor = 0;
+      const worker = async (slot: number | null) => {
+        if (slot !== null) used.add(slot);
+        while (!failure && cursor < jobs.length) {
+          try {
+            input.signal?.throwIfAborted();
+            if (performance.now() - startedAt >= maxDurationMs) throw limit('max_duration');
+            admit();
+            await run({ client, scheduler, promptsDir, signal, storyId: path.basename(repoDir), slot }, jobs[cursor++]!);
+          } catch (error) {
+            fail(deadline.aborted && !input.signal?.aborted ? limit('max_duration') : error);
+          }
         }
-      }
+      };
+      await scheduler.withConcurrency(workers, () => Promise.all(
+        Array.from({ length: workers }, (_, i) => worker(totalSlots === undefined ? null : i))
+      ));
     };
 
-    await scheduler.withConcurrency(workers, () => Promise.all(
-      Array.from({ length: workers }, (_, i) => worker(totalSlots === undefined ? null : i))
-    ));
-    // Batches that finished behind a failed one are kept, not paid for twice.
-    results.forEach((result, index) => {
-      if (result && !merged.has(index)) merge(index);
+    await pool(pending, async (ctx, section) => {
+      const ir = await mapSection(ctx, repoDir, section, premise, brief);
+      mapped.set(section.path, ir);
+      input.onSectionSeeded?.(section.path, ir);
+    }, () => {
+      if (step >= maxSteps) throw limit('max_steps');
+      step += 1;
+      input.onProgress?.({ type: 'step_start', step, maxSteps: pending.length });
     });
+
+    const compiled: string[] = [];
+    const paused = failure?.error instanceof Slot2LimitError;
+    if (!failure || paused) {
+      // Document order decides spellings and sources, whatever order replies arrived in.
+      const ordered = sections.flatMap((s) => mapped.has(s.path) ? [[s.path, mapped.get(s.path)!] as [string, MapChunkOutput]] : []);
+      const routed = routeClaims(ordered, brief, entitySlugs(repoDir));
+      const written = { ...input.written };
+      const buckets = [...routed.buckets.values()].sort((a, b) => a.slug.localeCompare(b.slug));
+      compiled.push(...buckets.map((b) => b.slug));
+      const due = buckets.filter((b) => needsCompile(repoDir, b, written));
+      const save = (slug: string, entry: WrittenEntity) => {
+        written[slug] = entry;
+        input.onEntityWritten?.(slug, entry);
+      };
+      if (paused) {
+        // No more model calls once a fuse has blown. The empty claims hash marks these for reducing.
+        for (const bucket of due) save(bucket.slug, writeCompiledEntity(repoDir, provisionalEntity(bucket, routed.futureMarkers), ''));
+      } else {
+        await pool(due, async (ctx, bucket) => {
+          const entity = await reduceEntity(ctx, bucket, premise, brief, routed.futureMarkers);
+          save(bucket.slug, writeCompiledEntity(repoDir, entity, claimsHash(bucket)));
+        }, () => {});
+        if (!failure) enrichArchiveIndexes(repoDir, ordered, routed.sectionSlugs);
+      }
+    }
 
     // Resolved here: knownTotalSlots() above is what may learn the server's slot count.
     const assistantSlot = scheduler.resolveSlot('assistant');
-    const used = totalSlots === undefined ? [] : Array.from({ length: workers }, (_, i) => i);
     let erasedSlot: number | null = null;
     try {
       for (const slot of new Set([assistantSlot, ...used])) {
@@ -948,6 +968,6 @@ export class Slot2Service {
       if (!failure) throw error;
     }
     if (failure) throw failure.error;
-    return { stepsUsed: step, erasedSlot };
+    return { stepsUsed: step, erasedSlot, compiled };
   }
 }

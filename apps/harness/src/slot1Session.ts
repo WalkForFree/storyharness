@@ -16,13 +16,14 @@ import {
   countTokens,
   expandDesk,
   listMarkdownFiles,
+  OMITTED_HEADING,
   parseUnitMarkdown,
   readRepoId,
   readTextNormalized,
   runGit,
   writeTextNormalized,
 } from '@story-harness/repo';
-import { cleanAuthorIntent, isValidAuthorIntent } from './authorIntent.ts';
+import { cleanAuthorIntent, isValidAuthorIntent, preserveIntentSections } from './authorIntent.ts';
 import { createPreload, derivePreloadBudget, fetchSlotCtx } from './preloadBudget.ts';
 import { GENESIS_UNIT_ID } from './genesisSeeding.ts';
 import type { BudgetSource } from './budgets.ts';
@@ -101,6 +102,8 @@ export const CONSULT_ASSISTANT_TOOL: OpenAIToolDefinition = {
     },
   },
 };
+
+const CONSOLIDATE_BUDGET_TOKENS = 512;
 
 const AUDIT_RESPONSE_FORMAT = {
   type: 'json_schema',
@@ -190,6 +193,35 @@ function indexTitles(index: string): string[] {
     .map((line) => line.replace(/\]\([^)]*\)/g, ']').trim());
 }
 
+/** Share of the slot always available to archive indexes, however full the desk is. */
+const INDEX_RESERVE_RATIO = 0.1;
+
+/**
+ * Shortens index entries until they fit: shorter summaries, then titles only, then ranges of
+ * sections, and at worst a line saying how many there are.
+ */
+function fitIndex(titles: string[], rel: string, budget: number): string {
+  const fits = (text: string) => countTokens(text) <= budget;
+  const entries = titles.filter((line) => /^\s*[-*]\s/.test(line));
+  const shorten = (words: number) => titles.map((line) => {
+    const [head, summary] = line.split(' :: ');
+    const short = summary?.replace(/\s*\{[^}]*\}$/, '').split(' ').slice(0, words).join(' ');
+    return short ? `${head} :: ${short}` : head!;
+  }).join('\n');
+  for (const text of [titles.join('\n'), shorten(16), shorten(8), shorten(0)]) if (fits(text)) return text.trim();
+  const name = (line: string) => line.match(/\[(.*)\]/)?.[1] ?? line.replace(/^\s*[-*]\s+/, '');
+  for (let size = 2; size < entries.length * 2; size *= 2) {
+    const grouped: string[] = [];
+    for (let i = 0; i < entries.length; i += size) {
+      const group = entries.slice(i, i + size);
+      grouped.push(`- sections ${i + 1}-${i + group.length}: ${name(group[0]!)}${group.length > 1 ? ` … ${name(group.at(-1)!)}` : ''}`);
+    }
+    const text = [`(grouped; full list in ${rel})`, ...grouped].join('\n');
+    if (fits(text)) return text;
+  }
+  return `${entries.length} sections listed in ${rel}; use consult_assistant.`;
+}
+
 export interface AuditRules {
   world_constraints?: unknown;
   narrative_profile?: unknown;
@@ -256,6 +288,7 @@ export class Slot1Session {
   private lastCacheHitPct = 0;
   private readonly sessionStartedAt = performance.now();
   private pendingActBreak = false;
+  private scenesSinceConsolidation = 0;
   private readonly toolBudgetTokens: number;
   private readonly nonToolBudgetTokens: number;
   private readonly budgetMessage: string;
@@ -296,26 +329,27 @@ export class Slot1Session {
     const initContextParts = ['## Author Intent', authorIntent];
     const showrunnerPath = path.join(this.options.repoDir, 'desk_showrunner.md');
     if (fs.existsSync(showrunnerPath)) {
-      const showrunner = expandDesk(
-        this.options.repoDir,
-        'desk_showrunner.md',
-        this.deskShowrunnerBudget
-      );
-      // The repo map below renders every index, so a desk pointer to one would repeat it.
+      const showrunner = expandDesk(this.options.repoDir, 'desk_showrunner.md', {
+        budgetTokens: this.deskShowrunnerBudget,
+        audience: 'showrunner',
+        omitOverflow: true,
+        // The repo map below renders every index, so a desk pointer to one would repeat it.
+        exclude: (pointer) => /^\[\[(?:entities|archives\/[^/\]]+)\/INDEX\.md[\]#]/.test(pointer),
+      });
       const desk = showrunner.items
-        .filter((item) => !/^\[\[(?:entities|archives\/[^/\]]+)\/INDEX\.md[\]#]/.test(item.resolvedPointer))
         .map((item) => {
           if (item.resolvedPointer === '(note)') return item.content;
           const header = `### ${item.resolvedPointer}${item.sticky ? ` | sticky: ${item.sticky}` : ''}`;
           return item.content ? `${header}\n${item.content}` : header;
         });
+      if (showrunner.omitted.length > 0) {
+        desk.push([OMITTED_HEADING, ...showrunner.omitted.map((item) => `- ${item.resolvedPointer}`)].join('\n'));
+      }
       initContextParts.push('', '## Showrunner Desk', desk.join('\n\n').trim());
       if (!showrunner.ok) {
-        initContextParts.push(
-          '',
-          '### Showrunner Desk Expansion Warnings',
-          showrunner.errors.map((error) => `- ${error}`).join('\n')
-        );
+        // The per-item cost table would spend the tokens just saved; one line says what happened.
+        const warnings = showrunner.errors.map((error) => error.startsWith('[DESK_BUDGET_EXCEEDED]') ? error.split(' Item costs:')[0]! : error);
+        initContextParts.push('', '### Showrunner Desk Expansion Warnings', warnings.map((error) => `- ${error}`).join('\n'));
       }
     }
 
@@ -353,27 +387,28 @@ export class Slot1Session {
     ].join('\n\n');
   }
 
-  /** What exists on disk: archive paths, then the entity and archive indexes while they fit. */
+  /**
+   * What exists on disk: archive paths, the entity index, then every archive's semantic index.
+   * Indexes have a reserved share and are shortened to it, never dropped.
+   */
   private buildRepoMap(budget: number): string {
     const { repoDir } = this.options;
-    const listing = ['## Archives', ...formatArchiveListing(repoDir)].join('\n');
-    const map = createPreload(budget);
-    map.require(listing);
-    const add = (title: string, rel: string, render: (text: string) => string) => {
-      const file = path.join(repoDir, rel);
-      if (!fs.existsSync(file)) return;
-      map.add(`## ${title}\n${render(readTextNormalized(file)).trim()}`, `Omitted (token budget): ${rel}; use consult_assistant.`);
-    };
+    const parts = [['## Archives', ...formatArchiveListing(repoDir)].join('\n')];
     // Never evicted: off-stage entities are on neither desk, so this is how Slot 1 knows they exist.
     const entityIndex = path.join(repoDir, 'entities', 'INDEX.md');
-    if (fs.existsSync(entityIndex)) map.require(`## Entity Index\n${readTextNormalized(entityIndex).trim()}`);
+    if (fs.existsSync(entityIndex)) parts.push(`## Entity Index\n${readTextNormalized(entityIndex).trim()}`);
     const archiveRoot = path.join(repoDir, 'archives');
-    if (fs.existsSync(archiveRoot)) {
-      for (const name of fs.readdirSync(archiveRoot).sort()) {
-        add(`Sections: archives/${name}`, `archives/${name}/INDEX.md`, (text) => indexTitles(text).join('\n'));
-      }
-    }
-    return map.text();
+    const indexes = !fs.existsSync(archiveRoot) ? [] : fs.readdirSync(archiveRoot).sort()
+      .filter((name) => fs.existsSync(path.join(archiveRoot, name, 'INDEX.md')));
+    let room = Math.max(budget - countTokens(parts.join('\n\n')), Math.floor(this.ctxLimit * INDEX_RESERVE_RATIO));
+    indexes.forEach((name, i) => {
+      const rel = `archives/${name}/INDEX.md`;
+      const titles = indexTitles(readTextNormalized(path.join(archiveRoot, name, 'INDEX.md')));
+      const block = `## Sections: archives/${name}\n${fitIndex(titles, rel, Math.floor(room / (indexes.length - i)))}`;
+      room -= countTokens(block);
+      parts.push(block);
+    });
+    return parts.join('\n\n');
   }
 
   getPendingNotes(): readonly string[] {
@@ -385,6 +420,7 @@ export class Slot1Session {
   }
 
   checkpoint(unitTag: string): void {
+    if (unitTag !== GENESIS_UNIT_ID) this.scenesSinceConsolidation += 1;
     const intentPath = path.join(this.options.repoDir, 'author_intent.md');
     const authorIntentSnapshot = fs.existsSync(intentPath) ? readTextNormalized(intentPath) : '# Author Intent\n';
     this.checkpoints.set(unitTag, {
@@ -952,6 +988,7 @@ async draftArcBeats(
     const delivered =
       verdict.completed_beats.length > 0 ? verdict.completed_beats.join(', ') : 'none';
     const hooks = verdict.hooks_kept.length > 0 ? verdict.hooks_kept.join('; ') : 'none';
+    this.scenesSinceConsolidation += 1;
     this.bufferNote(`[Unit ${unitId} Approved | Delivered beats: ${delivered} | Hooks kept: ${hooks}]`);
 
     return { verdict, timings: res.timings };
@@ -960,7 +997,21 @@ async draftArcBeats(
   shouldConsolidateAct(): boolean {
     const tokensBefore = this.estimateMessageTokens();
     const naturalBreak = this.pendingActBreak && this.contextPercent() >= 65;
-    return tokensBefore >= this.actConsolidateThreshold || naturalBreak;
+    if (tokensBefore < this.actConsolidateThreshold && !naturalBreak) return false;
+    if (this.scenesSinceConsolidation >= 1) return true;
+    // Right after an anchor, a rebuild only helps if the session itself grew: the desks come back with it.
+    const anchor = countTokens(this.messages.slice(0, 3).map((m) => `${m.role}: ${m.content ?? ''}`).join('\n'));
+    return tokensBefore >= this.ctxLimit || tokensBefore - anchor >= this.actConsolidateThreshold / 2;
+  }
+
+  /**
+   * The same thinking switch as planning turns: flipping it changes the system prefix of some
+   * templates (Gemma's <|think|>) and throws away Slot 1's KV cache.
+   */
+  private consolidateReasoning() {
+    if (this.toolBudgetTokens === -1) return {};
+    if (this.toolBudgetTokens === 0) return { reasoning_budget_tokens: 0 };
+    return { reasoning_budget_tokens: CONSOLIDATE_BUDGET_TOKENS, reasoning_budget_message: this.budgetMessage };
   }
 
   /**
@@ -989,7 +1040,9 @@ async draftArcBeats(
           id_slot: physicalSlotId,
           cache_prompt: true,
           temperature: 0.3,
-          ...this.nonToolReasoning(),
+          ...this.consolidateReasoning(),
+          // Tool definitions are part of the prompt prefix too; the prompt forbids calling them.
+          tools: [CONSULT_ASSISTANT_TOOL],
           messages: [...this.messages, consolidateReq],
           signal: slotSignal,
           traceMeta: {
@@ -1003,7 +1056,9 @@ async draftArcBeats(
       res.content.replace(/\[\[ACT_BREAK_READY\]\]/g, '').replace(/^[ \t]*\[meter:[^\n]*$/gm, '')
     );
     if (isValidAuthorIntent(updatedIntent)) {
-      writeTextNormalized(path.join(repoDir, 'author_intent.md'), updatedIntent + '\n');
+      const intentPath = path.join(repoDir, 'author_intent.md');
+      const previous = fs.existsSync(intentPath) ? readTextNormalized(intentPath) : '';
+      writeTextNormalized(intentPath, preserveIntentSections(previous, updatedIntent) + '\n');
       this.pendingNotes = [];
     } else if (tokensBefore < this.actConsolidateThreshold) {
       // Natural act break with an unusable rewrite: keep the session and retry later.
@@ -1033,6 +1088,7 @@ async draftArcBeats(
     this.persistMessages();
     this.lastReportedTokens = 0;
     this.pendingActBreak = false;
+    this.scenesSinceConsolidation = 0;
     // The new transcript is already saved; a server without slot actions just keeps its old cache.
     try { await this.options.client.eraseSlot(this.options.scheduler.resolveSlot('showrunner'), signal); }
     catch (error) { if (!isUnsupportedSlotErase(error)) throw error; }
