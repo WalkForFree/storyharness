@@ -7,7 +7,7 @@ import { countTokens, initStoryRepo, lintRepo, loadDebts, readTextNormalized, wr
 import { Slot2AgentRunner } from '@story-harness/llm';
 import { CycleAEngine, SessionZeroService, Slot0Writer, Slot1Session, Slot2Service } from '../src/index.ts';
 import { derivePreloadBudget, fetchSlotCtx } from '../src/preloadBudget.ts';
-import { mapReply, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
+import { routeAll, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
 
 const mock: MockCycleServer = startMockCycleServer();
 const tempDirs: string[] = [];
@@ -28,7 +28,7 @@ function services(nCtx?: number) {
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   if (nCtx) client.fetchProps = async () => ({ nCtx, totalSlots: 1, source: 'props' });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
-  return { client, scheduler, slot2Service: new Slot2Service({ client, scheduler }) };
+  return { client, scheduler, slot2Service: new Slot2Service({ client, scheduler, archiveCacheDir: path.join(repo(), '.archive-cache') }) };
 }
 
 function capture(slotId: number, content: string): { messages: Messages } {
@@ -88,16 +88,17 @@ it('lists archives/ paths in the snapshot without preloading prose, or (none)', 
   expect(snapshot).not.toContain('SECTION_PROSE');
 });
 
-it('entity mapping sends each section in full, without the INDEX or agent tools', async () => {
+it('entity routing sends each section in full, without the INDEX or agent tools', async () => {
   const dir = repo();
   const { slot2Service } = services();
   const bible = ['# Bible', '## Cast', ...Array.from({ length: 120 }, (_, i) => `fact ${i}`)].join('\n') + '\n';
   const seen: string[] = [];
-  mock.genesis.map = (user) => { seen.push(user); return mapReply([]); };
+  mock.genesis.route = (user) => { seen.push(user); return routeAll(user, 'mara'); };
   await slot2Service.ingestArchive(dir, { sourceName: 'long', type: 'md', bibleText: bible });
   await slot2Service.seedArchiveEntities(dir);
   const cast = readTextNormalized(path.join(dir, 'archives', 'long', 'sections', '002_cast.md')).trim();
-  expect(seen.some((user) => user.includes(cast))).toBe(true);
+  const routed = seen.join('\n');
+  for (let i = 0; i < 120; i++) expect(routed).toContain(`fact ${i}`);
   expect(seen.join('\n')).not.toContain('## Sections');
   expect(mock.requests.filter((r) => r.body && 'tools' in r.body)).toHaveLength(0);
 });

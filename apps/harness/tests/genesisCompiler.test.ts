@@ -6,8 +6,9 @@ import { LlamaClient, SlotScheduler } from '@story-harness/llm';
 import { countTokens, expandDesk, initStoryRepo, lintRepo, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { SessionZeroService, Slot1Session, Slot2Service } from '../src/index.ts';
 import { preserveIntentSections } from '../src/authorIntent.ts';
-import { emptyBrief, projectClaimBatch, routeClaims, trimSummaryAtBoundary, validateClaimPartition, writeSeededDesks } from '../src/genesisSeeding.ts';
-import { echoReduce, mapReply, startMockCycleServer, type MockClaim } from './mockCycleServer.ts';
+import { emptyBrief, trimSummaryAtBoundary, writeSeededDesks } from '../src/genesisSeeding.ts';
+import { dedupeBullets, distill, mergeRoutes, numberBlocks, parseBullets, parseRanges, readRouteSection, sortEntity, type RouteSection } from '../src/genesisPasses.ts';
+import { echoDistill, routeAll, sortBullets, startMockCycleServer } from './mockCycleServer.ts';
 
 const mock = startMockCycleServer();
 const dirs: string[] = [];
@@ -45,17 +46,45 @@ function setup() {
 const read = (dir: string, file: string) => readTextNormalized(path.join(dir, file));
 
 /** The two sections repeat each other, as the bug report's bible did. */
-const CLAIMS: MockClaim[] = [
-  [['elias'], 'Elias is left-handed.'],
-  [['the_ledger'], 'The ledger records every debt.'],
-  [['ledger'], 'the ledger records every debt.'],
-  [['elias'], '[P7] Elias starts drinking and opens a second inn.', 'FACT'],
-  [['elias'], 'Maybe Elias had a twin? Not decided.', 'IDEA'],
-  [['elias'], 'Elias once burned a ledger page.', 'SECRET'],
-  [['kethra', 'world'], 'Kethra believes the inn is cursed.', 'BELIEF'],
-  [[], 'Nobody knows who built the inn.'],
-  [[], 'Write in close third person.', 'CRAFT'],
-];
+const BIBLE = `# Bible
+## Cast
+- Elias is left-handed.
+
+- The ledger records every debt.
+
+- [P7] Elias starts drinking and opens a second inn.
+
+- OPEN|Maybe Elias had a twin?
+
+- SECRET|Elias once burned a ledger page.
+
+- BELIEF(kethra)|The inn is cursed.
+
+## Again
+- the ledger records every debt.
+
+- Nobody knows who built the inn.
+
+- Write in close third person.
+`;
+
+/** Routes each block by what it says. */
+function route(user: string): string {
+  const reply = (text: string) => {
+    const buckets = new Map<string, string[]>();
+    for (const [, id, body] of text.matchAll(/^\[(B\d+)\] (.*)$/gm)) {
+      const names = /twin/.test(body!) ? ['elias [open]']
+        : /third person/.test(body!) ? ['craft']
+          : /cursed/.test(body!) ? ['new:kethra']
+            : /Nobody knows/.test(body!) ? ['world']
+              : /Elias/.test(body!) ? ['elias'] : ['ledger'];
+      for (const name of names) buckets.set(name, [...(buckets.get(name) ?? []), id!]);
+    }
+    return [...buckets].map(([name, ids]) => `${name}: ${ids.join(', ')}`).join('\n');
+  };
+  const sections = user.split(/^=== SECTION \d+ ===$/m);
+  return sections.length === 1 ? reply(user) : sections.slice(1).map((t, i) => `=== SECTION ${i + 1} ===\n${reply(t)}`).join('\n');
+}
 
 async function ignite(premise = 'An inn.') {
   const env = setup();
@@ -63,7 +92,7 @@ async function ignite(premise = 'An inn.') {
     entity_kinds: ['character', 'item', 'setting'], time_scheme: 'phases', epistemic_cues: '',
     seed_entities: [{ slug: 'elias', kind: 'character' }, { slug: 'the_ledger', kind: 'item' }],
   });
-  mock.genesis.map = () => mapReply(CLAIMS);
+  mock.genesis.route = route;
   mock.genesis.project = () => JSON.stringify({
     t0_state: 'Opening night at the inn.',
     established_prior_and_now: ['[P1] Opening night'],
@@ -71,44 +100,35 @@ async function ignite(premise = 'An inn.') {
     excluded_by_premise: [],
     projection_notes: 'Linear phases.',
   });
-  mock.genesis.project_claims = (user) => {
-    const active_ids: number[] = [];
-    const deferred_ids: number[] = [];
-    for (const m of user.matchAll(/^\[(\d+)\] \[[A-Z]+\] (.+)$/gm)) {
-      const id = Number(m[1]);
-      if (m[2]!.includes('[P7]')) deferred_ids.push(id);
-      else active_ids.push(id);
-    }
-    return JSON.stringify({ active_ids, deferred_ids, excluded_ids: [] });
-  };
   mock.enqueueChat(2, { content: INTENT });
-  const bibleText = ['# Bible', '## Cast', ...Array(60).fill('cast'), '## Arcs', ...Array(60).fill('later')].join('\n');
-  await env.sessionZero.igniteStory(env.dir, { premise, seedArchive: { sourceName: 'bible', type: 'md', bibleText } });
+  await env.sessionZero.igniteStory(env.dir, { premise, seedArchive: { sourceName: 'bible', type: 'md', bibleText: BIBLE } });
   return env;
 }
 
 const publicPart = (text: string) => text.replace(/### Showrunner[\s\S]*?(?=### Stage)/, '');
 
-it('keeps FUTURE, IDEA, SECRET and BELIEF out of Invariants, Stage and everything Slot 0 reads', async () => {
-  const reduced: string[] = [];
-  mock.genesis.reduce = (user) => { reduced.push(user); return echoReduce(user); };
+it('keeps later, undecided, secret and believed text out of Invariants, Stage and everything Slot 0 reads', async () => {
+  const distilled: string[] = [];
+  mock.genesis.distill = (user) => { distilled.push(user); return echoDistill(user); };
+  // A sorter that puts everything on stage: the deterministic firewall still holds.
+  mock.genesis.sort = (user) => `INV: ${sortBullets(user).map((b) => b.id).join(', ')}`;
   const { dir } = await ignite();
 
-  // The request that writes Invariants/Stage never even sees withheld claims.
-  for (const user of reduced.filter((u) => u.includes('Sections: Invariants, Stage'))) {
-    expect(user).not.toMatch(/P7|drinking|second inn|twin|burned|cursed/);
-  }
+  // An open block stays with its entity, marked; an author rule reaches no entity.
+  expect(distilled.join('\n')).toMatch(/\[open\] .*Maybe Elias had a twin/);
+  expect(distilled.join('\n')).not.toContain('third person');
   const stage = expandDesk(dir, 'desk_stage.md').expandedText;
   expect(stage).toContain('Elias is left-handed.');
   expect(stage).not.toMatch(/P7|drinking|second inn|twin|burned|cursed/);
   for (const name of ['elias', 'kethra', 'the_ledger', 'world']) {
     expect(publicPart(read(dir, `entities/${name}.md`))).not.toMatch(/P7|drinking|second inn|twin|burned|cursed/);
   }
-  const elias = read(dir, 'entities/elias.md');
-  expect(elias).toContain('[P7] Elias starts drinking');
-  expect(elias).not.toContain('twin');
-  expect(read(dir, 'entities/kethra.md')).toContain('Kethra believes');
-  expect(read(dir, 'entities/world.md')).not.toContain('cursed');
+  expect(read(dir, 'entities/elias.md')).toContain('[P7] Elias starts drinking');
+  expect(read(dir, 'entities/elias.md')).toContain('burned');
+  expect(read(dir, 'brainstorm.md')).toContain('## elias\n- Maybe Elias had a twin?');
+  expect(read(dir, 'entities/elias.md')).not.toContain('twin');
+  expect(read(dir, 'entities/kethra.md')).toContain('- (Belief: kethra) The inn is cursed.');
+  expect(read(dir, 'author_intent.md')).toContain('## Craft Constraints (from archive)\n- Write in close third person.');
   // Nothing about Kethra is open at T0, so she stays off the stage desk.
   expect(read(dir, 'desk_stage.md')).not.toContain('kethra');
 });
@@ -122,17 +142,131 @@ it('writes one file per entity with no repeated facts', async () => {
   expect(lintRepo(dir).errors).toEqual([]);
 });
 
-it('drops a later phase marker that a reduce reply invents for Stage', async () => {
-  mock.genesis.reduce = (user) => user.includes('Sections: Showrunner') ? echoReduce(user)
-    : JSON.stringify({ kind: 'character', invariants: ['Tall.', '[P7] Drinks.'], stage: ['Waiting.'] });
-  const { dir } = await ignite();
-  expect(read(dir, 'entities/elias.md')).not.toContain('[P7] Drinks.');
+it('numbers paragraphs and list items under their headings', () => {
+  const blocks = numberBlocks('# A\nIntro line\nsame paragraph\n\n## B\n- one\n  - child\n- two\n---\n\n```\n# not a heading\n```');
+  expect(blocks.map((b) => [b.id, b.text])).toEqual([
+    [1, 'Intro line\nsame paragraph'], [2, '- one\n  - child'], [3, '- two\n---'], [4, '```\n# not a heading\n```'],
+  ]);
+  expect(blocks[1]!.headings).toEqual(['# A', '## B']);
+  expect(parseRanges('B01-B03, B12, 9-7, junk', 8)).toEqual([1, 2, 3, 7, 8]);
 });
 
-it('normalizes articles and plurals, preferring the seed slug', () => {
-  const ir = JSON.parse(mapReply([[['ledger'], 'a'], [['the_ledgers'], 'b'], [['the_cellar'], 'c'], [['cellars'], 'd']]));
+it('asks again for missed blocks, then files them under world', async () => {
+  const { dir, slot2Service } = setup();
+  writeTextNormalized(path.join(dir, 'archives', 'b', 'a.md'), 'First.\n\nSecond.\n\nThird.\n');
+  const asked: string[] = [];
+  mock.genesis.route = (user) => { asked.push(user); return 'elias: B01'; };
+  const routes: Record<string, unknown> = {};
+  await slot2Service.seedArchiveEntities(dir, { onSectionRouted: (p, r) => { routes[p] = r; } });
+  expect(asked).toHaveLength(2);
+  expect(asked[1]).not.toContain('First.');
+  expect(routes['archives/b/a.md']).toMatchObject({ buckets: { elias: [1], world: [2, 3] } });
+});
+
+it('coalesces tiny sections into one routing call', async () => {
+  const { dir, slot2Service } = setup();
+  for (const name of ['a', 'b', 'c']) writeTextNormalized(path.join(dir, 'archives', 'x', `${name}.md`), `Fact ${name}.\n`);
+  const asked: string[] = [];
+  mock.genesis.route = (user) => { asked.push(user); return routeAll(user, 'mara'); };
+  await slot2Service.seedArchiveEntities(dir);
+  expect(asked).toHaveLength(1);
+  expect(asked[0]).toContain('=== SECTION 3 ===');
+  expect(read(dir, 'entities/mara.md')).toMatch(/Fact a\.[^]*Fact b\.[^]*Fact c\./);
+});
+
+it('merges spellings, carries modifiers per entity and pins overriding blocks last', () => {
+  const { dir } = setup();
+  const section = (name: string, text: string): RouteSection => {
+    writeTextNormalized(path.join(dir, name), text);
+    return readRouteSection(dir, { heading: name, path: name });
+  };
+  const late = section('a.md', 'Revised.\n');
+  const early = section('b.md', 'Old.\n\nMaybe.\n\nTone.\n');
   const brief = { ...emptyBrief(), seed_entities: [{ slug: 'the_ledger', kind: 'item' }] };
-  expect([...routeClaims([['s', ir]], brief).buckets.keys()].sort()).toEqual(['cellar', 'the_ledger']);
+  const merged = mergeRoutes([
+    [late, { hash: late.hash, buckets: { ledger: [1], the_cellar: [1] }, open: {}, override: { ledger: [1] } }],
+    [early, { hash: early.hash, buckets: { the_ledgers: [1, 2], cellars: [1], craft: [3] }, open: { the_ledgers: [2] }, override: {} }],
+  ], brief);
+  expect([...merged.entities.keys()].sort()).toEqual(['cellar', 'the_ledger']);
+  expect(merged.entities.get('the_ledger')!.slices.map((s) => s.blocks.map((b) => [b.text, b.open, b.override])))
+    .toEqual([[['Old.', false, false], ['Maybe.', true, false]], [['Revised.', false, true]]]);
+  expect(merged.craft.flatMap((s) => s.blocks.map((b) => b.text))).toEqual(['Tone.']);
+});
+
+it('reads modifiers on either side of the colon without replacing the target', async () => {
+  const { dir, slot2Service } = setup();
+  writeTextNormalized(path.join(dir, 'archives', 'b', 'a.md'), 'One.\n\nTwo.\n\nThree.\n');
+  mock.genesis.route = () => 'kethra [open]: B01-B02\nworld: B03 [override]';
+  const routes: Record<string, unknown> = {};
+  await slot2Service.seedArchiveEntities(dir, { onSectionRouted: (p, r) => { routes[p] = r; } });
+  expect(routes['archives/b/a.md']).toMatchObject({ buckets: { kethra: [1, 2], world: [3] }, open: { kethra: [1, 2] }, override: { world: [3] } });
+});
+
+it('keeps kind, holder and override apart, and dedupes under the most restrictive kind', () => {
+  const bullets = parseBullets([
+    '- FACT [override]|Doors are iron.', 'FACT|[override] The bell is bronze.', 'BELIEF(kethra)|The inn is cursed.', 'BELIEF(elias)|the inn is cursed',
+    'FACT|The key is brass.', '**SECRET(elias)**|the key is brass', 'OPEN|The well may be dry.', 'CRAFT|Stay sparse.', 'chatter',
+  ].join('\n'));
+  expect(dedupeBullets(bullets)).toEqual([
+    { tag: 'BELIEF', holder: 'kethra, elias', text: 'The inn is cursed.' },
+    { tag: 'SECRET', holder: 'elias', text: 'The key is brass.' },
+    { tag: 'OPEN', text: 'The well may be dry.' },
+    { tag: 'CRAFT', text: 'Stay sparse.' },
+    { tag: 'FACT', override: true, text: 'Doors are iron.' },
+    { tag: 'FACT', override: true, text: 'The bell is bronze.' },
+  ]);
+  // A passage marker copied into a FACT line keeps it out of canon.
+  expect(parseBullets('FACT|[open] - A twin exists.')).toEqual([{ tag: 'OPEN', text: 'A twin exists.' }]);
+  // A later decision settles an earlier proposal.
+  expect(dedupeBullets(parseBullets('OPEN|The well is dry.\nFACT [override]|The well is dry.'))).toEqual([{ tag: 'FACT', override: true, text: 'The well is dry.' }]);
+});
+
+it('asks again for a missing belief holder', async () => {
+  const { client, scheduler } = setup();
+  let calls = 0;
+  mock.genesis.distill = () => (calls++ === 0 ? 'BELIEF|Cursed.' : 'BELIEF(kethra)|Cursed.');
+  expect(await distill({ client, scheduler }, 'Entity: inn\n\n### Source: a.md (B01)\nx')).toEqual([{ tag: 'BELIEF', holder: 'kethra', text: 'Cursed.' }]);
+  expect(calls).toBe(2);
+});
+
+it('leaves a changeable state in Stage even when nothing is immutable', async () => {
+  const { dir, slot2Service } = setup();
+  writeTextNormalized(path.join(dir, 'archives', 'b', 'a.md'), 'Now: in debt bondage.\n');
+  const sessionZero = new SessionZeroService({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }), slot2Service });
+  mock.enqueueChat(2, { content: INTENT });
+  await sessionZero.igniteStory(dir, { premise: 'A debt.' });
+  expect(read(dir, 'entities/mara.md')).toContain('## Invariants\n## Epoch: main\n### Showrunner\n### Stage\n- Now: in debt bondage.');
+  expect(read(dir, 'desk_stage.md')).toContain('[[entities/mara.md#main/Stage]]');
+});
+
+it('retries an empty open sort, fails unlisted bullets closed and never prefixes Believes', async () => {
+  const { client, scheduler } = setup();
+  let calls = 0;
+  mock.genesis.sort = () => (calls++ === 0 ? 'SHOW: 1-4' : 'INV: 1\nSTAGE: 2, 3\nSHOW: 3');
+  const passages = { slug: 'ward', kind: 'rule', aliases: [], slices: [] };
+  const { entity } = await sortEntity({ client, scheduler }, passages, [
+    { tag: 'FACT', text: 'Iron breaks it.' }, { tag: 'FACT', text: 'It is lit.' },
+    { tag: 'FACT', text: 'It will fail.' }, { tag: 'BELIEF', holder: 'townsfolk', text: 'It is holy.' },
+  ], { premise: '', authorIntent: '', entityKinds: [] });
+  expect(calls).toBe(2);
+  expect(entity.invariants).toEqual(['- Iron breaks it.']);
+  expect(entity.stage).toEqual(['- It is lit.']);
+  expect(entity.showrunner).toEqual(['- It will fail.', '- (Belief: townsfolk) It is holy.']);
+});
+
+it('reports every model stage of a genesis, not only routing', async () => {
+  const { dir, sessionZero } = setup();
+  const seen: Array<{ stage: string; done: number; total: number }> = [];
+  mock.enqueueChat(2, { content: INTENT });
+  await sessionZero.igniteStory(dir, {
+    premise: 'A watch.', seedArchive: { sourceName: 'bible', type: 'md', bibleText: BIBLE },
+    onProgress: (ev) => { if (ev.type === 'stage') seen.push(ev); },
+  });
+  expect([...new Set(seen.map((e) => e.stage))]).toEqual(['brief', 'route', 'distill', 'project', 'sort', 'threads', 'desks', 'sessions']);
+  for (const stage of new Set(seen.map((e) => e.stage))) {
+    const last = seen.filter((e) => e.stage === stage).at(-1)!;
+    expect(last.done).toBe(last.total);
+  }
 });
 
 it('omitOverflow drops archive pointers first and keeps entities and debts; off by default', () => {
@@ -220,25 +354,19 @@ it('preserveIntentSections handles heading-style boundaries and a rewritten T0',
   expect(after).not.toContain('## Other');
 });
 
-it('caches Layer 1 per archive across different Premises and does not invalidate when adding a second archive', async () => {
+it('re-runs only the projection and sort for a new premise', async () => {
   const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'layer1-cache-'));
   dirs.push(cacheDir);
   const bibleText = '# Bible\n## Cast\nElias keeps the ledger.\n';
 
-  let briefCalls = 0;
-  let mapCalls = 0;
-  let projectCalls = 0;
-  mock.genesis.brief = () => { briefCalls++; return JSON.stringify({ entity_kinds: ['character'], time_scheme: 'phases', epistemic_cues: '', seed_entities: [{ slug: 'elias', kind: 'character' }] }); };
-  mock.genesis.map = () => { mapCalls++; return mapReply([[['elias'], 'Elias keeps the ledger.'], [['elias'], '[P7] Elias burns the ledger.']]); };
-  mock.genesis.project = () => { projectCalls++; return JSON.stringify({ t0_state: 'Opening night.', established_prior_and_now: ['[P1]'], deferred_after_t0: ['[P7]'], excluded_by_premise: [], projection_notes: '' }); };
+  const calls = { brief: 0, route: 0, distill: 0, project: 0, sort: 0 };
+  for (const name of Object.keys(calls) as Array<keyof typeof calls>) {
+    const inner = mock.genesis[name];
+    mock.genesis[name] = (user: string) => { calls[name]++; return inner(user) as string; };
+  }
 
   const runWithPremise = async (premise: string, extraArchive = false) => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cache-repo-'));
-    dirs.push(dir);
-    initStoryRepo(dir);
-    fs.appendFileSync(path.join(dir, '.git', 'config'), '\n[user]\n\tname = T\n\temail = t@example.test\n');
-    const client = new LlamaClient({ baseUrl: mock.baseUrl });
-    const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
+    const { dir, client, scheduler } = setup();
     const slot2Service = new Slot2Service({ client, scheduler, archiveCacheDir: cacheDir });
     const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
     await slot2Service.ingestArchive(dir, { sourceName: 'bible', type: 'md', bibleText });
@@ -247,66 +375,15 @@ it('caches Layer 1 per archive across different Premises and does not invalidate
     }
     mock.enqueueChat(2, { content: INTENT });
     await sessionZero.igniteStory(dir, { premise });
-    return dir;
   };
 
   await runWithPremise('Premise A: opening night.');
-  expect([briefCalls, mapCalls, projectCalls]).toEqual([1, 1, 1]);
-
-  // Second run with different Premise: 0 Brief/Map calls, Layer 2 re-projects.
+  expect(calls).toEqual({ brief: 1, route: 1, distill: 1, project: 1, sort: 1 });
   await runWithPremise('Premise B: alternate start.');
-  expect([briefCalls, mapCalls, projectCalls]).toEqual([1, 1, 2]);
-
-  // Adding a second archive does NOT invalidate the first archive's cache (only the new archive runs Layer 1).
+  expect(calls).toEqual({ brief: 1, route: 1, distill: 1, project: 2, sort: 2 });
+  // A second archive is briefed and routed on its own; only the changed entity is distilled again.
   await runWithPremise('Premise C: with lore.', true);
-  expect([briefCalls, mapCalls, projectCalls]).toEqual([2, 2, 3]);
-});
-
-it('fails closed to deferred (Call B) on missing/conflicting IDs after one retry and drops excluded_ids', async () => {
-  const part = validateClaimPartition(4, {
-    active_ids: [0, 1, 99],
-    deferred_ids: [1, 2],
-    excluded_ids: [],
-  });
-  expect([...part.active]).toEqual([0]);
-  expect([...part.deferred]).toEqual([2]);
-  expect(part.unresolved).toEqual([1, 3]);
-
-  const { client, scheduler } = setup();
-  let calls = 0;
-  mock.genesis.project_claims = () => {
-    calls++;
-    // First call omits 2 and conflicts on 1; retry resolves 1 to excluded and still omits 2 (idx 1 in retry).
-    return calls === 1
-      ? JSON.stringify({ active_ids: [0, 1], deferred_ids: [1], excluded_ids: [] })
-      : JSON.stringify({ active_ids: [], deferred_ids: [], excluded_ids: [0] });
-  };
-  const spec = { t0_state: 'Now.', established_prior_and_now: [], deferred_after_t0: [], excluded_by_premise: [], projection_notes: '' };
-  const batch = [
-    { id: 0, source: 's', claim: { entities: ['elias'], claim: 'Active fact.', tag: 'FACT' as const } },
-    { id: 1, source: 's', claim: { entities: ['elias'], claim: 'Excluded fact.', tag: 'FACT' as const } },
-    { id: 2, source: 's', claim: { entities: ['elias'], claim: 'Still missing.', tag: 'OVERRIDE' as const } },
-  ];
-  const res = await projectClaimBatch({ client, scheduler }, spec, batch);
-  expect(calls).toBe(2);
-  expect(res.active).toEqual([0]);
-  expect(res.excluded).toEqual([1]);
-  expect(res.deferred).toEqual([2]);
-  expect(res.unresolvedFailClosedCount).toBe(1);
-
-  const ir = JSON.parse(mapReply([
-    [['elias'], 'Active fact.', 'FACT'],
-    [['elias'], 'Excluded fact.', 'FACT'],
-    [['elias'], 'Deferred override.', 'OVERRIDE'],
-  ]));
-  const routed = routeClaims([['s', ir]], emptyBrief(), [], {
-    activeIds: new Set([0]),
-    excludedIds: new Set([1]),
-    deferredIds: new Set([2]),
-  });
-  const elias = routed.buckets.get('elias')!;
-  expect(elias.open.map((c) => c.claim)).toEqual(['Active fact.']);
-  expect(elias.withheld.map((c) => c.claim)).toEqual(['Deferred override.']);
+  expect([calls.brief, calls.route, calls.distill]).toEqual([2, 2, 2]);
 });
 
 it('trims multi-chunk INDEX summaries at clause boundaries, never mid-phrase', () => {

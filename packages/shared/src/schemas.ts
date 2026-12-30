@@ -400,16 +400,19 @@ export type ArchiveBrief = z.infer<typeof ArchiveBriefSchema>;
 export const WorkReadingBriefSchema = ArchiveBriefSchema;
 export type WorkReadingBrief = ArchiveBrief;
 
-export const CLAIM_TAGS = ['FACT', 'SECRET', 'BELIEF', 'OVERRIDE', 'IDEA', 'CRAFT'] as const;
+export const CLAIM_TAGS = ['FACT', 'BELIEF', 'SECRET', 'CRAFT', 'OPEN'] as const;
 export type ClaimTag = (typeof CLAIM_TAGS)[number];
 
-/** Genesis Layer 1 output for one archive chunk. Kept flat so it compiles to a safe GBNF grammar. */
-export const MapChunkOutputSchema = z.object({
-  summary: z.string(),
-  claims: z.array(z.object({ entities: z.array(z.string()), claim: z.string(), tag: z.enum(CLAIM_TAGS) })),
+/** Genesis Pass 0 output for one archive section: which numbered blocks belong to which bucket. */
+export const SectionRouteSchema = z.object({
+  /** Hash of the section text the block numbers refer to. */
+  hash: z.string(),
+  buckets: z.record(z.string(), z.array(z.number().int().positive())),
+  /** Modifiers per bucket: the subset of its blocks that is undecided, or revises earlier text. */
+  open: z.record(z.string(), z.array(z.number().int().positive())),
+  override: z.record(z.string(), z.array(z.number().int().positive())),
 });
-export type MapChunkOutput = z.infer<typeof MapChunkOutputSchema>;
-export type MapClaim = MapChunkOutput['claims'][number];
+export type SectionRoute = z.infer<typeof SectionRouteSchema>;
 
 /** Genesis Layer 2A output: projects User Premise + Author Intent onto the work's timeline/branches. */
 export const ProjectionSpecSchema = z.object({
@@ -420,11 +423,3 @@ export const ProjectionSpecSchema = z.object({
   projection_notes: z.string(),
 });
 export type ProjectionSpec = z.infer<typeof ProjectionSpecSchema>;
-
-/** Genesis Layer 2B output: explicit partition of numbered claims (no silent default). */
-export const ProjectedClaimIdsSchema = z.object({
-  active_ids: z.array(z.number().int().nonnegative()),
-  deferred_ids: z.array(z.number().int().nonnegative()),
-  excluded_ids: z.array(z.number().int().nonnegative()),
-});
-export type ProjectedClaimIds = z.infer<typeof ProjectedClaimIdsSchema>;

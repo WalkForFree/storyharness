@@ -2,12 +2,11 @@
  * Story Genesis as single-job model calls: each call has one small prompt and one output,
  * and TypeScript owns the file layout, schema keys and wikilinks.
  */
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import { z } from 'zod';
-import type { LlamaClient, SlotScheduler } from '@story-harness/llm';
+import type { LlamaClient, SlotScheduler, Slot2ProgressEvent } from '@story-harness/llm';
 import {
   countTokens,
   DESK_BUDGETS,
@@ -22,17 +21,11 @@ import {
 } from '@story-harness/repo';
 import {
   ArchiveBriefSchema,
-  CLAIM_TAGS,
   DebtEntrySchema,
-  MapChunkOutputSchema,
-  ProjectedClaimIdsSchema,
   ProjectionSpecSchema,
   type ArchiveBrief,
   type DebtEntry,
   type GenesisTaxonomyConfig,
-  type MapChunkOutput,
-  type MapClaim,
-  type ProjectedClaimIds,
   type ProjectionSpec,
 } from '@story-harness/shared';
 import { loadPrompt } from './prompts.ts';
@@ -58,7 +51,7 @@ interface CallOptions {
   reasoningBudgetTokens?: number;
 }
 
-async function call(
+export async function call(
   ctx: GenesisCallContext,
   phase: string,
   system: string,
@@ -115,8 +108,24 @@ async function callJson<T>(
 }
 
 const stringArray = { type: 'array', items: { type: 'string' } };
-const stripLinks = (text: string) => text.replace(/\[\[([^\]]*)\]\]/g, '$1');
-const toSlug = (value: string) => value.toLowerCase().replace(/\.md$/, '').replace(/^.*\//, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+export const stripLinks = (text: string) => text.replace(/\[\[([^\]]*)\]\]/g, '$1');
+export const toSlug = (value: string) => value.toLowerCase().replace(/\.md$/, '').replace(/^.*\//, '').replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+
+/** Reports a stage now; the returned function counts finished units. A stage with no work is silent. */
+export function reportStage(
+  onProgress: ((ev: Slot2ProgressEvent) => void) | undefined,
+  stage: string,
+  label: string,
+  total = 1
+): (units?: number) => void {
+  let done = 0;
+  const emit = () => { if (total > 0) onProgress?.({ type: 'stage', stage, label, done, total }); };
+  emit();
+  return (units = 1) => {
+    done = Math.min(total, done + units);
+    emit();
+  };
+}
 
 // ---------------------------------------------------------------------------
 // Archive section selection
@@ -241,7 +250,7 @@ function isPlaceholder(line: string): boolean {
 
 const indentOf = (line: string) => line.length - line.trimStart().length;
 
-const bulletKey = (item: string) =>
+export const bulletKey = (item: string) =>
   item.split('\n').map((l) => l.replace(BULLET_MARKER, '').replace(/\*\*|__/g, '').replace(/\s+/g, ' ').trim().toLowerCase()).join('\n');
 
 /**
@@ -495,7 +504,7 @@ export async function seedEntitiesFromFile(
 // Compiler Layer 1A: Archive Reading Brief (T0-independent)
 // ---------------------------------------------------------------------------
 
-export const IR_SCHEMA_VERSION = 2;
+export const IR_SCHEMA_VERSION = 4;
 
 const BRIEF_JSON_SCHEMA = {
   type: 'object',
@@ -516,6 +525,31 @@ const BRIEF_JSON_SCHEMA = {
   required: ['entity_kinds', 'time_scheme', 'epistemic_cues', 'seed_entities'],
   additionalProperties: false,
 };
+
+const DEFAULT_ARCHIVE_CACHE_DIR = path.resolve(import.meta.dir, '../.state/archive-ir');
+
+export function resolveArchiveCacheDir(cacheDir?: string): string {
+  return cacheDir ?? DEFAULT_ARCHIVE_CACHE_DIR;
+}
+
+/** Changes with the archive's text, the brief prompt or the T0-free taxonomy; never with the premise. */
+export function computeBriefCacheKey(
+  repoDir: string,
+  archiveDir: string,
+  promptsDir?: string,
+  taxonomy?: GenesisTaxonomyConfig
+): string {
+  const sections = listArchiveSections(repoDir, archiveDir)
+    .map((s) => ({ rel: s.path.slice(archiveDir.length + 1), content: readTextNormalized(path.join(repoDir, s.path)) }))
+    .sort((a, b) => a.rel.localeCompare(b.rel));
+  const payload = JSON.stringify({
+    version: IR_SCHEMA_VERSION,
+    briefPrompt: loadPrompt('genesis_brief', promptsDir),
+    taxonomy: [taxonomy?.entity_kinds ?? [], taxonomy?.epistemic_notes ?? '', taxonomy?.time_notes ?? ''],
+    sections,
+  });
+  return new Bun.CryptoHasher('sha256').update(payload).digest('hex');
+}
 
 export function taxonomyBlock(taxonomy?: GenesisTaxonomyConfig, includeT0 = true): string {
   if (!taxonomy) return '';
@@ -581,125 +615,11 @@ export function mergeBriefs(briefs: ArchiveBrief[]): ArchiveBrief {
 }
 
 // ---------------------------------------------------------------------------
-// Per-Archive Layer 1 Cache (apps/harness/.state/archive-ir/<sha256>.json)
+// Text helpers shared by the compiler passes
 // ---------------------------------------------------------------------------
-
-const DEFAULT_ARCHIVE_CACHE_DIR = path.resolve(import.meta.dir, '../.state/archive-ir');
-
-export function resolveArchiveCacheDir(cacheDir?: string): string {
-  return cacheDir ?? DEFAULT_ARCHIVE_CACHE_DIR;
-}
-
-const ArchiveLayer1CacheSchema = z.object({
-  version: z.literal(IR_SCHEMA_VERSION),
-  brief: ArchiveBriefSchema,
-  map_ir: z.record(z.string(), MapChunkOutputSchema),
-});
-
-export function computeArchiveCacheKey(
-  repoDir: string,
-  archiveDir: string,
-  promptsDir?: string,
-  taxonomy?: GenesisTaxonomyConfig,
-  maxChunkTokens = MAP_CHUNK_TOKENS
-): string {
-  const sections = listArchiveSections(repoDir, archiveDir)
-    .map((s) => ({
-      rel: s.path.slice(archiveDir.length + 1).replace(/\\/g, '/'),
-      content: readTextNormalized(path.join(repoDir, s.path)),
-    }))
-    .sort((a, b) => a.rel.localeCompare(b.rel));
-  const briefPrompt = loadPrompt('genesis_brief', promptsDir);
-  const mapPrompt = loadPrompt('genesis_map', promptsDir);
-  const nonT0Taxonomy = taxonomy
-    ? {
-        entity_kinds: taxonomy.entity_kinds ?? [],
-        epistemic_notes: taxonomy.epistemic_notes ?? '',
-        time_notes: taxonomy.time_notes ?? '',
-      }
-    : null;
-  const payload = JSON.stringify({
-    version: IR_SCHEMA_VERSION,
-    maxChunkTokens,
-    briefPrompt,
-    mapPrompt,
-    nonT0Taxonomy,
-    sections,
-  });
-  return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
-}
-
-export function readArchiveLayer1Cache(
-  cacheDir: string,
-  key: string,
-  archiveDir: string,
-  expectedSectionPaths: string[]
-): { brief: ArchiveBrief; map_ir: Record<string, MapChunkOutput> } | undefined {
-  const file = path.join(cacheDir, `${key}.json`);
-  if (!fs.existsSync(file)) return undefined;
-  try {
-    const parsed = ArchiveLayer1CacheSchema.safeParse(JSON.parse(readTextNormalized(file)));
-    if (!parsed.success) return undefined;
-    const prefix = `${archiveDir}/`;
-    const map_ir: Record<string, MapChunkOutput> = {};
-    for (const [rel, ir] of Object.entries(parsed.data.map_ir)) {
-      map_ir[`${prefix}${rel}`] = ir;
-    }
-    if (!expectedSectionPaths.every((p) => p in map_ir)) return undefined;
-    return { brief: parsed.data.brief, map_ir };
-  } catch {
-    return undefined;
-  }
-}
-
-export function writeArchiveLayer1Cache(
-  cacheDir: string,
-  key: string,
-  archiveDir: string,
-  brief: ArchiveBrief,
-  mapIr: Record<string, MapChunkOutput>
-): void {
-  const prefix = `${archiveDir}/`;
-  const relativeIr: Record<string, MapChunkOutput> = {};
-  for (const [fullPath, ir] of Object.entries(mapIr)) {
-    if (fullPath.startsWith(prefix)) {
-      relativeIr[fullPath.slice(prefix.length).replace(/\\/g, '/')] = ir;
-    }
-  }
-  fs.mkdirSync(cacheDir, { recursive: true });
-  writeTextNormalized(
-    path.join(cacheDir, `${key}.json`),
-    JSON.stringify({ version: IR_SCHEMA_VERSION, brief, map_ir: relativeIr }, null, 2) + '\n'
-  );
-}
-
-// ---------------------------------------------------------------------------
-// Compiler Layer 1B: T0-independent sub-chunked map
-// ---------------------------------------------------------------------------
-
-export const MAP_CHUNK_TOKENS = 950;
-const MAP_MAX_TOKENS = 4096;
-
-const MAP_JSON_SCHEMA = {
-  type: 'object',
-  properties: {
-    summary: { type: 'string' },
-    claims: {
-      type: 'array',
-      items: {
-        type: 'object',
-        properties: { entities: stringArray, claim: { type: 'string' }, tag: { type: 'string', enum: CLAIM_TAGS } },
-        required: ['entities', 'claim', 'tag'],
-        additionalProperties: false,
-      },
-    },
-  },
-  required: ['summary', 'claims'],
-  additionalProperties: false,
-};
 
 /** Cuts one oversized block at lines, then sentences, then characters. */
-function splitBlock(text: string, max: number): string[] {
+export function splitBlock(text: string, max: number): string[] {
   if (countTokens(text) <= max) return [text];
   for (const [pattern, glue] of [[/\n/, '\n'], [/(?<=[.!?。！？])\s+/, ' ']] as const) {
     const parts = text.split(pattern);
@@ -719,44 +639,6 @@ function splitBlock(text: string, max: number): string[] {
   return Array.from({ length: Math.ceil(text.length / size) }, (_, i) => text.slice(i * size, (i + 1) * size));
 }
 
-/**
- * Splits a section in memory on paragraph boundaries. Every continuation chunk repeats the
- * headings in force, so a later-phase passage never loses the heading that says it is later.
- */
-export function splitIntoChunks(text: string, max = MAP_CHUNK_TOKENS): string[] {
-  if (countTokens(text) <= max) return [text];
-  const headings: Array<{ level: number; line: string }> = [];
-  const blocks: Array<{ text: string; context: string[] }> = [];
-  for (const paragraph of text.split(/\n\s*\n|\n(?=#{1,6}\s)/)) {
-    if (!paragraph.trim()) continue;
-    const context = headings.map((h) => h.line);
-    const own = paragraph.match(/^\s*(#{1,6})\s/)?.[1]?.length;
-    for (const [i, part] of splitBlock(paragraph, max).entries()) {
-      blocks.push({ text: part, context: i === 0 ? context.filter((_, j) => !own || headings[j]!.level < own) : headings.map((h) => h.line) });
-      for (const line of part.split('\n')) {
-        const level = line.match(/^(#{1,6})\s/)?.[1]?.length;
-        if (!level) continue;
-        while (headings.length > 0 && headings.at(-1)!.level >= level) headings.pop();
-        headings.push({ level, line });
-      }
-    }
-  }
-  const chunks: string[] = [];
-  let current: string[] = [];
-  for (const block of blocks) {
-    if (current.length > 0 && countTokens([...current, block.text].join('\n\n')) > max) {
-      chunks.push(current.join('\n\n'));
-      current = [];
-    }
-    if (current.length === 0 && block.context.length > 0) current.push(block.context.join('\n'));
-    current.push(block.text);
-  }
-  if (current.length > 0) chunks.push(current.join('\n\n'));
-  return chunks;
-}
-
-const oneLine = (text: string) => stripLinks(text).replace(/\s+/g, ' ').trim().replace(/^(?:#+|[-*+])\s+/, '');
-
 /** Trims a summary at a clause or sentence boundary, never mid-phrase. */
 export function trimSummaryAtBoundary(text: string, maxWords = 40): string {
   const cleaned = text.replace(/[\[\]{}]/g, '').replace(/\s+/g, ' ').trim();
@@ -774,37 +656,6 @@ export function trimSummaryAtBoundary(text: string, maxWords = 40): string {
     if (cut > 0) break;
   }
   return (cut > 0 ? sliced.slice(0, cut) : sliced).replace(/[,;:\s]+$/, '').trim();
-}
-
-/** Maps one on-disk section; its chunks' summaries and claims are merged back under its path. */
-export async function mapSection(
-  ctx: GenesisCallContext,
-  repoDir: string,
-  section: ArchiveSection,
-  brief: ArchiveBrief
-): Promise<MapChunkOutput> {
-  const chunks = splitIntoChunks(readTextNormalized(path.join(repoDir, section.path)).trim());
-  const system = loadPrompt('genesis_map', ctx.promptsDir);
-  const summaries: string[] = [];
-  const claims: MapClaim[] = [];
-  for (const [i, chunk] of chunks.entries()) {
-    // Shared context first, so parallel calls can reuse the slot's prefix cache.
-    const user = [
-      `ArchiveBrief:\n${JSON.stringify(brief)}`,
-      '',
-      `SOURCE: ${section.path} — ${section.heading}${chunks.length > 1 ? ` (chunk ${i + 1} of ${chunks.length})` : ''}`,
-      chunk,
-    ].join('\n');
-    const result = await callJson(ctx, 'genesis_map', system, user, 'genesis_map', MAP_JSON_SCHEMA,
-      (value) => MapChunkOutputSchema.parse(value), { temperature: 0.15, maxTokens: MAP_MAX_TOKENS, enableThinking: false });
-    const summary = trimSummaryAtBoundary(oneLine(result.summary), 28);
-    if (summary) summaries.push(summary);
-    claims.push(...result.claims.map((c) => ({ ...c, claim: oneLine(c.claim) })).filter((c) => c.claim));
-  }
-  const combined = summaries.length <= 1
-    ? (summaries[0] ?? '')
-    : trimSummaryAtBoundary(summaries.map((s) => s.replace(/[.;]+$/, '')).join('; '), 45);
-  return { summary: combined, claims };
 }
 
 // ---------------------------------------------------------------------------
@@ -828,50 +679,7 @@ const PROJECTION_SPEC_JSON_SCHEMA = {
   additionalProperties: false,
 };
 
-const PROJECTED_CLAIM_IDS_JSON_SCHEMA = {
-  type: 'object',
-  properties: {
-    active_ids: intArray,
-    deferred_ids: intArray,
-    excluded_ids: intArray,
-  },
-  required: ['active_ids', 'deferred_ids', 'excluded_ids'],
-  additionalProperties: false,
-};
-
-export interface ProjectionResult {
-  spec: ProjectionSpec;
-  activeIds: Set<number>;
-  deferredIds: Set<number>;
-  excludedIds: Set<number>;
-  stats: {
-    activeCount: number;
-    deferredCount: number;
-    excludedCount: number;
-    unresolvedFailClosedCount: number;
-  };
-}
-
-export interface IndexedProjectableClaim {
-  id: number;
-  source: string;
-  claim: MapClaim;
-}
-
-const phaseMarkers = (text: string) => text.match(/\[[^\[\]]{0,12}\d[^\[\]]{0,12}\]/g) ?? [];
-
-/** Collects all FACT and OVERRIDE claims in document order with deterministic integer IDs 0..N-1. */
-export function collectProjectableClaims(mapped: Array<[string, MapChunkOutput]>): IndexedProjectableClaim[] {
-  const out: IndexedProjectableClaim[] = [];
-  for (const [source, ir] of mapped) {
-    for (const claim of ir.claims) {
-      if (claim.tag === 'FACT' || claim.tag === 'OVERRIDE') {
-        out.push({ id: out.length, source, claim });
-      }
-    }
-  }
-  return out;
-}
+export const phaseMarkers = (text: string) => text.match(/\[[^\[\]]{0,12}\d[^\[\]]{0,12}\]/g) ?? [];
 
 /** Layer 2A: projects User Premise + Author Intent onto the archive's timeline/branches. */
 export async function projectWork(
@@ -879,7 +687,8 @@ export async function projectWork(
   repoDir: string,
   premise: string,
   authorIntent: string,
-  mapped: Array<[string, MapChunkOutput]>,
+  /** Distilled in-world bullets; only overrides and phase-marked ones are excerpted. */
+  bullets: Array<{ tag: string; text: string; override?: boolean }>,
   taxonomy?: GenesisTaxonomyConfig
 ): Promise<ProjectionSpec> {
   const indexSummaries = listArchiveDirs(repoDir)
@@ -889,21 +698,12 @@ export async function projectWork(
     })
     .filter(Boolean)
     .join('\n\n');
-  const mapSummaries = mapped
-    .filter(([, ir]) => ir.summary.trim().length > 0)
-    .map(([src, ir]) => `- ${src}: ${ir.summary.trim()}`)
-    .join('\n');
-
   const temporalClaims: string[] = [];
-  for (const [, ir] of mapped) {
-    for (const c of ir.claims) {
-      if (c.tag === 'IDEA' || c.tag === 'CRAFT') continue;
-      if (c.tag === 'OVERRIDE' || phaseMarkers(c.claim).length > 0) {
-        const line = `- [${c.tag}] ${c.claim}`;
-        if (countTokens([...temporalClaims, line].join('\n')) > PROJECT_EXCERPT_TOKENS) break;
-        temporalClaims.push(line);
-      }
-    }
+  for (const c of bullets) {
+    if (!c.override && phaseMarkers(c.text).length === 0) continue;
+    const line = `- [${c.tag}${c.override ? ', override' : ''}] ${c.text}`;
+    if (countTokens([...temporalClaims, line].join('\n')) > PROJECT_EXCERPT_TOKENS) break;
+    temporalClaims.push(line);
   }
 
   const user = [
@@ -911,7 +711,7 @@ export async function projectWork(
     ...(taxonomy?.t0_override ? ['', `T0 override (binding): ${taxonomy.t0_override}`] : []),
     '',
     `author_intent.md:\n${stripLinks(authorIntent).trim() || '(none)'}`,
-    ...(indexSummaries ? ['', `Archive INDEX:\n${indexSummaries}`] : mapSummaries ? ['', `Archive summaries:\n${mapSummaries}`] : []),
+    ...(indexSummaries ? ['', `Archive INDEX:\n${indexSummaries}`] : []),
     ...(temporalClaims.length > 0 ? ['', `Temporal / milestone claims excerpt:\n${temporalClaims.join('\n')}`] : []),
   ].join('\n');
 
@@ -927,404 +727,28 @@ export async function projectWork(
   );
 }
 
-/**
- * Validates explicit coverage of every ID 0..batchSize-1.
- * Out-of-range IDs are ignored; missing or conflicting IDs are returned in `unresolved`.
- */
-export function validateClaimPartition(
-  batchSize: number,
-  raw: ProjectedClaimIds
-): { active: Set<number>; deferred: Set<number>; excluded: Set<number>; unresolved: number[] } {
-  const inRange = (ids: number[]) => new Set(ids.filter((id) => Number.isInteger(id) && id >= 0 && id < batchSize));
-  const rawActive = inRange(raw.active_ids);
-  const rawDeferred = inRange(raw.deferred_ids);
-  const rawExcluded = inRange(raw.excluded_ids);
-
-  const active = new Set<number>();
-  const deferred = new Set<number>();
-  const excluded = new Set<number>();
-  const unresolved: number[] = [];
-
-  for (let id = 0; id < batchSize; id++) {
-    const inA = rawActive.has(id);
-    const inD = rawDeferred.has(id);
-    const inE = rawExcluded.has(id);
-    const count = Number(inA) + Number(inD) + Number(inE);
-    if (count !== 1) {
-      unresolved.push(id);
-    } else if (inA) {
-      active.add(id);
-    } else if (inD) {
-      deferred.add(id);
-    } else {
-      excluded.add(id);
-    }
-  }
-  return { active, deferred, excluded, unresolved };
-}
-
-/** Layer 2B: partitions one batch of 40–60 claims with 1 retry on missing/conflicting IDs, failing closed to deferred. */
-export async function projectClaimBatch(
-  ctx: GenesisCallContext,
-  spec: ProjectionSpec,
-  batch: IndexedProjectableClaim[]
-): Promise<{ active: number[]; deferred: number[]; excluded: number[]; unresolvedFailClosedCount: number }> {
-  if (batch.length === 0) return { active: [], deferred: [], excluded: [], unresolvedFailClosedCount: 0 };
-  const system = loadPrompt('genesis_project_claims', ctx.promptsDir);
-  const runBatch = async (items: IndexedProjectableClaim[]) => {
-    const user = [
-      `ProjectionSpec:\n${JSON.stringify(spec)}`,
-      '',
-      `Claims (${items.length}):`,
-      ...items.map((item, idx) => `[${idx}] [${item.claim.tag}] ${item.claim.claim}`),
-    ].join('\n');
-    const parsed = await callJson(
-      ctx,
-      'genesis_project_claims',
-      system,
-      user,
-      'genesis_project_claims',
-      PROJECTED_CLAIM_IDS_JSON_SCHEMA,
-      (value) => ProjectedClaimIdsSchema.parse(value),
-      { temperature: 0.15, maxTokens: 2048, enableThinking: true, reasoningBudgetTokens: 768 }
-    );
-    return validateClaimPartition(items.length, parsed);
-  };
-
-  const first = await runBatch(batch);
-  const active = [...first.active].map((idx) => batch[idx]!.id);
-  const deferred = [...first.deferred].map((idx) => batch[idx]!.id);
-  const excluded = [...first.excluded].map((idx) => batch[idx]!.id);
-  let unresolvedFailClosedCount = 0;
-
-  if (first.unresolved.length > 0) {
-    const retryItems = first.unresolved.map((idx) => batch[idx]!);
-    const second = await runBatch(retryItems);
-    for (const idx of second.active) active.push(retryItems[idx]!.id);
-    for (const idx of second.deferred) deferred.push(retryItems[idx]!.id);
-    for (const idx of second.excluded) excluded.push(retryItems[idx]!.id);
-    // Fail closed: any ID still unresolved after one retry goes to deferred (Call B), NEVER active (Call A).
-    for (const idx of second.unresolved) {
-      deferred.push(retryItems[idx]!.id);
-      unresolvedFailClosedCount += 1;
-    }
-  }
-
-  return { active, deferred, excluded, unresolvedFailClosedCount };
-}
-
-// ---------------------------------------------------------------------------
-// Deterministic routing: firewalls and slug normalization
-// ---------------------------------------------------------------------------
-
-export interface EntityBucket {
-  slug: string;
-  kind: string;
-  aliases: string[];
-  /** Active FACT and OVERRIDE claims at T0: the only claims Invariants/Stage reduce ever sees. */
-  open: MapClaim[];
-  /** SECRET, BELIEF, and deferred (post-T0) claims: reach ### Showrunner only. */
-  withheld: MapClaim[];
-  /** Claim count per source section. */
-  sources: Map<string, number>;
-}
-
-export interface RoutedClaims {
-  buckets: Map<string, EntityBucket>;
-  craft: string[];
-  future: string[];
-  sectionSlugs: Map<string, string[]>;
-  /** Phase markers such as "[P7]" that only deferred/post-T0 claims carry. */
-  futureMarkers: string[];
-}
-
-/** Articles and plurals do not make a different entity. */
-export function slugKey(slug: string): string {
-  const bare = slug.replace(/^(?:the|a|an)_(?=.)/, '');
-  return bare.length > 3 && /[^s]s$/.test(bare) ? bare.slice(0, -1) : bare;
-}
-
-export function routeClaims(
-  mapped: Array<[string, MapChunkOutput]>,
-  brief: ArchiveBrief,
-  existingSlugs: string[] = [],
-  projection?: Pick<ProjectionResult, 'activeIds' | 'deferredIds' | 'excludedIds'>
-): RoutedClaims {
-  const exact = new Map<string, string>();
-  const byKey = new Map<string, string>();
-  const known = (name: string, slug: string) => {
-    if (!exact.has(name)) exact.set(name, slug);
-    if (!byKey.has(slugKey(name))) byKey.set(slugKey(name), slug);
-  };
-  const seeds = new Map<string, ArchiveBrief['seed_entities'][number]>();
-  for (const seed of brief.seed_entities) {
-    const slug = toSlug(seed.slug);
-    if (!slug || slug === 'index') continue;
-    seeds.set(slug, seed);
-    known(slug, slug);
-  }
-  for (const [slug, seed] of seeds) for (const alias of seed.aliases ?? []) if (toSlug(alias)) known(toSlug(alias), slug);
-  for (const slug of existingSlugs) known(slug, slug);
-
-  // New entities take the shortest article-less spelling seen anywhere.
-  const fresh = new Map<string, string>();
-  for (const [, ir] of mapped) {
-    for (const name of ir.claims.flatMap((c) => c.entities).map(toSlug)) {
-      if (!name || name === 'index' || exact.has(name) || byKey.has(slugKey(name))) continue;
-      const bare = name.replace(/^(?:the|a|an)_(?=.)/, '');
-      const best = fresh.get(slugKey(name));
-      if (!best || bare.length < best.length) fresh.set(slugKey(name), bare);
-    }
-  }
-  const canonical = (raw: string) => {
-    const name = toSlug(raw);
-    if (!name || name === 'index') return '';
-    return exact.get(name) ?? byKey.get(slugKey(name)) ?? fresh.get(slugKey(name)) ?? name;
-  };
-
-  const buckets = new Map<string, EntityBucket>();
-  const bucket = (slug: string) => {
-    let found = buckets.get(slug);
-    if (!found) {
-      const seed = seeds.get(slug);
-      found = {
-        slug,
-        kind: seed?.kind.trim() || (slug === 'world' ? 'setting' : ''),
-        aliases: seed?.aliases ?? [],
-        open: [],
-        withheld: [],
-        sources: new Map(),
-      };
-      buckets.set(slug, found);
-    }
-    return found;
-  };
-
-  const craft: string[] = [];
-  const future: string[] = [];
-  const openMarkers = new Set<string>();
-  const laterMarkers = new Set<string>();
-  const sectionSlugs = new Map<string, string[]>();
-  let factIdx = 0;
-
-  for (const [source, ir] of mapped) {
-    const touched = new Set<string>();
-    for (const claim of ir.claims) {
-      // Unconfirmed ideas stay in archives/ and nowhere else.
-      if (claim.tag === 'IDEA') continue;
-      if (claim.tag === 'CRAFT') {
-        craft.push(claim.claim);
-        continue;
-      }
-
-      const isProjectable = claim.tag === 'FACT' || claim.tag === 'OVERRIDE';
-      let isDeferred = false;
-      if (isProjectable) {
-        const id = factIdx++;
-        if (projection?.excludedIds.has(id)) continue;
-        isDeferred = projection ? projection.deferredIds.has(id) : false;
-        if (isDeferred) {
-          future.push(claim.claim);
-          phaseMarkers(claim.claim).forEach((m) => laterMarkers.add(m));
-        } else {
-          phaseMarkers(claim.claim).forEach((m) => openMarkers.add(m));
-        }
-      }
-
-      let targets = [...new Set(claim.entities.map(canonical).filter(Boolean))];
-      // A belief is only its believer's (listed first), never a fact about the world.
-      if (claim.tag === 'BELIEF') targets = targets.filter((slug) => slug !== 'world').slice(0, 1);
-      // A rule with no named owner belongs to the world; a post-T0 event without one is roadmap only.
-      else if (targets.length === 0 && !isDeferred) targets = [canonical('world')];
-
-      const goesToOpen = isProjectable && !isDeferred;
-      for (const slug of targets) {
-        const entry = bucket(slug);
-        (goesToOpen ? entry.open : entry.withheld).push(claim);
-        entry.sources.set(source, (entry.sources.get(source) ?? 0) + 1);
-        touched.add(slug);
-      }
-    }
-    sectionSlugs.set(source, [...touched].sort());
-  }
-  return { buckets, craft, future, sectionSlugs, futureMarkers: [...laterMarkers].filter((m) => !openMarkers.has(m)) };
-}
-
-// ---------------------------------------------------------------------------
-// Compiler Pass 3: per-entity reduce
-// ---------------------------------------------------------------------------
-
-export const REDUCE_BATCH_TOKENS = 2500;
-
-const reduceSchema = (keys: string[], extra: Record<string, unknown> = {}) => ({
-  type: 'object',
-  properties: { ...extra, ...Object.fromEntries(keys.map((key) => [key, stringArray])) },
-  required: [...Object.keys(extra), ...keys],
-  additionalProperties: false,
-});
-const OPEN_JSON_SCHEMA = reduceSchema(['invariants', 'stage'], { kind: { type: 'string' } });
-const SHOWRUNNER_JSON_SCHEMA = reduceSchema(['showrunner']);
-const OpenSchema = z.object({ kind: z.string().default(''), invariants: z.array(z.string()), stage: z.array(z.string()) });
-const ShowrunnerSchema = z.object({ showrunner: z.array(z.string()) });
-
-const claimLine = (claim: MapClaim) => `- [${claim.tag}] ${claim.claim}`;
-const bullets = (entries: string[]) => cleanBullets(entries.map(oneLine).filter(Boolean).map((text) => `- ${text}`));
-
-function uniqueClaims(claims: MapClaim[]): MapClaim[] {
-  const seen = new Map<string, MapClaim>();
-  for (const claim of claims) {
-    const key = `${claim.tag}\n${bulletKey(claim.claim)}`;
-    if (!seen.has(key)) seen.set(key, claim);
-  }
-  return [...seen.values()];
-}
-
-/** Batches within the token target. Overrides join every batch, so none is applied to only part. */
-function claimBatches(claims: MapClaim[]): MapClaim[][] {
-  const overrides = claims.filter((c) => c.tag === 'OVERRIDE');
-  const base = countTokens(overrides.map(claimLine).join('\n'));
-  const batches: MapClaim[][] = [];
-  let size = 0;
-  for (const claim of claims.filter((c) => c.tag !== 'OVERRIDE')) {
-    const tokens = countTokens(claimLine(claim));
-    if (batches.length === 0 || (size + tokens > REDUCE_BATCH_TOKENS && batches.at(-1)!.length > overrides.length)) {
-      batches.push([...overrides]);
-      size = base;
-    }
-    batches.at(-1)!.push(claim);
-    size += tokens;
-  }
-  return batches.length > 0 ? batches : [overrides];
-}
-
-/** Reduces in batches until one request holds everything, or a round stops shrinking. */
-async function treeReduce<T>(
-  claims: MapClaim[],
-  run: (batch: MapClaim[]) => Promise<T>,
-  asClaims: (result: T) => MapClaim[],
-  concat: (results: T[]) => T
-): Promise<T> {
-  let pending = claims;
-  for (;;) {
-    const batches = claimBatches(pending);
-    if (batches.length === 1) return run(batches[0]!);
-    const results: T[] = [];
-    for (const batch of batches) results.push(await run(batch));
-    const next = uniqueClaims([...pending.filter((c) => c.tag === 'OVERRIDE'), ...results.flatMap(asClaims)]);
-    if (countTokens(next.map(claimLine).join('\n')) >= countTokens(pending.map(claimLine).join('\n'))) return concat(results);
-    pending = next;
-  }
-}
-
-/**
- * One entity, two isolated requests: Invariants/Stage is written from open claims alone, so
- * nothing secret, believed or later than T0 can reach it; Showrunner gets the rest.
- */
-export async function reduceEntity(
-  ctx: GenesisCallContext,
-  bucket: EntityBucket,
-  premise: string,
-  brief: ArchiveBrief,
-  futureMarkers: string[] = [],
-  t0State = ''
-): Promise<SeededEntity> {
-  const system = loadPrompt('genesis_reduce_entity', ctx.promptsDir);
-  const request = (sections: string, claims: MapClaim[]) => [
-    `User Premise (sovereign):\n${premise.trim() || '(none)'}`,
-    '',
-    `t0_state: ${t0State || '(none)'}`,
-    `entity_slug: ${bucket.slug}`,
-    `kind: ${bucket.kind || `(choose one: ${brief.entity_kinds.join(', ') || 'character, setting, faction, item, rule'})`}`,
-    `Sections: ${sections}`,
-    '',
-    'Claims:',
-    ...claims.map(claimLine),
-  ].join('\n');
-
-  const open = uniqueClaims(bucket.open);
-  const openResult = open.length === 0 ? { kind: '', invariants: [], stage: [] } : await treeReduce(
-    open,
-    (claims) => callJson(ctx, 'genesis_reduce_entity', system, request('Invariants, Stage', claims), 'genesis_reduce_open', OPEN_JSON_SCHEMA,
-      (value) => OpenSchema.parse(value), { maxTokens: 2048 }),
-    (r) => [
-      ...r.invariants.map((claim) => ({ entities: [bucket.slug], claim, tag: 'FACT' as const })),
-      ...r.stage.map((claim) => ({ entities: [bucket.slug], claim: `(state at T0) ${claim.replace(/^\(state at T0\)\s*/i, '')}`, tag: 'FACT' as const })),
-    ],
-    (all) => ({ kind: all[0]?.kind ?? '', invariants: all.flatMap((r) => r.invariants), stage: all.flatMap((r) => r.stage) })
-  );
-
-  const withheld = uniqueClaims(bucket.withheld);
-  const hidden = withheld.length === 0 ? { showrunner: [] } : await treeReduce(
-    withheld,
-    (claims) => callJson(ctx, 'genesis_reduce_entity', system, request('Showrunner', claims), 'genesis_reduce_showrunner', SHOWRUNNER_JSON_SCHEMA,
-      (value) => ShowrunnerSchema.parse(value), { maxTokens: 2048 }),
-    (r) => r.showrunner.map((claim) => ({ entities: [bucket.slug], claim, tag: 'SECRET' as const })),
-    (all) => ({ showrunner: all.flatMap((r) => r.showrunner) })
-  );
-
-  // Belt and braces: the open reply may not repeat a withheld claim or carry a later phase marker.
-  const barred = new Set(withheld.map((c) => bulletKey(c.claim)));
-  const safe = (entries: string[]) => bullets(entries)
-    .filter((item) => !barred.has(bulletKey(item)) && !futureMarkers.some((marker) => item.includes(marker)));
-  const invariants = safe(openResult.invariants);
-  const stage = safe(openResult.stage);
-  // A present entity needs an Invariants line for the stage desk to link.
-  if (invariants.length === 0 && stage.length > 0) invariants.push(stage.shift()!);
-
-  const [source] = [...bucket.sources].sort((a, b) => b[1] - a[1])[0] ?? [];
-  return {
-    slug: bucket.slug,
-    kind: bucket.kind || openResult.kind.trim() || 'character',
-    status: 'active',
-    aliases: bucket.aliases,
-    source: source && `[[${source}]]`,
-    invariants,
-    showrunner: bullets(hidden.showrunner),
-    stage,
-  };
-}
-
 /** What the compiler last wrote for an entity, so it may replace its own file but no one else's. */
 export interface WrittenEntity {
   file: string;
-  /** Hash of the claims behind it; unchanged claims are not reduced again. */
+  /** Hash of the inputs behind it (bullets, premise, intent); unchanged inputs are not sorted again. */
   claims: string;
 }
 
-const hash = (text: string) => Bun.hash(text).toString(36);
-export const claimsHash = (bucket: EntityBucket) => hash([...bucket.open, ...bucket.withheld].map(claimLine).join('\n'));
+export const hashText = (text: string) => Bun.hash(text).toString(36);
 const entityPath = (repoDir: string, slug: string) => path.join(repoDir, 'entities', `${slug}.md`);
 
-/** True unless the file holds hand-written or edited text, or is already built from these claims. */
-export function needsCompile(repoDir: string, bucket: EntityBucket, written: Record<string, WrittenEntity>): boolean {
-  const file = entityPath(repoDir, bucket.slug);
+/** True unless the file holds hand-written or edited text, or is already built from these inputs. */
+export function needsCompile(repoDir: string, slug: string, inputs: string, written: Record<string, WrittenEntity>): boolean {
+  const file = entityPath(repoDir, slug);
   if (!fs.existsSync(file)) return true;
-  const last = written[bucket.slug];
-  return !!last && last.file === hash(readTextNormalized(file)) && last.claims !== claimsHash(bucket);
+  const last = written[slug];
+  return !!last && last.file === hashText(readTextNormalized(file)) && last.claims !== inputs;
 }
 
 export function writeCompiledEntity(repoDir: string, entity: SeededEntity, claims: string): WrittenEntity {
   const file = entityPath(repoDir, entity.slug);
   writeTextNormalized(file, renderEntity(entity));
-  return { file: hash(readTextNormalized(file)), claims };
-}
-
-/**
- * The claims as they stand, without a model call: what a paused run leaves on disk. The same
- * firewall applies, and the next run replaces it with a reduced file.
- */
-export function provisionalEntity(bucket: EntityBucket, futureMarkers: string[]): SeededEntity {
-  const [source] = [...bucket.sources].sort((a, b) => b[1] - a[1])[0] ?? [];
-  return {
-    slug: bucket.slug,
-    kind: bucket.kind || 'character',
-    status: 'active',
-    aliases: bucket.aliases,
-    source: source && `[[${source}]]`,
-    invariants: bullets(bucket.open.map((c) => c.claim)).filter((item) => !futureMarkers.some((m) => item.includes(m))),
-    showrunner: bullets(bucket.withheld.map((c) => c.claim)),
-    stage: [],
-  };
+  return { file: hashText(readTextNormalized(file)), claims };
 }
 
 // ---------------------------------------------------------------------------
@@ -1337,20 +761,19 @@ const SUMMARY_WORDS = 40;
 /** Adds each section's summary, entities and size to its INDEX.md entry. Safe to run again. */
 export function enrichArchiveIndexes(
   repoDir: string,
-  mapped: Array<[string, MapChunkOutput]>,
+  summaries: Map<string, string>,
   sectionSlugs: Map<string, string[]>
 ): void {
-  const irs = new Map(mapped);
   for (const dir of listArchiveDirs(repoDir)) {
     const indexFile = path.join(repoDir, dir, 'INDEX.md');
     const sections = listArchiveSections(repoDir, dir);
     if (sections.length === 0) continue;
     const describe = (relPath: string, suffix: string) => {
-      const ir = irs.get(`${dir}/${relPath}`);
+      const described = summaries.get(`${dir}/${relPath}`);
       const base = suffix.split(' :: ')[0]!;
-      if (!ir) return suffix;
+      if (described === undefined) return suffix;
       const size = /\btok\b/.test(base) ? '' : ` — ~${countTokens(readTextNormalized(path.join(repoDir, dir, relPath)))} tok`;
-      const summary = trimSummaryAtBoundary(ir.summary, SUMMARY_WORDS);
+      const summary = trimSummaryAtBoundary(described, SUMMARY_WORDS);
       const slugs = sectionSlugs.get(`${dir}/${relPath}`) ?? [];
       return `${base}${size} :: ${summary}${slugs.length > 0 ? ` {${slugs.join(', ')}}` : ''}`;
     };

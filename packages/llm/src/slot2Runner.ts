@@ -104,7 +104,10 @@ export interface Slot2RunRequest {
 }
 
 export type Slot2ProgressEvent =
-  | { type: 'step_start'; step: number; maxSteps: number }
+  /** `stage` is set when a named stage line already covers this step. */
+  | { type: 'step_start'; step: number; maxSteps: number; stage?: string }
+  /** A named phase of a longer job, counting finished units of work. */
+  | { type: 'stage'; stage: string; label: string; done: number; total: number }
   | { type: 'tool_call'; step: number; tool: string; summary: string }
   | { type: 'tool_result'; step: number; tool: string; lintStatus: 'OK' | 'ERR' | 'NONE'; changedFiles: string[]; snippet: string }
   | { type: 'step_done'; step: number; cache_n: number; prompt_n: number; predicted_n: number; latencyMs: number };

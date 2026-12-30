@@ -7,7 +7,7 @@ import { initStoryRepo, lintRepo, loadDebts, parseUnitMarkdown, readRepoId, read
 import { SessionZeroService, Slot2Service } from '../src/index.ts';
 import { listAllArchiveSections, renderGenesisUnit, seedEntitiesFromFile } from '../src/genesisSeeding.ts';
 import { loadPrompt } from '../src/prompts.ts';
-import { entityBlock, mapReply, startMockCycleServer } from './mockCycleServer.ts';
+import { entityBlock, routeAll, sortBullets, startMockCycleServer } from './mockCycleServer.ts';
 
 const mock = startMockCycleServer();
 const dirs: string[] = [];
@@ -25,8 +25,9 @@ function setup() {
   return { dir, slot2Service, sessionZero: new SessionZeroService({ client, scheduler, slot2Service }) };
 }
 const read = (dir: string, file: string) => readTextNormalized(path.join(dir, file));
-const BIBLE = ['# Bible', '## Introduction', ...Array(40).fill('intro'), '## Characters', ...Array(40).fill('cast'),
-  '## Timeline', ...Array(40).fill('when'), '## Theme', 'mood'].join('\n') + '\n';
+const body = (word: string) => Array(40).fill(`${word} ${'filler '.repeat(12)}`);
+const BIBLE = ['# Bible', '## Introduction', ...body('intro'), '## Characters', ...body('cast'),
+  '## Timeline', ...body('when'), '## Theme', 'mood'].join('\n') + '\n';
 const seed = { sourceName: 'b', type: 'md' as const, bibleText: BIBLE };
 
 it('lists every section in document order, including short files beside split ones', async () => {
@@ -43,9 +44,7 @@ it('lists every section in document order, including short files beside split on
 
 it('takes source: from the map, merges repeats and keeps the fallback prompt entity-only', async () => {
   const { dir, slot2Service } = setup();
-  mock.genesis.map = (user) => mapReply(user.includes('when')
-    ? [[['mara'], 'From the timeline.'], [['mara'], 'from the CAST.']]
-    : [[['mara'], 'From the cast.']]);
+  mock.genesis.distill = () => 'FACT|From the cast.\nFACT|From the timeline.\nFACT|from the CAST.';
   await slot2Service.ingestArchive(dir, seed);
   await slot2Service.seedArchiveEntities(dir);
   const mara = read(dir, 'entities/mara.md');
@@ -69,14 +68,10 @@ it('clears stale sections on a fresh ingest only', async () => {
 
 it('serialises threads, renders desks deterministically and writes unit_00', async () => {
   const { dir, sessionZero } = setup();
-  mock.genesis.map = () => mapReply(['mara', 'ghost', 'world'].flatMap((slug) => [
-    [[slug], `${slug} keeps the watch.`], [[slug], `${slug} hides a letter.`, 'SECRET'],
-  ] as const).map(([e, c, t]) => [[...e], c, t]));
-  mock.genesis.reduce = (user) => {
-    const slug = user.match(/^entity_slug: (.+)$/m)![1]!;
-    return user.includes('Sections: Showrunner')
-      ? JSON.stringify({ showrunner: [`${slug} hides a letter.`] })
-      : JSON.stringify({ kind: slug === 'world' ? 'setting' : 'character', invariants: [`${slug} keeps the watch.`], stage: [`${slug} waits.`] });
+  mock.genesis.route = (user) => routeAll(user, 'mara', 'ghost', 'world');
+  mock.genesis.distill = (user) => {
+    const slug = user.match(/^Entity: (\w+)/)![1]!;
+    return `FACT|${slug} keeps the watch.\nFACT|Now: ${slug} waits.\nSECRET|${slug} hides a letter.`;
   };
   mock.genesis.threads = () => JSON.stringify({
     debts: [
@@ -186,41 +181,44 @@ it('resumes paused mapping without repeating intent, the brief or finished secti
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service, stateDir });
-  let maps = 0;
+  let routed = 0;
   let briefs = 0;
   let fallbacks = 0;
   const brief = mock.genesis.brief;
   mock.genesis.brief = (user) => { briefs++; return brief(user); };
-  // Sections that yield nothing must still count as done.
-  mock.genesis.map = () => { maps++; return mapReply([]); };
+  // Sections that name nobody must still count as done.
+  mock.genesis.route = (user) => { routed += user.match(/^SOURCE: /gm)!.length; return routeAll(user, 'meta'); };
   mock.genesis.entities = () => { fallbacks++; return entityBlock('mara'); };
   mock.enqueueChat(2, { content: '# Author Intent\n\nMara waits.' });
   await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: seed, ingestMaxSteps: 1 })).rejects.toThrow('maxSteps (1)');
-  expect(maps).toBe(1);
+  const first = routed;
   const total = listAllArchiveSections(dir).length;
+  expect(first).toBeLessThanOrEqual(total);
   // The server's resume can rename the source; the chunked archive must not be duplicated.
   await sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: { ...seed, sourceName: 'story_bible' }, ingestAction: 'continue', ingestCompleted: false, ingestMaxSteps: total });
   expect(fs.readdirSync(path.join(dir, 'archives'))).toEqual(['b']);
-  // Each section once, one brief, then the author_intent.md fallback since no claim named anyone.
-  expect([maps, briefs, fallbacks]).toEqual([total, 1, 1]);
+  // Each section once, one brief, then the author_intent.md fallback since no block named anyone.
+  // The title-only section has nothing to route.
+  expect([routed, briefs, fallbacks]).toEqual([total - 1, 1, 1]);
 }, 20000);
 
-it('compiles what was mapped when the rest is skipped', async () => {
+it('compiles what was routed when the rest is skipped', async () => {
   const { dir, slot2Service } = setup();
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'genesis-state-'));
   dirs.push(stateDir);
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service, stateDir });
-  let maps = 0;
-  mock.genesis.map = () => { maps++; return mapReply([[['mara'], 'Mapped before the pause.']]); };
+  let routed = 0;
+  mock.genesis.route = (user) => { routed++; return routeAll(user, 'mara'); };
+  mock.genesis.distill = () => 'FACT|Now: stands watch.\nFACT|Routed before the pause.';
   mock.enqueueChat(2, { content: '# Author Intent\n\nMara waits.' });
   await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: seed, ingestMaxSteps: 1 })).rejects.toThrow('maxSteps (1)');
-  // The pause leaves the claims on disk without a reduce call; skipping reduces them.
-  expect(read(dir, 'entities/mara.md')).toContain('- Mapped before the pause.');
+  // The pause leaves the routed passages under Showrunner; skipping distills and sorts them.
+  expect(read(dir, 'entities/mara.md')).toMatch(/## Invariants\n## Epoch: main\n### Showrunner\n- /);
   expect(read(dir, 'entities/mara.md')).not.toContain('stands watch');
   await sessionZero.igniteStory(dir, { premise: 'A watch.', ingestAction: 'skip' });
-  expect(maps).toBe(1);
+  expect(routed).toBe(1);
   expect(read(dir, 'entities/mara.md')).toContain('stands watch');
 }, 20000);
 

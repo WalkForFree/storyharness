@@ -40,25 +40,42 @@ export interface GenesisScript {
   desks: (user: string) => string;
   select: (user: string) => string;
   brief: (user: string) => string;
-  map: (user: string) => string | Promise<string>;
+  route: (user: string) => string | Promise<string>;
+  distill: (user: string) => string | Promise<string>;
   project: (user: string) => string;
-  project_claims: (user: string) => string;
-  reduce: (user: string) => string | Promise<string>;
+  sort: (user: string) => string | Promise<string>;
 }
 
-export type MockClaim = [entities: string[], claim: string, tag?: string];
-
-export function mapReply(claims: MockClaim[], summary = 'Watch keeping and the ferry.'): string {
-  return JSON.stringify({ summary, claims: claims.map(([entities, claim, tag = 'FACT']) => ({ entities, claim, tag })) });
+/** Files every block of every section under each of `slugs`. */
+export function routeAll(user: string, ...slugs: string[]): string {
+  const sections = user.split(/^=== SECTION \d+ ===$/m);
+  const reply = (text: string) => {
+    const ids = [...text.matchAll(/^\[(B\d+)\]/gm)].map((m) => m[1]).join(', ');
+    return (ids ? slugs.map((slug) => `${slug}: ${ids}`) : []).join('\n') || 'none';
+  };
+  return sections.length === 1 ? reply(user)
+    : sections.slice(1).map((text, i) => `=== SECTION ${i + 1} ===\n${reply(text)}`).join('\n');
 }
 
-/** An obedient reducer: every claim it was given becomes a bullet of the requested section. */
-export function echoReduce(user: string): string {
-  const slug = user.match(/^entity_slug: (.+)$/m)![1]!;
-  const claims = [...user.matchAll(/^- \[[A-Z]+\] (.+)$/gm)].map((m) => m[1]!);
-  return /^Sections: Showrunner$/m.test(user)
-    ? JSON.stringify({ showrunner: claims })
-    : JSON.stringify({ kind: 'character', invariants: claims, stage: [`${slug} stands watch in a weathered coat.`] });
+/** An obedient distiller: each passage line is a bullet, FACT unless it already carries a kind. */
+export function echoDistill(user: string): string {
+  const passages = user.slice(user.indexOf('### Source:')).split('\n')
+    .filter((line) => line.trim() && !line.startsWith('#'))
+    .map((line) => line.replace(/^(?:\[(?:open|override)\]\s*)*/, '').replace(/^\s*[-*+]\s+/, ''));
+  return passages.map((line) => /^(FACT|BELIEF|SECRET|CRAFT|OPEN)\b[^|]*\|/.test(line) ? line : `FACT|${line}`).join('\n') || 'NONE';
+}
+
+export const sortBullets = (user: string) =>
+  [...user.matchAll(/^(\d+)\. (FACT|BELIEF|SECRET)[^|\n]*\|(.*)$/gm)].map((m) => ({ id: Number(m[1]), tag: m[2]!, text: m[3]! }));
+
+/** FACT goes to INV ("Now:" lines to STAGE, "[P7]" lines to SHOW), the rest to SHOW. */
+export function echoSort(user: string): string {
+  const lines: Record<string, number[]> = { INV: [], STAGE: [], SHOW: [] };
+  for (const { id, tag, text } of sortBullets(user)) {
+    const place = tag === 'SECRET' || tag === 'BELIEF' || text.includes('[P7]') ? 'SHOW' : text.startsWith('Now:') ? 'STAGE' : 'INV';
+    lines[place]!.push(id);
+  }
+  return ['KIND: character', ...Object.entries(lines).filter(([, ids]) => ids.length > 0).map(([k, ids]) => `${k}: ${ids.join(', ')}`)].join('\n');
 }
 
 export function entityBlock(slug: string, kind = 'character', invariant = `${slug} keeps the watch.`): string {
@@ -84,13 +101,10 @@ const DEFAULT_GENESIS: GenesisScript = {
   desks: (user) => JSON.stringify({ lod0_full: [...user.matchAll(/^- ([a-z0-9_]+) \(/gm)].map((m) => m[1]), lod1_invariants: [], lod2_index_only: [] }),
   select: () => JSON.stringify({ sections: [] }),
   brief: () => JSON.stringify({ entity_kinds: ['character'], time_scheme: '', epistemic_cues: '', seed_entities: [] }),
-  map: () => mapReply([[['mara'], 'mara keeps the watch.'], [['mara'], 'mara hides a letter.', 'SECRET']]),
+  route: (user) => routeAll(user, 'mara'),
+  distill: echoDistill,
   project: () => JSON.stringify({ t0_state: 'The story opens now.', established_prior_and_now: [], deferred_after_t0: [], excluded_by_premise: [], projection_notes: '' }),
-  project_claims: (user) => {
-    const ids = [...user.matchAll(/^\[(\d+)\]/gm)].map((m) => Number(m[1]));
-    return JSON.stringify({ active_ids: ids, deferred_ids: [], excluded_ids: [] });
-  },
-  reduce: echoReduce,
+  sort: echoSort,
 };
 
 export interface MockCycleServer {
@@ -182,10 +196,10 @@ export function startMockCycleServer(): MockCycleServer {
             : system.startsWith("Sort the story's entities") ? 'desks'
               : system.startsWith('Choose the archive sections') ? 'select'
                 : system.startsWith('Read the work') ? 'brief'
-                  : system.startsWith('Compile one archive chunk') ? 'map'
+                  : system.startsWith('Route numbered paragraph blocks') ? 'route'
+                  : system.startsWith('Extract what the source passages') ? 'distill'
                     : system.startsWith('Project the User Premise') ? 'project'
-                      : system.startsWith('Partition numbered claims') ? 'project_claims'
-                        : system.startsWith('Synthesize one entity') ? 'reduce' : undefined;
+                      : system.startsWith("Sort one entity's numbered bullets") ? 'sort' : undefined;
         const step: ScriptedChatResponse = job ? { content: await genesis[job](user) } : queue.shift() ?? {
           content: 'Done.',
           finish_reason: 'stop',

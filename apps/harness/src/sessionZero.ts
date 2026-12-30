@@ -23,11 +23,11 @@ import {
 import {
   ArchiveBriefSchema,
   GenesisTaxonomyConfigSchema,
-  MapChunkOutputSchema,
+  SectionRouteSchema,
   ProjectionSpecSchema,
   type ArchiveBrief,
   type GenesisTaxonomyConfig,
-  type MapChunkOutput,
+  type SectionRoute,
   type NarrativeProfile,
 } from '@story-harness/shared';
 import type { GenesisStep, GenesisStepStatus } from '@story-harness/shared';
@@ -45,8 +45,8 @@ import {
   listAllArchiveSections,
   listArchiveDirs,
   renderDesks,
+  reportStage,
   renderGenesisUnit,
-  routeClaims,
   seedDesks,
   seedEntitiesFromFile,
   seedThreadsAndTaste,
@@ -54,8 +54,6 @@ import {
   writeReaderTaste,
   type ArchiveSection,
   type GenesisCallContext,
-  type ProjectionResult,
-  type RoutedClaims,
   type WrittenEntity,
 } from './genesisSeeding.ts';
 import { Slot0Writer } from './slot0Writer.ts';
@@ -335,7 +333,7 @@ export class SessionZeroService {
         ignition = {
           ...ignition, ingestCompleted: false, entities_done: false, threads_done: false, bootstrap_done: false,
           // A fresh upload invalidates everything compiled from the old one.
-          ...(input.ingestAction === 'continue' || input.ingestCompleted === false ? {} : { map_ir: {}, seeded_sections: [], brief: undefined, compiled: [] }),
+          ...(input.ingestAction === 'continue' || input.ingestCompleted === false ? {} : { routes: {}, seeded_sections: [], brief: undefined, compiled: [], thread_notes: undefined }),
         };
         saveIgnition();
         input.onCheckpoint?.('archives', 'running');
@@ -390,7 +388,7 @@ export class SessionZeroService {
         }
       }
       if (ignition.intent_done !== true) {
-        ignition = { ...ignition, intent_done: false, entities_done: false, threads_done: false, bootstrap_done: false, seeded_sections: [], map_ir: {}, brief: undefined, compiled: [] };
+        ignition = { ...ignition, intent_done: false, entities_done: false, threads_done: false, bootstrap_done: false, seeded_sections: [], routes: {}, brief: undefined, compiled: [], thread_notes: undefined };
         saveIgnition();
         const intentPrompt = loadPrompt('slot1_author_intent', this.options.promptsDir);
         const override = taxonomy?.t0_override ? `T0 override (binding): ${taxonomy.t0_override}` : '';
@@ -444,16 +442,20 @@ export class SessionZeroService {
         writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
       }
 
-      // 3. Entities. With archives: Layer 1 (cached T0-free IR), Layer 2 (T0 projection), Layer 3 (split-reduce).
+      // 3. Entities. With archives: brief, route, distill (all T0-free), then the T0 sort.
       const t0Anchor = extractT0Anchor(authorIntent);
-      let routedFromSeed: RoutedClaims | undefined;
+      let seedNotes = readSeedNotes(ignition.thread_notes);
       if (ignition.bootstrap_done !== true) input.onCheckpoint?.('entities', 'running');
       if (ignition.entities_done !== true && ignition.bootstrap_done !== true) {
-        const fromIntent = () => seedEntitiesFromFile(genesis, repoDir, 'author_intent.md', new Set(), { citeSource: false, t0Anchor });
-        const mapped = readMapIr(ignition.map_ir);
+        const fromIntent = async () => {
+          const seeded = reportStage(input.onProgress, 'entities', 'Seeding entities from the intent');
+          await seedEntitiesFromFile(genesis, repoDir, 'author_intent.md', new Set(), { citeSource: false, t0Anchor });
+          seeded();
+        };
+        const routes = readRoutes(ignition.routes);
         const skipped = ignition.seeding_skipped === true;
         // A skip still compiles what was already mapped.
-        const compile = listAllArchiveSections(repoDir).length > 0 && (!skipped || Object.keys(mapped).length > 0);
+        const compile = listAllArchiveSections(repoDir).length > 0 && (!skipped || Object.keys(routes).length > 0);
         if (compile) {
           setPhase('ingesting_canon');
           const brief: ArchiveBrief | undefined = ArchiveBriefSchema.safeParse(ignition.brief).data;
@@ -471,35 +473,27 @@ export class SessionZeroService {
               ignition = { ...ignition, brief: seededBrief };
               saveIgnition();
             },
-            onProjection: (proj) => {
-              ignition = {
-                ...ignition,
-                projection: {
-                  spec: proj.spec,
-                  activeIds: [...proj.activeIds],
-                  deferredIds: [...proj.deferredIds],
-                  excludedIds: [...proj.excludedIds],
-                  stats: proj.stats,
-                },
-              };
+            onProjection: (spec) => {
+              ignition = { ...ignition, projection: spec };
               saveIgnition();
             },
             premise: input.premise,
             authorIntent,
             taxonomy,
-            mapped,
-            reduceOnly: skipped,
-            onSectionSeeded: (section, ir) => {
-              mapped[section] = ir;
-              ignition = { ...ignition, seeded_sections: Object.keys(mapped), map_ir: mapped };
+            routes,
+            routedOnly: skipped,
+            onSectionRouted: (section, route) => {
+              routes[section] = route;
+              ignition = { ...ignition, seeded_sections: Object.keys(routes), routes };
               saveIgnition();
             },
             ingestMaxSteps: input.ingestMaxSteps,
             signal: input.signal,
             onProgress: input.onProgress,
           });
-          routedFromSeed = result.routed;
-          ignition = { ...ignition, compiled: result.compiled };
+          // A resume that sorts nothing again keeps the earlier notes.
+          if (result.notes?.future.length || !seedNotes) seedNotes = result.notes;
+          ignition = { ...ignition, compiled: result.compiled, thread_notes: seedNotes };
         }
         if (!hasEntities(repoDir)) await fromIntent();
         else if (!compile && !skipped) await fromIntent();
@@ -523,15 +517,16 @@ export class SessionZeroService {
       if (ignition.bootstrap_done !== true) {
         // 5. Threads still open at T0.
         if (ignition.threads_done !== true) {
-          const brief = ArchiveBriefSchema.safeParse(ignition.brief).data;
-          const savedProj = readSavedProjection(ignition.projection);
-          const routed = routedFromSeed ?? (brief && routeClaims(Object.entries(readMapIr(ignition.map_ir)), brief, [], savedProj));
-          await seedThreadsAndTaste(genesis, repoDir, buildThreadContext(repoDir, input.premise, routed));
+          const threaded = reportStage(input.onProgress, 'threads', 'Finding open threads');
+          await seedThreadsAndTaste(genesis, repoDir, buildThreadContext(repoDir, input.premise, seedNotes));
+          threaded();
           ignition = { ...ignition, threads_done: true };
           saveIgnition();
         }
         // 6. Desks.
+        const arranged = reportStage(input.onProgress, 'desks', 'Arranging the desks');
         const desks = await seedDesks(genesis, repoDir, Array.isArray(ignition.compiled) ? ignition.compiled.map(String) : []);
+        arranged();
         ignition = { ...ignition, bootstrap_done: true, lod0: desks.lod0, lod1: desks.lod1, off_stage: desks.offStage };
         saveIgnition();
         input.onCheckpoint?.('entities', 'done');
@@ -576,12 +571,12 @@ export class SessionZeroService {
       // The stage desk was rendered from the entities as they then were. After they change
       // (a repair, or a hand edit before Continue), render it again from the same tiers.
       const revalidate = () => {
-        const issues = validateGenesisBootstrap(repoDir, offStage, lod0);
+        const issues = validateGenesisBootstrap(repoDir, offStage, lod0, slugList(ignition.compiled));
         if (issues.length === 0 || lod0.length + lod1.length === 0) return issues;
         writeTextNormalized(path.join(repoDir, 'desk_stage.md'), renderDesks(repoDir, { lod0, lod1 }).stage);
-        return validateGenesisBootstrap(repoDir, offStage, lod0);
+        return validateGenesisBootstrap(repoDir, offStage, lod0, slugList(ignition.compiled));
       };
-      let bootstrapIssues = validateGenesisBootstrap(repoDir, offStage, lod0);
+      let bootstrapIssues = validateGenesisBootstrap(repoDir, offStage, lod0, slugList(ignition.compiled));
       // A first run goes to repair with the desk as rendered; a stuck one may only need re-rendering.
       if (bootstrapIssues.length > 0 && resumed) bootstrapIssues = revalidate();
       if (bootstrapIssues.length > 0) {
@@ -615,7 +610,9 @@ export class SessionZeroService {
       }
 
       // 7. Only a committed genesis gets slot sessions.
+      const anchored = reportStage(input.onProgress, 'sessions', 'Preparing writer sessions');
       await this.anchorSlotSessions(repoDir, storyId, repoId, input.signal);
+      anchored();
       input.onCheckpoint?.('unit_00', 'done');
 
       return {
@@ -638,7 +635,7 @@ export class SessionZeroService {
  * An entity linked from desk_stage.md by #Invariants alone is valid (LOD 1). Stage content is
  * required when the desk points at it, or when the entity is in `lod0`.
  */
-export function validateGenesisBootstrap(repoDir: string, offStage: string[] = [], lod0: string[] = []): string[] {
+export function validateGenesisBootstrap(repoDir: string, offStage: string[] = [], lod0: string[] = [], compiled: string[] = []): string[] {
   const issues: string[] = [];
   const intentPath = path.join(repoDir, 'author_intent.md');
   if (!fs.existsSync(intentPath) || !isValidAuthorIntent(readTextNormalized(intentPath))) {
@@ -682,10 +679,13 @@ export function validateGenesisBootstrap(repoDir: string, offStage: string[] = [
   }
 
   for (const entity of coreEntities.filter((candidate) => candidate.status === 'active' && linkedSlugs.has(candidate.slug))) {
-    if (countTokens(entity.invariantsRaw) <= 0) {
+    // A compiled entity may hold only changeable state, which belongs in ### Stage.
+    const stageOnly = compiled.includes(entity.slug) && countTokens(entity.invariantsRaw) <= 0
+      && deskLinks.some((link) => link.slug === entity.slug && /(?:^|\/)Stage$/.test(link.fragment));
+    if (!stageOnly && countTokens(entity.invariantsRaw) <= 0) {
       issues.push(`Active core entity entities/${entity.slug}.md must have non-empty H2 ## Invariants; H1 # Invariants is ignored by the parser.`);
     }
-    if (!deskLinks.some((link) => link.slug === entity.slug && link.fragment === 'Invariants')) {
+    if (!stageOnly && !deskLinks.some((link) => link.slug === entity.slug && link.fragment === 'Invariants')) {
       issues.push(`desk_stage.md must include [[entities/${entity.slug}.md#Invariants]] for the active cast.`);
     }
     const hasStagePointer = deskLinks.some((link) => link.slug === entity.slug && /(?:^|\/)Stage$/.test(link.fragment));
@@ -708,26 +708,22 @@ function hasEntities(repoDir: string): boolean {
   return fs.existsSync(dir) && fs.readdirSync(dir).some((name) => /\.md$/i.test(name) && name.toLowerCase() !== 'index.md');
 }
 
-function readSavedProjection(value: unknown): Pick<ProjectionResult, 'activeIds' | 'deferredIds' | 'excludedIds'> | undefined {
-  if (!value || typeof value !== 'object') return undefined;
-  const obj = value as Record<string, unknown>;
-  if (!Array.isArray(obj.activeIds) || !Array.isArray(obj.deferredIds) || !Array.isArray(obj.excludedIds)) return undefined;
-  return {
-    activeIds: new Set(obj.activeIds.map(Number)),
-    deferredIds: new Set(obj.deferredIds.map(Number)),
-    excludedIds: new Set(obj.excludedIds.map(Number)),
-  };
-}
-
-/** Map output saved by an earlier run; anything malformed is mapped again. */
-function readMapIr(value: unknown): Record<string, MapChunkOutput> {
-  const out: Record<string, MapChunkOutput> = {};
+/** Routes saved by an earlier run; anything malformed is routed again. */
+function readRoutes(value: unknown): Record<string, SectionRoute> {
+  const out: Record<string, SectionRoute> = {};
   if (!value || typeof value !== 'object') return out;
-  for (const [section, ir] of Object.entries(value)) {
-    const parsed = MapChunkOutputSchema.safeParse(ir);
+  for (const [section, route] of Object.entries(value)) {
+    const parsed = SectionRouteSchema.safeParse(route);
     if (parsed.success) out[section] = parsed.data;
   }
   return out;
+}
+
+type SeedNotes = { future: string[] };
+
+function readSeedNotes(value: unknown): SeedNotes | undefined {
+  const obj = value as Partial<SeedNotes> | undefined;
+  return Array.isArray(obj?.future) ? { future: obj.future.map(String) } : undefined;
 }
 
 const THREAD_CLAIM_TOKENS = 1200;
@@ -742,13 +738,12 @@ function claimBlock(title: string, claims: string[]): string[] {
   return kept.length > 0 ? [`#### ${title}\n${kept.join('\n')}`] : [];
 }
 
-/** The T0 document, the entity index, the premise and the compiler's later-arc and craft claims. */
-function buildThreadContext(repoDir: string, premise: string, routed?: RoutedClaims): string {
+/** The T0 document, the entity index, the premise and the compiler's later-arc notes. Craft constraints arrive inside author_intent.md. */
+function buildThreadContext(repoDir: string, premise: string, notes?: SeedNotes): string {
   return [
     ...(premise.trim() ? [`#### Premise\n${premise.trim()}`] : []),
     ...['author_intent.md', 'entities/INDEX.md']
       .map((file) => preloadFileBlock(file, readTextNormalized(path.join(repoDir, file)))),
-    ...claimBlock('After T0 (only to judge which threads are open at T0)', routed?.future ?? []),
-    ...claimBlock('Craft constraints (source of extracted_reader_taste)', routed?.craft ?? []),
+    ...claimBlock('After T0 (only to judge which threads are open at T0)', notes?.future ?? []),
   ].join('\n\n');
 }

@@ -5,6 +5,7 @@ import { api, storyConflict, type StoryConflict } from '../api/client';
 import type { GenesisSseError, SseFrame } from '../api/sse';
 import type { StorySummary } from '../api/client';
 import { useWorkspace } from '../store';
+import { appendProgress } from './ignitionLog';
 
 export interface GenesisData {
   id: string;
@@ -219,19 +220,8 @@ export function GenesisModal({
           setError(prefix ? `[${prefix}] ${errMsg}` : errMsg);
         }
         if (frame.event === 'progress') {
-          const step = Number(data.step ?? 0);
-          const kind = String(data.type ?? '');
           const lint = String(data.lintStatus ?? '');
-          const summary = String(data.summary ?? data.snippet ?? '');
-          const line =
-            kind === 'step_start'
-              ? `Slot 2 step ${step}/${data.maxSteps}`
-              : kind === 'step_done'
-                ? `Step ${step}: cache ${data.cache_n ?? 0} · prompt ${data.prompt_n ?? 0} · ${data.latencyMs ?? 0} ms`
-                : kind === 'tool_call'
-                  ? `Step ${step}: ${data.tool ?? 'tool'} → ${summary}`
-                  : `Step ${step}: ${summary || data.tool || 'Tool complete'}${lint ? ` → LINT ${lint}` : ''}`;
-          setActivity((v) => [...v.slice(-39), line]);
+          setActivity((v) => appendProgress(v, data));
           const changed = Array.isArray(data.changedFiles) ? data.changedFiles.map(String) : [];
           if (changed.length) {
             setFiles((v) => [...new Set([...v, ...changed.map((file) => (lint ? `${file} [LINT ${lint}]` : file))])]);
@@ -281,7 +271,9 @@ export function GenesisModal({
     try { await onDiscard(form.id); onClose(); } catch (e) { setError((e as Error).message); setDiscardConfirm(false); }
   };
 
-  const activeStepIdx = STEP_KEYS.indexOf(phase as (typeof STEP_KEYS)[number]);
+  // Indexing, threads and desks are still part of canon extraction.
+  const shownPhase = phase === 'refreshing_indexes' ? 'ingesting_canon' : phase;
+  const activeStepIdx = STEP_KEYS.indexOf(shownPhase as (typeof STEP_KEYS)[number]);
   const activeLimitCode = limitError?.code ?? (!igniting ? resumeTarget?.lastCode : undefined);
   const activeLimitPhase = limitError?.phase ?? resumeTarget?.lastPhase;
   const isLimitPause = activeLimitPhase === 'ingesting_canon' && (activeLimitCode === 'SLOT2_MAX_STEPS' || activeLimitCode === 'SLOT2_MAX_DURATION');

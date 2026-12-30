@@ -6,7 +6,7 @@ import { LlamaClient, Slot2AgentRunner, SlotScheduler } from '@story-harness/llm
 import { initStoryRepo, lintRepo, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { Slot0Writer, Slot2Service, splitLongMarkdownArchive } from '../src/index.ts';
 import { createTraceLogger } from '../src/traceLogger.ts';
-import { mapReply, startMockCycleServer } from './mockCycleServer.ts';
+import { routeAll, startMockCycleServer } from './mockCycleServer.ts';
 
 const mock = startMockCycleServer();
 const tempDirs: string[] = [];
@@ -21,7 +21,7 @@ function tempDir(): string {
 const services = () => {
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
-  return { client, scheduler, slot2: new Slot2Service({ client, scheduler }) };
+  return { client, scheduler, slot2: new Slot2Service({ client, scheduler, archiveCacheDir: tempDir() }) };
 };
 
 it('entity seeding preloads dense sections in full', async () => {
@@ -30,7 +30,7 @@ it('entity seeding preloads dense sections in full', async () => {
   const bible = `# Bible\n${Array.from({ length: 180 }, (_, i) => `Fact ${i}: ${'x'.repeat(60)}`).join('\n')}\n`;
   expect(bible.length).toBeGreaterThan(12_000);
   const seen: string[] = [];
-  mock.genesis.map = (user) => { seen.push(user); return mapReply([]); };
+  mock.genesis.route = (user) => { seen.push(user); return routeAll(user, 'mara'); };
   const { slot2 } = services();
   await slot2.ingestArchive(dir, { sourceName: 'dense', type: 'md', bibleText: bible });
   await slot2.seedArchiveEntities(dir);

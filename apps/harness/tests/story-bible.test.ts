@@ -6,7 +6,7 @@ import { LlamaClient, LlamaError, SlotScheduler } from '@story-harness/llm';
 import { countTokens, initStoryRepo, readTextNormalized, runGit, writeTextNormalized, readRepoId } from '@story-harness/repo';
 import { createHarnessServer } from '../src/server.ts';
 import { SessionZeroService, Slot2Service, isValidAuthorIntent, validateGenesisBootstrap, splitLongMarkdownArchive } from '../src/index.ts';
-import { entityBlock, mapReply, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
+import { entityBlock, routeAll, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
 
 const mock: MockCycleServer = startMockCycleServer();
 const tempDirs: string[] = [];
@@ -19,12 +19,10 @@ it('ingests an uploaded Story Bible before author intent and extracts its canon'
   const bibleText = '# The Harbor Bible\n\nElena is a courier. Pier 09 is under permanent quarantine. The seal-maker is revealed at the third harbor visit.\n';
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2Service = new Slot2Service({ client, scheduler });
+  const slot2Service = new Slot2Service({ client, scheduler, archiveCacheDir: tempDir() });
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
-  mock.genesis.map = () => mapReply([
-    [['elena'], 'Elena is a courier and never abandons a promise.'],
-    [['pier_09'], 'Pier 09 is under permanent quarantine.'],
-  ]);
+  mock.genesis.route = (user) => routeAll(user, 'elena', 'pier_09');
+  mock.genesis.distill = () => 'FACT|Elena is a courier.\nFACT|Now: Pier 09 is quarantined.';
   mock.genesis.threads = () => JSON.stringify({
     debts: [{ debt_id: 'reveal_seal_maker', type: 'FORWARD_PREREQUISITE', summary: 'Reveal the seal-maker at the third harbor visit.', entities: ['elena'] }],
     extracted_reader_taste: '',
@@ -66,7 +64,7 @@ it('retries invalid author intent without caching placeholders and strips a Runt
   const stateDir = tempDir();
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2Service = new Slot2Service({ client, scheduler });
+  const slot2Service = new Slot2Service({ client, scheduler, archiveCacheDir: tempDir() });
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service, stateDir });
   const runtimePath = path.join(stateDir, `${path.basename(repoDir)}.json`);
   initStoryRepo(repoDir);
@@ -160,7 +158,7 @@ async function intentRun(nCtx: number, picks: string[]) {
   const client = new LlamaClient({ baseUrl: mock.baseUrl });
   client.fetchProps = async () => ({ nCtx, totalSlots: 1, source: 'props' });
   const scheduler = new SlotScheduler({ maxConcurrentActive: 2 });
-  const slot2Service = new Slot2Service({ client, scheduler });
+  const slot2Service = new Slot2Service({ client, scheduler, archiveCacheDir: tempDir() });
   slot2Service.ingestArchive = async (targetDir) => {
     const archiveDir = path.join(targetDir, 'archives', 'bible');
     writeTextNormalized(path.join(archiveDir, 'INDEX.md'), '# Archive INDEX\n- [A](./sections/001_a.md)\n- [B](./sections/002_b.md)\n');
@@ -170,7 +168,7 @@ async function intentRun(nCtx: number, picks: string[]) {
   };
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service });
   let selectorCalls = 0;
-  mock.genesis.map = () => mapReply([]);
+  mock.genesis.route = (user) => routeAll(user, 'meta');
   mock.genesis.select = () => { selectorCalls++; return JSON.stringify({ sections: picks }); };
   let intentPrompt = '';
   mock.enqueueChat(2, {
@@ -349,14 +347,15 @@ it('splits a 500-line Bible deterministically and seeds it one section at a time
   expect(toc).toMatch(/\d+ lines, ~[\d.]+k? tok \(source: bible\.md\)/);
 
   const seen: string[] = [];
-  mock.genesis.map = (user) => { seen.push(user); return mapReply([]); };
+  mock.genesis.route = (user) => { seen.push(user); return routeAll(user, 'mara'); };
   const service = new Slot2Service({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }), archiveCacheDir: path.join(repoDir, '.archive-cache') });
   await service.ingestArchive(repoDir, { sourcePathOrUrl: sourcePath, sourceName: 'long_bible', type: 'md' });
   await service.seedArchiveEntities(repoDir);
-  // Each line of a section reaches the map exactly once, whole or across sub-chunks.
+  // Every line of a section reaches the router, numbered or as a continuation of its block.
   const facts = readTextNormalized(path.join(repoDir, 'archives', 'long_bible', 'sections', '002_characters_character_facts.md')).trim();
+  const sent = seen.join('\n').split('\n').map((l) => l.replace(/^\[B\d+\] /, ''));
   for (const line of facts.split('\n').filter((l) => l.startsWith('Characters canon fact'))) {
-    expect(seen.filter((user) => user.split('\n').includes(line))).toHaveLength(1);
+    expect(sent).toContain(line);
   }
   expect(seen.length).toBeGreaterThan(1);
   expect(readTextNormalized(path.join(repoDir, 'archives', 'long_bible', 'bible.md'))).toBe(bible);

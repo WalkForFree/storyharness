@@ -51,6 +51,12 @@ export function reduceLive(draft: LiveDraft, event: LiveEventName, data: Data): 
       return { ...current, kind, status, text: kind === current.kind ? current.text : '' };
     }
     case 'progress':
+      if (data.type === 'stage') {
+        const count = Number(data.total) > 1 ? ` ${data.done}/${data.total}` : '';
+        return { ...current, status: `${data.label}${count}…` };
+      }
+      // The stage line says more than a routing step number.
+      if (data.stage) return current;
       // Slot 2 tool steps. During Genesis the phase label says more, so keep it.
       return current.status && current.status !== 'Drafting scene…' ? current : { ...current, status: 'Checking continuity…' };
     case 'unit_ready':

@@ -5,8 +5,7 @@ import path from 'node:path';
 import { LlamaClient, SlotScheduler } from '@story-harness/llm';
 import { countTokens, initStoryRepo, lintRepo, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { SessionZeroService, Slot2Service } from '../src/index.ts';
-import { splitIntoChunks } from '../src/genesisSeeding.ts';
-import { entityBlock, mapReply, startMockCycleServer } from './mockCycleServer.ts';
+import { entityBlock, routeAll, startMockCycleServer } from './mockCycleServer.ts';
 
 const mock = startMockCycleServer();
 const dirs: string[] = [];
@@ -24,7 +23,8 @@ function repo(names: string[]): string {
   const dir = tempDir();
   initStoryRepo(dir);
   fs.appendFileSync(path.join(dir, '.git', 'config'), '\n[user]\n\tname = T\n\temail = t@example.test\n');
-  for (const name of names) writeTextNormalized(path.join(dir, 'archives', 'b', `${name}.md`), `SECTION_${name}\n`);
+  // Past the tiny-section limit, so each gets its own routing call.
+  for (const name of names) writeTextNormalized(path.join(dir, 'archives', 'b', `${name}.md`), `SECTION_${name}\n\n${'filler '.repeat(500)}\n`);
   return dir;
 }
 
@@ -35,43 +35,29 @@ function services(totalSlots?: number, options: { genesisConcurrency?: number } 
 }
 
 const sectionOf = (user: string) => user.match(/SECTION_(\w+)/)![1]!;
-const mapRequests = () => mock.requests.filter((r) => {
+const routeRequests = () => mock.requests.filter((r) => {
   if (r.pathname !== '/v1/chat/completions') return false;
   const msgs = (r.body?.messages as Array<{ content?: string }> | undefined) ?? [];
-  return String(msgs[0]?.content ?? '').startsWith('Compile one archive chunk');
+  return String(msgs[0]?.content ?? '').startsWith('Route numbered paragraph blocks');
 });
 const file = (dir: string, rel: string) => readTextNormalized(path.join(dir, rel));
 const until = async (ready: () => boolean) => { while (!ready()) await Bun.sleep(2); };
 
-it('splits an oversized section on paragraphs, repeating the headings in force', () => {
-  const paragraphs = Array.from({ length: 6 }, (_, i) => `P${i} ${'word '.repeat(300)}`.trim());
-  const chunks = splitIntoChunks(['## Timeline', '### Phase 7', ...paragraphs].join('\n\n'), 850);
-  expect(chunks.length).toBeGreaterThan(1);
-  for (const chunk of chunks) {
-    expect(chunk).toContain('## Timeline\n');
-    expect(chunk).toContain('### Phase 7');
-    expect(countTokens(chunk)).toBeLessThanOrEqual(900);
-  }
-  for (let i = 0; i < 6; i++) expect(chunks.filter((c) => c.includes(`P${i} `))).toHaveLength(1);
-  expect(splitIntoChunks('word '.repeat(3000).trim(), 850).every((c) => countTokens(c) <= 850)).toBe(true);
-});
-
-it('sends one map request per section and writes entities only after all are mapped', async () => {
+it('sends one route request per section and writes entities only after all are routed', async () => {
   const dir = repo(['a', 'c']);
   const users: string[] = [];
-  mock.genesis.map = (user) => {
+  mock.genesis.route = (user) => {
     users.push(user);
     expect(fs.existsSync(path.join(dir, 'entities', 'mara.md'))).toBe(false);
-    return mapReply([[['mara'], `From ${sectionOf(user)}.`]]);
+    return routeAll(user, 'mara');
   };
   const steps: number[] = [];
   const result = await services(1).slot2Service.seedArchiveEntities(dir, { onProgress: (ev) => { if (ev.type === 'step_start') steps.push(ev.step); } });
   expect(users.map(sectionOf)).toEqual(['a', 'c']);
   expect(users[0]).toContain('SOURCE: archives/b/a.md');
   expect([result.stepsUsed, steps, result.compiled]).toEqual([2, [1, 2], ['mara']]);
-  expect(file(dir, 'entities/mara.md')).toContain('## Invariants\n- From a.\n- From c.\n');
-  expect(file(dir, 'archives/b/INDEX.md')).toContain('- [a.md](./a.md)');
-  expect(file(dir, 'archives/b/INDEX.md')).toContain(':: Watch keeping and the ferry. {mara}');
+  expect(file(dir, 'entities/mara.md')).toMatch(/## Invariants\n- SECTION_a\n[^]*- SECTION_c\n/);
+  expect(file(dir, 'archives/b/INDEX.md')).toMatch(/- \[a\.md\]\(\.\/a\.md\).*:: SECTION_a \{mara\}/);
   expect(lintRepo(dir).errors).toEqual([]);
 });
 
@@ -95,18 +81,18 @@ it.each([
   let active = 0;
   let peak = 0;
   let started = 0;
-  mock.genesis.map = async (user) => {
+  mock.genesis.route = async (user) => {
     started++;
     peak = Math.max(peak, ++active);
     // The first batch is slow: with a spare worker, the rest must not wait for it.
     if (sectionOf(user) === 'a' && workers > 1) await until(() => started === names.length);
     else await Bun.sleep(5);
     active--;
-    return mapReply([]);
+    return routeAll(user, 'mara');
   };
   await slot2Service.seedArchiveEntities(dir);
   expect(peak).toBe(workers);
-  const used = new Set(mapRequests().map((r) => r.slotId));
+  const used = new Set(routeRequests().map((r) => r.slotId));
   expect(used).toEqual(new Set(totalSlots === undefined ? [null] : Array.from({ length: workers }, (_, i) => i)));
   expect(scheduler.maxConcurrentActive).toBe(2);
 });
@@ -116,44 +102,43 @@ it.each(['error', 'abort'])('restores the concurrency limit after an %s', async 
   const { scheduler, slot2Service } = services(4);
   const controller = new AbortController();
   const limits: number[] = [];
-  mock.genesis.map = async () => {
+  mock.genesis.route = async (user) => {
     limits.push(scheduler.maxConcurrentActive);
-    if (kind === 'error') return 'not json';
+    if (kind === 'error') return 'no ranges here';
     controller.abort();
-    return mapReply([]);
+    return routeAll(user, 'mara');
   };
-  const seeded: string[] = [];
-  await expect(slot2Service.seedArchiveEntities(dir, { signal: controller.signal, onSectionSeeded: (s) => seeded.push(s) })).rejects.toThrow();
+  const routed: string[] = [];
+  await expect(slot2Service.seedArchiveEntities(dir, { signal: controller.signal, onSectionRouted: (s) => routed.push(s) })).rejects.toThrow();
   expect(limits[0]).toBe(4);
   expect(scheduler.maxConcurrentActive).toBe(2);
   expect(scheduler.getActiveCount()).toBe(0);
   expect(scheduler.getQueueLength()).toBe(0);
-  if (kind === 'error') expect(seeded).toEqual([]);
+  if (kind === 'error') expect(routed).toEqual([]);
 });
 
-it('keeps document order whatever order replies arrive in, and re-maps only unfinished sections', async () => {
+it('keeps document order whatever order replies arrive in, and re-routes only unfinished sections', async () => {
   const dir = repo(['a', 'b', 'c']);
   const { slot2Service } = services(3);
   let answered = 0;
-  const reply = (name: string) => mapReply([[['mara'], `From ${name}.`]]);
-  mock.genesis.map = async (user) => {
+  mock.genesis.route = async (user) => {
     const name = sectionOf(user);
-    // Replies arrive c, b, a; b never yields JSON.
+    // Replies arrive c, b, a; b never yields a routing line.
     await until(() => answered >= { c: 0, b: 1, a: 2 }[name as 'a' | 'b' | 'c']);
     setTimeout(() => answered++, 20);
-    return name === 'b' ? 'not json' : reply(name);
+    return name === 'b' ? 'no ranges here' : routeAll(user, 'mara');
   };
-  const mapped: Record<string, import('@story-harness/shared').MapChunkOutput> = {};
-  await expect(slot2Service.seedArchiveEntities(dir, { onSectionSeeded: (s, ir) => { mapped[s] = ir; } }))
-    .rejects.toThrow('genesis_map returned invalid JSON');
-  expect(Object.keys(mapped).sort()).toEqual(['archives/b/a.md', 'archives/b/c.md']);
+  const routes: Record<string, import('@story-harness/shared').SectionRoute> = {};
+  await expect(slot2Service.seedArchiveEntities(dir, { onSectionRouted: (s, route) => { routes[s] = route; } }))
+    .rejects.toThrow('genesis_route returned no routing lines');
+  expect(Object.keys(routes).sort()).toEqual(['archives/b/a.md', 'archives/b/c.md']);
   expect(fs.existsSync(path.join(dir, 'entities', 'mara.md'))).toBe(false);
 
   const again: string[] = [];
-  mock.genesis.map = (user) => { again.push(sectionOf(user)); return reply(sectionOf(user)); };
-  await slot2Service.seedArchiveEntities(dir, { mapped });
+  mock.genesis.route = (user) => { again.push(sectionOf(user)); return routeAll(user, 'mara'); };
+  await slot2Service.seedArchiveEntities(dir, { routes });
   expect(again).toEqual(['b']);
-  expect(file(dir, 'entities/mara.md')).toContain('## Invariants\n- From a.\n- From b.\n- From c.\n## Epoch: main');
+  expect(file(dir, 'entities/mara.md')).toMatch(/SECTION_a[^]*SECTION_b[^]*SECTION_c[^]*## Epoch: main/);
 });
 
 it('after a step pause, leaves a hand-written entity as written', async () => {
