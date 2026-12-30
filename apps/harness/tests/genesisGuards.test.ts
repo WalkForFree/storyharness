@@ -10,7 +10,7 @@ import { preserveIntentSections } from '../src/authorIntent.ts';
 import { emptyBrief, seedDesks, writeSeededDesks } from '../src/genesisSeeding.ts';
 import {
   applyDuplicates, dedupeGroups, distill, distillRequests, isRunawayRoute, mergeRoutes, parseBullets, readRouteSection,
-  routeCacheKey, routeGroup, routeMaxTokens, sortEntity, writeCraftConstraints, type Bullet, type EntityPassages,
+  routeCacheKey, routeSection, routeMaxTokens, sortEntity, writeCraftConstraints, type Bullet, type EntityPassages,
 } from '../src/genesisPasses.ts';
 import { loadPrompt } from '../src/prompts.ts';
 import { Slot2Service } from '../src/slot2Service.ts';
@@ -50,7 +50,7 @@ const noContext = { premise: '', authorIntent: '', entityKinds: [] };
 it('drops out-of-range block ids, including a copied format example, and repeated lines', async () => {
   const { dir, ctx } = setup();
   mock.genesis.route = () => 'baker: B91-B93\nmara: B0-B2\nmara: B01, B02\nmara: B02-B99';
-  const [[, route]] = await routeGroup(ctx, brief(['mara']), [sectionOf(dir, 'One.\n\nTwo.\n\nThree.')]) as [[unknown, { buckets: Record<string, number[]> }]];
+  const route = await routeSection(ctx, brief(['mara']), sectionOf(dir, 'One.\n\nTwo.\n\nThree.'));
   expect(route.buckets).toEqual({ mara: [1, 2, 3] });
 });
 
@@ -64,7 +64,7 @@ it('scales max_tokens with the block count, leaving room for a long timeline rep
   expect([routeMaxTokens(1), routeMaxTokens(30), routeMaxTokens(500)]).toEqual([192, 540, 1024]);
   const { dir, ctx } = setup();
   mock.genesis.route = (user) => routeAll(user, 'mara');
-  await routeGroup(ctx, brief(['mara']), [sectionOf(dir, paragraphs(24))]);
+  await routeSection(ctx, brief(['mara']), sectionOf(dir, paragraphs(24)));
   expect(chatBodies('Route numbered').map((b) => b.max_tokens)).toEqual([468]);
 });
 
@@ -74,15 +74,15 @@ it('detects loops by line behaviour or a cut-off reply', () => {
   expect(isRunawayRoute('a: B01\nb: B01\nc: B01', 'stop', 1, 4)).toBe(false);
   expect(isRunawayRoute('a: B1\nb: B1\nc: B1\nd: B1\ne: B1\nf: B1', 'stop', 2, 4)).toBe(true);
   expect(isRunawayRoute('a: B01', 'length', 10, 4)).toBe(true);
-  // The same line under two sections is not a loop.
-  expect(isRunawayRoute('=== SECTION 1 ===\na: B01\na: B01\n=== SECTION 2 ===\na: B01\na: B01', 'stop', 4, 4)).toBe(false);
+  // Empty buckets are not a loop.
+  expect(isRunawayRoute('a: B01\n[none]\n[none]\n[none]\n[none]\nb: [none]\ncraft: none\nmeta:', 'stop', 1, 1)).toBe(false);
 });
 
 it('retries a looping section once, warmer and with the full allowance', async () => {
   const { dir, ctx } = setup();
   let calls = 0;
   mock.genesis.route = () => (calls++ === 0 ? 'mara: B01\n'.repeat(8) : 'mara: B01-B02');
-  await routeGroup(ctx, brief(['mara']), [sectionOf(dir, 'One.\n\nTwo.')]);
+  await routeSection(ctx, brief(['mara']), sectionOf(dir, 'One.\n\nTwo.'));
   expect(chatBodies('Route numbered').map((b) => [b.temperature, b.max_tokens])).toEqual([[0.1, 204], [0.25, 1024]]);
 });
 
@@ -103,7 +103,7 @@ it('changes the route cache key with the seeds, the closed flag and the model, n
 it('refuses new: buckets when the whole bible was seen', async () => {
   const { dir, ctx } = setup();
   mock.genesis.route = () => 'mara: B01\nnew:mara_temper: B02\ncraft: B03';
-  const [[, route]] = await routeGroup(ctx, brief(['mara'], true), [sectionOf(dir, 'One.\n\nTwo.\n\nThree.')]) as [[unknown, { buckets: Record<string, number[]> }]];
+  const route = await routeSection(ctx, brief(['mara'], true), sectionOf(dir, 'One.\n\nTwo.\n\nThree.'));
   expect(route.buckets).toEqual({ mara: [1], craft: [3], world: [2] });
   expect(chatBodies('Route numbered')[0]!.messages![1]!.content).toContain('new: buckets: not allowed');
 });
@@ -138,13 +138,13 @@ it('marks a fitting bible as fully seen', async () => {
 
 // 3. Slice headers
 
-it('heads slices with the nearest heading only, without block ids, and lets an inline phase win', () => {
+it('heads slices with the whole heading trail, without block ids, and lets an inline phase win', () => {
   const { dir } = setup();
   const section = sectionOf(dir, '## [P8] Fall\nThe wall falls.\n\n### Tracks across phases\nShe saves coin.\n\n## [P8] Again\n[P9] The wall is rebuilt.');
   const [request] = distillRequests(passages([{ source: section.path, blocks: section.blocks }]), emptyBrief());
   expect(request).not.toMatch(/B0\d/);
   expect(request).toContain('### Source: b/a.md > [P8] Fall\nThe wall falls.');
-  expect(request).toContain('### Source: b/a.md > Tracks across phases\nShe saves coin.');
+  expect(request).toContain('### Source: b/a.md > [P8] Fall > Tracks across phases\nShe saves coin.');
   expect(request).toContain('### Source: b/a.md > Again\n[P9] The wall is rebuilt.');
 });
 

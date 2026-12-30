@@ -50,19 +50,14 @@ export interface GenesisScript {
 
 /** Files every block of every section under each of `slugs`. */
 export function routeAll(user: string, ...slugs: string[]): string {
-  const sections = user.split(/^=== SECTION \d+ ===$/m);
-  const reply = (text: string) => {
-    const ids = [...text.matchAll(/^\[(B\d+)\]/gm)].map((m) => m[1]).join(', ');
-    return (ids ? slugs.map((slug) => `${slug}: ${ids}`) : []).join('\n') || 'none';
-  };
-  return sections.length === 1 ? reply(user)
-    : sections.slice(1).map((text, i) => `=== SECTION ${i + 1} ===\n${reply(text)}`).join('\n');
+  const ids = [...user.matchAll(/^\[(B\d+)\]/gm)].map((m) => m[1]).join(', ');
+  return (ids ? slugs.map((slug) => `${slug}: ${ids}`) : []).join('\n') || 'none';
 }
 
 /** An obedient distiller: each passage line is a bullet, FACT unless it already carries a kind. */
 export function echoDistill(user: string): string {
   const passages = user.slice(user.indexOf('### Source:')).split('\n')
-    .filter((line) => line.trim() && !line.startsWith('#'))
+    .filter((line) => line.trim() && !line.startsWith('#') && line !== '---')
     .map((line) => line.replace(/^(?:\[(?:open|override)\]\s*)*/, '').replace(/^\s*[-*+]\s+/, ''));
   return passages.map((line) => /^(FACT|BELIEF|SECRET|CRAFT|OPEN)\b[^|]*\|/.test(line) ? line : `FACT|${line}`).join('\n') || 'NONE';
 }

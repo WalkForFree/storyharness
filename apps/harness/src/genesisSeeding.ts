@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import { z } from 'zod';
-import type { LlamaClient, SlotScheduler, Slot2ProgressEvent } from '@story-harness/llm';
+import type { LlamaClient, LogicalSlotRole, SlotScheduler, Slot2ProgressEvent } from '@story-harness/llm';
 import {
   countTokens,
   DESK_BUDGETS,
@@ -40,6 +40,8 @@ export interface GenesisCallContext {
   storyId?: string;
   /** Physical slot for a parallel worker, or null to send no id_slot. Unset: the assistant slot. */
   slot?: number | null;
+  /** Logical slot when `slot` is unset. Calls that run beside each other need different ones. */
+  role?: LogicalSlotRole;
   /** Desk limits Genesis packs within; the DESK_BUDGETS defaults apply when unset. */
   deskBudgets?: { showrunner: number; stage: number };
 }
@@ -71,7 +73,7 @@ export async function callRaw(
   responseFormat?: Record<string, unknown>,
   options: CallOptions = {}
 ): Promise<{ content: string; finishReason: string | null }> {
-  const lane = ctx.slot === undefined ? { role: 'assistant' as const }
+  const lane = ctx.slot === undefined ? { role: ctx.role ?? 'assistant' as const }
     : ctx.slot === null ? { unpinned: true as const }
       : { slotId: ctx.slot };
   const enableThinking = options.enableThinking ?? false;
@@ -685,7 +687,7 @@ export function trimSummaryAtBoundary(text: string, maxWords = 40): string {
 // ---------------------------------------------------------------------------
 
 export const PROJECT_CLAIMS_BATCH_SIZE = 50;
-const PROJECT_EXCERPT_TOKENS = 1500;
+export const PROJECT_EXCERPT_TOKENS = 1500;
 const intArray = { type: 'array', items: { type: 'integer', minimum: 0 } };
 
 const PROJECTION_SPEC_JSON_SCHEMA = {
@@ -712,7 +714,9 @@ export async function projectWork(
   authorIntent: string,
   /** Distilled in-world bullets; only overrides and phase-marked ones are excerpted. */
   bullets: Array<{ tag: string; text: string; override?: boolean }>,
-  taxonomy?: GenesisTaxonomyConfig
+  taxonomy?: GenesisTaxonomyConfig,
+  /** Archive heading trails, for a projection made before anything is distilled. */
+  outline: string[] = []
 ): Promise<ProjectionSpec> {
   const indexSummaries = listArchiveDirs(repoDir)
     .map((dir) => {
@@ -735,6 +739,7 @@ export async function projectWork(
     '',
     `author_intent.md:\n${stripLinks(authorIntent).trim() || '(none)'}`,
     ...(indexSummaries ? ['', `Archive INDEX:\n${indexSummaries}`] : []),
+    ...(outline.length > 0 ? ['', `Archive heading outline:\n${outline.join('\n')}`] : []),
     ...(temporalClaims.length > 0 ? ['', `Temporal / milestone claims excerpt:\n${temporalClaims.join('\n')}`] : []),
   ].join('\n');
 
@@ -746,7 +751,7 @@ export async function projectWork(
     'genesis_project',
     PROJECTION_SPEC_JSON_SCHEMA,
     (value) => ProjectionSpecSchema.parse(value),
-    { temperature: 0.2, maxTokens: 2048, enableThinking: true, reasoningBudgetTokens: 1024 }
+    { temperature: 0.2, maxTokens: 2048, enableThinking: true, reasoningBudgetTokens: 512 }
   );
 }
 
@@ -1078,7 +1083,13 @@ export function writeSeededDesks(
  * One call assigns each entity a level of detail; both desk files are rendered here.
  * `compiled` names compiler-written entities, whose tiers are held to what their files contain.
  */
-export async function seedDesks(ctx: GenesisCallContext, repoDir: string, compiled: string[] = []): Promise<SeededDesks> {
+export async function seedDesks(
+  ctx: GenesisCallContext,
+  repoDir: string,
+  compiled: string[] = [],
+  /** Awaited before the desks are written: they link the debts a parallel call produces. */
+  ready?: Promise<unknown>
+): Promise<SeededDesks> {
   const entities = [...loadEntities(repoDir).entities.values()].filter((e) => !e.isRedirect);
   const slugs = entities.map((e) => e.slug);
   // Nothing open at T0 (only secrets or later arcs): there is nothing Slot 0 may see.
@@ -1128,6 +1139,7 @@ export async function seedDesks(ctx: GenesisCallContext, repoDir: string, compil
     showrunnerArchives = picked.archives;
     showrunnerOnly = picked.offCamera;
   }
+  await ready;
   const budgets = ctx.deskBudgets ?? { showrunner: DESK_BUDGETS['desk_showrunner.md'], stage: DESK_BUDGETS['desk_stage.md'] };
   const fitted = writeSeededDesks(repoDir, { lod0, lod1, showrunnerArchives, showrunnerOnly }, budgets);
   // Omitted slugs count as index-only, so Slot 0 never sees them early.

@@ -5,7 +5,7 @@ SHOW: 4, 7
 DROP: 6
 
 - INV: what the story cannot change: biology, magic laws, origin, core world rules.
-- STAGE: what can change and is observable on camera at T0: location, condition, age, debts and bonds, flaws on display, possessions, relationships, current aim. The reader-facing writer sees this.
+- STAGE: observable present-tense state at T0. Inner psychology and backstory go to SHOW unless they show in behaviour or appearance at T0. It covers what can change and is on camera: location, condition, age, debts and bonds, flaws on display, possessions, relationships, current aim. The reader-facing writer sees this.
 - SHOW: hidden or off camera: secrets (also present-tense ones), psychological subtext, narrator irony, anything after T0, and any bullet mixing T0 facts with a later event.
 - DROP: only bullets contradicted by the User Premise or replaced by a later [override] bullet.
 - The User Premise is sovereign, then [override] bullets. A bullet marked [override] wins over an earlier bullet on the same topic: DROP the earlier one it contradicts.

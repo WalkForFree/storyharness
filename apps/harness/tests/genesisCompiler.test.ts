@@ -70,20 +70,16 @@ const BIBLE = `# Bible
 
 /** Routes each block by what it says. */
 function route(user: string): string {
-  const reply = (text: string) => {
-    const buckets = new Map<string, string[]>();
-    for (const [, id, body] of text.matchAll(/^\[(B\d+)\] (.*)$/gm)) {
-      const names = /twin/.test(body!) ? ['elias [open]']
-        : /third person/.test(body!) ? ['craft']
-          : /cursed/.test(body!) ? ['new:kethra']
-            : /Nobody knows/.test(body!) ? ['world']
-              : /Elias/.test(body!) ? ['elias'] : ['ledger'];
-      for (const name of names) buckets.set(name, [...(buckets.get(name) ?? []), id!]);
-    }
-    return [...buckets].map(([name, ids]) => `${name}: ${ids.join(', ')}`).join('\n');
-  };
-  const sections = user.split(/^=== SECTION \d+ ===$/m);
-  return sections.length === 1 ? reply(user) : sections.slice(1).map((t, i) => `=== SECTION ${i + 1} ===\n${reply(t)}`).join('\n');
+  const buckets = new Map<string, string[]>();
+  for (const [, id, body] of user.matchAll(/^\[(B\d+)\] (.*)$/gm)) {
+    const names = /twin/.test(body!) ? ['elias [open]']
+      : /third person/.test(body!) ? ['craft']
+        : /cursed/.test(body!) ? ['new:kethra']
+          : /Nobody knows/.test(body!) ? ['world']
+            : /Elias/.test(body!) ? ['elias'] : ['ledger'];
+    for (const name of names) buckets.set(name, [...(buckets.get(name) ?? []), id!]);
+  }
+  return [...buckets].map(([name, ids]) => `${name}: ${ids.join(', ')}`).join('\n');
 }
 
 async function ignite(premise = 'An inn.') {
@@ -161,17 +157,6 @@ it('asks again for missed blocks, then files them under world', async () => {
   expect(asked).toHaveLength(2);
   expect(asked[1]).not.toContain('First.');
   expect(routes['archives/b/a.md']).toMatchObject({ buckets: { elias: [1], world: [2, 3] } });
-});
-
-it('coalesces tiny sections into one routing call', async () => {
-  const { dir, slot2Service } = setup();
-  for (const name of ['a', 'b', 'c']) writeTextNormalized(path.join(dir, 'archives', 'x', `${name}.md`), `Fact ${name}.\n`);
-  const asked: string[] = [];
-  mock.genesis.route = (user) => { asked.push(user); return routeAll(user, 'mara'); };
-  await slot2Service.seedArchiveEntities(dir);
-  expect(asked).toHaveLength(1);
-  expect(asked[0]).toContain('=== SECTION 3 ===');
-  expect(read(dir, 'entities/mara.md')).toMatch(/Fact a\.[^]*Fact b\.[^]*Fact c\./);
 });
 
 it('merges spellings, carries modifiers per entity and pins overriding blocks last', () => {
@@ -262,7 +247,7 @@ it('reports every model stage of a genesis, not only routing', async () => {
     premise: 'A watch.', seedArchive: { sourceName: 'bible', type: 'md', bibleText: BIBLE },
     onProgress: (ev) => { if (ev.type === 'stage') seen.push(ev); },
   });
-  expect([...new Set(seen.map((e) => e.stage))]).toEqual(['brief', 'route', 'distill', 'project', 'sort', 'threads', 'desks', 'sessions']);
+  expect([...new Set(seen.map((e) => e.stage))]).toEqual(['brief', 'project', 'route', 'distill', 'sort', 'threads', 'desks', 'sessions']);
   for (const stage of new Set(seen.map((e) => e.stage))) {
     const last = seen.filter((e) => e.stage === stage).at(-1)!;
     expect(last.done).toBe(last.total);

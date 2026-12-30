@@ -15,9 +15,13 @@ Pick exactly one kind:
 
 Add [override] after the kind when the line revises or supersedes earlier text, e.g. FACT [override]|... It never replaces the kind. Passages marked [override] or [open] often need it.
 
-- If a passage has a phase, chapter, date or sequence marker (in its own text, or in the `### Source:` line above it), start the text with that marker as written, e.g. FACT|[P7] ... A marker in the passage's own text wins. Add none otherwise.
+- If a statement has a timing qualifier (a phase, chapter, date or sequence marker) in its own text or in the headings on the `### Source:` line, start the text with it exactly as written. The passage's own text wins over a heading, and a nearer heading over a higher one. Add none otherwise.
+- Never attach a timing qualifier to a general world law, a mechanic or a lasting trait just because it appears under a timed heading.
+- `---` separates passages that are far apart in the source. Do not read them as one.
 - Never put source lines, block numbers or `|` inside the text.
 - Do not judge what is past, present or future.
 - Keep every concrete mechanic, limit, exception and physical detail. Invent nothing. State each thing once.
+- "Already recorded" lists what earlier passages gave. Skip a fact ONLY if it adds zero new details, motives, causes, or qualifiers. ALWAYS emit a bullet if it adds new specifics, timing, holder context, or an [override]. Never repeat or rewrite the list itself.
+- Keep OPEN lines very short: the question or proposal only.
 - Skip changelog remarks ("a subsection was added") and what is only about another entity.
 Reply NONE if nothing is about this entity.

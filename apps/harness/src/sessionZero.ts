@@ -26,6 +26,7 @@ import {
   SectionRouteSchema,
   ProjectionSpecSchema,
   type ArchiveBrief,
+  type ProjectionSpec,
   type GenesisTaxonomyConfig,
   type SectionRoute,
   type NarrativeProfile,
@@ -387,9 +388,21 @@ export class SessionZeroService {
           saveIgnition();
         }
       }
-      if (ignition.intent_done !== true) {
+      const needsIntent = ignition.intent_done !== true;
+      if (needsIntent) {
         ignition = { ...ignition, intent_done: false, entities_done: false, threads_done: false, bootstrap_done: false, seeded_sections: [], routes: {}, brief: undefined, compiled: [], thread_notes: undefined };
         saveIgnition();
+      } else if (!fs.existsSync(path.join(repoDir, 'author_intent.md'))) {
+        writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
+      }
+      const willCompile = ignition.entities_done !== true && ignition.bootstrap_done !== true
+        && ignition.seeding_skipped !== true && listAllArchiveSections(repoDir).length > 0;
+      // The projection needs only the intent and the archive's headings: it starts as soon as the
+      // intent exists and runs beside routing and distilling.
+      let projection: Promise<ProjectionSpec> | undefined;
+      const projectionAbort = new AbortController();
+      const synthesizeIntent = async () => {
+        if (!needsIntent) return;
         const intentPrompt = loadPrompt('slot1_author_intent', this.options.promptsDir);
         const override = taxonomy?.t0_override ? `T0 override (binding): ${taxonomy.t0_override}` : '';
         const intentRequest = await this.buildIntentRequest(genesis, repoDir, input.premise, intentPrompt, override);
@@ -438,9 +451,36 @@ export class SessionZeroService {
         ignition = { ...ignition, intent_done: true, authorIntent };
         saveIgnition();
         input.onCheckpoint?.('intent', 'done');
-      } else if (!fs.existsSync(path.join(repoDir, 'author_intent.md'))) {
-        writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
-      }
+        if (willCompile) {
+          const projected = reportStage(input.onProgress, 'project', 'Projecting the opening (T0)');
+          projection = this.options.slot2Service.projectOpening(repoDir, {
+            premise: input.premise,
+            authorIntent,
+            taxonomy,
+            signal: input.signal ? AbortSignal.any([input.signal, projectionAbort.signal]) : projectionAbort.signal,
+          }).then((spec) => { projected(); return spec; });
+          // A failure surfaces where the sort awaits it; this only keeps it from going unhandled.
+          projection.catch(() => {});
+        }
+      };
+      // The reading brief is T0-free, so it need not wait for the intent.
+      const readBrief = async () => {
+        if (!willCompile || ArchiveBriefSchema.safeParse(ignition.brief).success) return;
+        const found = await this.options.slot2Service.readArchiveBrief(repoDir, { taxonomy, signal: input.signal, onProgress: input.onProgress });
+        if (!found) return;
+        ignition = { ...ignition, brief: found };
+        saveIgnition();
+      };
+      // Settled, not raced: nothing may still be writing when a failure is handled.
+      await this.options.scheduler.withConcurrency(2, async () => {
+        const [briefed, intended] = await Promise.allSettled([readBrief(), synthesizeIntent()]);
+        for (const outcome of [intended, briefed]) {
+          if (outcome.status !== 'rejected') continue;
+          projectionAbort.abort();
+          await projection?.catch(() => {});
+          throw outcome.reason;
+        }
+      });
 
       // 3. Entities. With archives: brief, route, distill (all T0-free), then the T0 sort.
       const t0Anchor = extractT0Anchor(authorIntent);
@@ -462,6 +502,7 @@ export class SessionZeroService {
           // Kept across re-uploads and new intent: it only records which files the compiler wrote.
           const written = { ...(ignition.written as Record<string, WrittenEntity> | undefined) };
           const result = await this.options.slot2Service.seedArchiveEntities(repoDir, {
+            projection,
             written,
             onEntityWritten: (slug, entry) => {
               written[slug] = entry;
@@ -490,6 +531,10 @@ export class SessionZeroService {
             ingestMaxSteps: input.ingestMaxSteps,
             signal: input.signal,
             onProgress: input.onProgress,
+          }).finally(async () => {
+            // Nothing sorted, or the pass stopped early: the projection is no longer wanted.
+            projectionAbort.abort();
+            await projection?.catch(() => {});
           });
           // A resume that sorts nothing again keeps the earlier notes.
           if (result.notes?.future.length || !seedNotes) seedNotes = result.notes;
@@ -515,18 +560,27 @@ export class SessionZeroService {
 
       const resumed = ignition.bootstrap_done === true;
       if (ignition.bootstrap_done !== true) {
-        // 5. Threads still open at T0.
-        if (ignition.threads_done !== true) {
+        // 5. Threads still open at T0, and 6. desks: two calls side by side. The desk files link
+        // the debts, so they are written once the thread call has finished.
+        const findThreads = async () => {
+          if (ignition.threads_done === true) return;
           const threaded = reportStage(input.onProgress, 'threads', 'Finding open threads');
           await seedThreadsAndTaste(genesis, repoDir, buildThreadContext(repoDir, input.premise, seedNotes));
           threaded();
           ignition = { ...ignition, threads_done: true };
           saveIgnition();
-        }
-        // 6. Desks.
-        const arranged = reportStage(input.onProgress, 'desks', 'Arranging the desks');
-        const desks = await seedDesks(genesis, repoDir, Array.isArray(ignition.compiled) ? ignition.compiled.map(String) : []);
-        arranged();
+        };
+        const desks = await this.options.scheduler.withConcurrency(2, async () => {
+          const threads = findThreads();
+          const arranged = reportStage(input.onProgress, 'desks', 'Arranging the desks');
+          const arranging = seedDesks({ ...genesis, role: 'showrunner' }, repoDir,
+            Array.isArray(ignition.compiled) ? ignition.compiled.map(String) : [], threads);
+          const [found, placed] = await Promise.allSettled([threads, arranging]);
+          if (found.status === 'rejected') throw found.reason;
+          if (placed.status === 'rejected') throw placed.reason;
+          arranged();
+          return placed.value;
+        });
         ignition = { ...ignition, bootstrap_done: true, lod0: desks.lod0, lod1: desks.lod1, off_stage: desks.offStage };
         saveIgnition();
         input.onCheckpoint?.('entities', 'done');

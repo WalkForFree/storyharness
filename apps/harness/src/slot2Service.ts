@@ -52,6 +52,7 @@ import {
   listArchiveSections,
   mergeBriefs,
   needsCompile,
+  PROJECT_EXCERPT_TOKENS,
   projectWork,
   reportStage,
   resolveArchiveCacheDir,
@@ -76,14 +77,16 @@ import {
   slugsRequest,
   describeSection,
   distill,
-  distillRequests,
-  groupSections,
+  distillPlan,
+  distillRequest,
+  outlineOf,
+  timingConflicts,
   mergeRoutes,
   provisionalEntity,
   readCache,
   readRouteSection,
   routeCacheKey,
-  routeGroup,
+  routeSection,
   inWorld,
   stripCraftSection,
   sortEntity,
@@ -206,6 +209,17 @@ export interface SeedArchiveEntitiesInput {
   ingestMaxDurationMs?: number;
   signal?: AbortSignal;
   onProgress?: (ev: Slot2ProgressEvent) => void;
+  /** A projection already under way; without one it is made after distilling. */
+  projection?: Promise<ProjectionSpec>;
+}
+
+export type ReadArchiveBriefInput = Pick<SeedArchiveEntitiesInput, 'taxonomy' | 'archiveCacheDir' | 'routedOnly' | 'signal' | 'onProgress'>;
+
+export interface ProjectOpeningInput {
+  premise: string;
+  authorIntent: string;
+  taxonomy?: GenesisTaxonomyConfig;
+  signal?: AbortSignal;
 }
 
 export interface IngestArchiveResult {
@@ -919,6 +933,62 @@ export class Slot2Service {
     };
   }
 
+  private cacheDirFor(override?: string): string {
+    return resolveArchiveCacheDir(override ?? this.options.archiveCacheDir ?? (this.options.stateDir ? path.join(this.options.stateDir, 'archive-ir') : undefined));
+  }
+
+  /**
+   * The T0-free reading brief over every archive, cached per archive; undefined when none could be
+   * read. Runs on the showrunner slot, so it can overlap the intent calls on the assistant slot.
+   */
+  async readArchiveBrief(repoDir: string, input: ReadArchiveBriefInput = {}): Promise<ArchiveBrief | undefined> {
+    const { client, scheduler, promptsDir } = this.options;
+    const signal = input.signal;
+    const ctx: GenesisCallContext = { client, scheduler, promptsDir, signal, storyId: path.basename(repoDir), role: 'showrunner' };
+    const cacheDir = this.cacheDirFor(input.archiveCacheDir);
+    const archiveDirs = listArchiveDirs(repoDir).filter((dir) => listArchiveSections(repoDir, dir).length > 0);
+    const briefed = reportStage(input.onProgress, 'brief', 'Reading the archive', archiveDirs.length);
+    const taxBlock = taxonomyBlock(input.taxonomy, false);
+    const briefs: ArchiveBrief[] = [];
+    for (const dir of archiveDirs) {
+      const key = computeBriefCacheKey(repoDir, dir, promptsDir, input.taxonomy);
+      let dirBrief = readCache(cacheDir, key, ArchiveBriefSchema);
+      if (!dirBrief && !input.routedOnly) {
+        const slotCtx = await fetchSlotCtx(client, this.options.fallbackNCtx, signal, this.options.budgetSlots);
+        const briefPrompt = loadPrompt('genesis_brief', promptsDir);
+        const indexPath = path.join(repoDir, dir, 'INDEX.md');
+        const indexBlock = fs.existsSync(indexPath)
+          ? preloadFileBlock(`${dir}/INDEX.md`, readTextNormalized(indexPath))
+          : '';
+        const top = [taxBlock, indexBlock].filter(Boolean).join('\n\n');
+        const preload = createPreload(derivePreloadBudget(slotCtx, [briefPrompt, top].filter(Boolean).join('\n')));
+        let complete = true;
+        for (const sec of listArchiveSections(repoDir, dir)) {
+          complete = preload.add(preloadFileBlock(sec.path, readTextNormalized(path.join(repoDir, sec.path))), `Omitted (does not fit): ${sec.path}`) && complete;
+        }
+        const user = [top, preload.text()].filter(Boolean).join('\n\n');
+        const fullBibleSeen = complete
+          && countTokens([briefPrompt, FULL_BIBLE_NOTE, user].join('\n\n')) < slotCtx * FULL_BIBLE_HEADROOM;
+        dirBrief = await seedWorkBrief(ctx, user, input.taxonomy, fullBibleSeen);
+        writeCache(cacheDir, key, dirBrief);
+      }
+      if (dirBrief) briefs.push(dirBrief);
+      briefed();
+    }
+    return briefs.length > 0 ? mergeBriefs(briefs) : undefined;
+  }
+
+  /**
+   * ProjectionSpec from the premise, the intent and the archive's headings. It needs nothing the
+   * route or distill passes produce, so it can run beside them.
+   */
+  async projectOpening(repoDir: string, input: ProjectOpeningInput): Promise<ProjectionSpec> {
+    const { client, scheduler, promptsDir } = this.options;
+    const ctx: GenesisCallContext = { client, scheduler, promptsDir, signal: input.signal, storyId: path.basename(repoDir) };
+    const outline = outlineOf(listAllArchiveSections(repoDir).map((s) => readRouteSection(repoDir, s)), PROJECT_EXCERPT_TOKENS);
+    return projectWork(ctx, repoDir, input.premise, stripCraftSection(input.authorIntent), [], input.taxonomy, outline);
+  }
+
   /**
    * Compiles archive sections into entities:
    * - ArchiveBrief (cached per archive, T0-free)
@@ -934,7 +1004,6 @@ export class Slot2Service {
     const maxDurationMs = input.ingestMaxDurationMs ?? (Number.isFinite(envDuration) && envDuration >= 0 ? envDuration : scaledDuration);
     const maxSteps = input.ingestMaxSteps ?? this.options.maxSteps ?? 25;
     const premise = input.premise ?? '';
-    const archiveDirs = listArchiveDirs(repoDir);
     const startedAt = performance.now();
     const deadline = AbortSignal.timeout(Math.min(maxDurationMs, 2 ** 31 - 1));
     const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
@@ -944,7 +1013,7 @@ export class Slot2Service {
     });
 
     const { scheduler, client, promptsDir, genesisConcurrency: cap } = this.options;
-    const cacheDir = resolveArchiveCacheDir(input.archiveCacheDir ?? this.options.archiveCacheDir ?? (this.options.stateDir ? path.join(this.options.stateDir, 'archive-ir') : undefined));
+    const cacheDir = this.cacheDirFor(input.archiveCacheDir);
     const totalSlots = await scheduler.knownTotalSlots();
     const slotLimit = Math.max(1, totalSlots === undefined ? cap ?? 3 : Math.min(cap ?? totalSlots, totalSlots));
     const used = new Set<number>();
@@ -991,40 +1060,12 @@ export class Slot2Service {
     let writeProvisional = () => {};
 
     try {
-      const briefs: ArchiveBrief[] = [];
       if (!input.brief) {
-        const readable = archiveDirs.filter((dir) => listArchiveSections(repoDir, dir).length > 0);
-        const briefed = reportStage(input.onProgress, 'brief', 'Reading the archive', readable.length);
-        const taxBlock = taxonomyBlock(input.taxonomy, false);
-        for (const dir of archiveDirs) {
-          const dirSections = listArchiveSections(repoDir, dir);
-          if (dirSections.length === 0) continue;
-          const key = computeBriefCacheKey(repoDir, dir, promptsDir, input.taxonomy);
-          let dirBrief = readCache(cacheDir, key, ArchiveBriefSchema);
-          if (!dirBrief && !input.routedOnly) {
-            const slotCtx = await fetchSlotCtx(client, this.options.fallbackNCtx, signal, this.options.budgetSlots);
-            const briefPrompt = loadPrompt('genesis_brief', promptsDir);
-            const indexPath = path.join(repoDir, dir, 'INDEX.md');
-            const indexBlock = fs.existsSync(indexPath)
-              ? preloadFileBlock(`${dir}/INDEX.md`, readTextNormalized(indexPath))
-              : '';
-            const top = [taxBlock, indexBlock].filter(Boolean).join('\n\n');
-            const preload = createPreload(derivePreloadBudget(slotCtx, [briefPrompt, top].filter(Boolean).join('\n')));
-            let complete = true;
-            for (const sec of dirSections) {
-              complete = preload.add(preloadFileBlock(sec.path, readTextNormalized(path.join(repoDir, sec.path))), `Omitted (does not fit): ${sec.path}`) && complete;
-            }
-            const user = [top, preload.text()].filter(Boolean).join('\n\n');
-            const fullBibleSeen = complete
-              && countTokens([briefPrompt, FULL_BIBLE_NOTE, user].join('\n\n')) < slotCtx * FULL_BIBLE_HEADROOM;
-            dirBrief = await seedWorkBrief(single, user, input.taxonomy, fullBibleSeen);
-            writeCache(cacheDir, key, dirBrief);
-          }
-          if (dirBrief) briefs.push(dirBrief);
-          briefed();
-        }
-        brief = mergeBriefs(briefs);
-        if (briefs.length > 0) input.onBriefSeeded?.(brief);
+        const found = await this.readArchiveBrief(repoDir, {
+          taxonomy: input.taxonomy, archiveCacheDir: input.archiveCacheDir, routedOnly: input.routedOnly, signal, onProgress: input.onProgress,
+        });
+        brief = found ?? emptyBrief();
+        if (found) input.onBriefSeeded?.(found);
       }
       const reading = brief ?? emptyBrief();
       // Cache keys follow the model, when /props names it.
@@ -1059,18 +1100,16 @@ export class Slot2Service {
           save(entity.slug, writeCompiledEntity(repoDir, provisionalEntity(entity), ''));
         }
       };
-      const groups = groupSections(pending);
       const routedCount = reportStage(input.onProgress, 'route', 'Routing sections', pending.length);
-      await pool(groups, async (ctx, group) => {
-        for (const [section, route] of await routeGroup(ctx, reading, group)) {
-          writeCache(cacheDir, routeCacheKey(section, reading, promptsDir, modelId), route);
-          keep(section, route);
-        }
-        routedCount(group.length);
+      await pool(pending, async (ctx, section) => {
+        const route = await routeSection(ctx, reading, section);
+        writeCache(cacheDir, routeCacheKey(section, reading, promptsDir, modelId), route);
+        keep(section, route);
+        routedCount();
       }, () => {
         if (step >= maxSteps) throw limit('max_steps');
         step += 1;
-        input.onProgress?.({ type: 'step_start', step, maxSteps: groups.length, stage: 'route' });
+        input.onProgress?.({ type: 'step_start', step, maxSteps: pending.length, stage: 'route' });
       });
       raise();
 
@@ -1090,28 +1129,36 @@ export class Slot2Service {
       }
       const merged = mergeRoutes(routed, reading, entitySlugs(repoDir), renames);
 
-      // Pass 1: every chunk of every entity is an independent job.
+      // Pass 1: entities run side by side, largest first; one entity's chunks run in order, each
+      // told what the earlier ones wrote.
       const entities = [...merged.entities.values()].sort((a, b) => a.slug.localeCompare(b.slug));
       const distillPrompt = entities.length > 0 ? loadPrompt('genesis_distill', promptsDir) : '';
-      const jobs = entities.flatMap((entity) => distillRequests(entity, reading)
-        .map((request, chunk) => ({ entity, chunk, request, key: cacheKey('distill', distillPrompt, modelId, request) })));
+      const keyOf = (request: string) => cacheKey('distill', distillPrompt, modelId, request);
       const chunks = new Map<string, Bullet[][]>();
-      const collect = (slug: string, chunk: number, bullets: Bullet[]) => {
-        const list = chunks.get(slug) ?? [];
-        list[chunk] = bullets;
-        chunks.set(slug, list);
-      };
-      const todo = jobs.filter((job) => {
-        const cached = readCache(cacheDir, job.key, BulletsSchema);
-        if (cached) collect(job.entity.slug, job.chunk, cached);
-        return !cached;
+      const jobs = entities.map((entity) => ({ entity, plan: distillPlan(entity, reading) }))
+        .sort((a, b) => b.plan.tokens - a.plan.tokens || a.entity.slug.localeCompare(b.entity.slug));
+      /** Takes cached chunks up to the first one that needs a call. */
+      const todo = jobs.filter(({ entity, plan }) => {
+        const done: Bullet[][] = [];
+        chunks.set(entity.slug, done);
+        while (done.length < plan.chunks.length) {
+          const cached = readCache(cacheDir, keyOf(distillRequest(plan, done.length, done.flat())), BulletsSchema);
+          if (!cached) return true;
+          done.push(cached);
+        }
+        return false;
       });
-      const distilledCount = reportStage(input.onProgress, 'distill', 'Distilling entity passages', todo.length);
-      await pool(todo, async (ctx, job) => {
-        const bullets = await distill(ctx, job.request);
-        writeCache(cacheDir, job.key, bullets);
-        collect(job.entity.slug, job.chunk, bullets);
-        distilledCount();
+      const distilledCount = reportStage(input.onProgress, 'distill', 'Distilling entity passages',
+        todo.reduce((sum, { entity, plan }) => sum + plan.chunks.length - chunks.get(entity.slug)!.length, 0));
+      await pool(todo, async (ctx, { entity, plan }) => {
+        const done = chunks.get(entity.slug)!;
+        while (!failure && done.length < plan.chunks.length) {
+          const request = distillRequest(plan, done.length, done.flat());
+          const bullets = readCache(cacheDir, keyOf(request), BulletsSchema) ?? await distill(ctx, request);
+          writeCache(cacheDir, keyOf(request), bullets);
+          done.push(bullets);
+          distilledCount();
+        }
       }, () => {});
       raise();
       const distilled: Array<[EntityPassages, Bullet[]]> = entities
@@ -1119,7 +1166,7 @@ export class Slot2Service {
         .filter(([, bullets]) => bullets.length > 0);
       // Large entities: the model may only point at repeats, never reword what stays.
       const repeats = distilled.flatMap((pair) => {
-        const groups = pair[1].length > DEDUPE_BULLETS ? dedupeGroups(pair[1]) : [];
+        const groups = pair[1].filter(inWorld).length > DEDUPE_BULLETS ? dedupeGroups(pair[1]) : [];
         if (groups.length === 0) return [];
         const request = dedupeRequest(pair[0].slug, pair[1], groups);
         return [{ pair, groups, request, key: cacheKey('dedupe', loadPrompt('genesis_dedupe', promptsDir), modelId, request) }];
@@ -1132,10 +1179,16 @@ export class Slot2Service {
         dedupedCount();
       }, () => {});
       raise();
+      const conflicts = distilled.map(([entity, bullets]) => [
+        `${entity.slug}: timing to check (both lines kept)`,
+        timingConflicts(bullets).map(([a, b]) => `${a.text} <> ${b.text}`),
+      ] as [string, string[]]);
+      for (const [title, lines] of conflicts) if (lines.length > 0) console.warn(`[genesis] ${title}: ${lines.length} pair(s); see brainstorm.md.`);
       const ofTag = (tag: Bullet['tag']) => distilled.map(([entity, bullets]) =>
         [entity.slug, bullets.filter((b) => b.tag === tag).map((b) => b.text)] as [string, string[]]);
       writeBrainstorm(repoDir, [
         ...ofTag('OPEN'),
+        ...conflicts,
         ...merged.openCraft.map((slice) => [slice.source, slice.blocks.map((b) => b.text)] as [string, string[]]),
       ]);
       writeCraftConstraints(repoDir, [
@@ -1161,9 +1214,10 @@ export class Slot2Service {
       const due = sortable.filter(([entity, bullets]) => needsCompile(repoDir, entity.slug, inputsOf(entity, bullets), written));
       const future: string[] = [];
       if (due.length > 0) {
-        const projected = reportStage(input.onProgress, 'project', 'Projecting the opening (T0)');
-        const spec = await projectWork(single, repoDir, premise, authorIntent, sortable.flatMap(([, b]) => b), input.taxonomy);
-        projected();
+        const projected = input.projection ? undefined : reportStage(input.onProgress, 'project', 'Projecting the opening (T0)');
+        const spec = await (input.projection
+          ?? projectWork(single, repoDir, premise, authorIntent, sortable.flatMap(([, b]) => b), input.taxonomy));
+        projected?.();
         input.onProjection?.(spec);
         const sortedCount = reportStage(input.onProgress, 'sort', 'Writing entities', due.length);
         const context = { premise, authorIntent, spec, entityKinds: reading.entity_kinds };

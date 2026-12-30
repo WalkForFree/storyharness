@@ -27,11 +27,11 @@ import { loadPrompt } from './prompts.ts';
 
 export const BLOCK_TOKENS = 350;
 export const ROUTE_CHUNK_TOKENS = 3000;
-export const ROUTE_TINY_TOKENS = 400;
-const ROUTE_GROUP_TOKENS = 1500;
 export const DISTILL_CHUNK_TOKENS = 1800;
+/** Ceiling on the earlier bullets shown to a later chunk of the same entity. */
+export const RECORDED_TOKENS = 1500;
 export const SORT_BATCH_BULLETS = 40;
-/** Above this many bullets an entity gets the delete-only duplicate pass. */
+/** Above this many canon bullets an entity gets the delete-only duplicate pass. */
 export const DEDUPE_BULLETS = 32;
 
 // ---------------------------------------------------------------------------
@@ -70,31 +70,57 @@ export interface Block {
 
 const HEADING = /^(#{1,6})\s/;
 const TOP_ITEM = /^(?:[-*+]|\d+[.)])\s/;
+/** A line that is one bold span, optionally followed by a colon. */
+const BOLD_LINE = /^(\*\*|__)(?!\s)((?:(?!\1).)+?)(?<!\s)\1\s*:?\s*$/;
+const BOLD_HEADING_CHARS = 80;
+/** Below every `#` level, so any ATX heading ends it. */
+const BOLD_LEVEL = 7;
+
+/** An unindented short bold title with no sentence in it. */
+function isBoldHeading(line: string): boolean {
+  if (line.trimEnd().length > BOLD_HEADING_CHARS) return false;
+  const inner = line.match(BOLD_LINE)?.[2];
+  return !!inner && !/[.!?。！？]$/.test(inner);
+}
+
+/** A heading line without its Markdown marks. */
+export const headingText = (line: string) => line.replace(HEADING, '').replace(BOLD_LINE, '$2').replace(/\s*:$/, '').trim();
 
 /**
- * Paragraphs and top-level list items, numbered. Headings are not numbered: every block carries
- * the ones above it, so a passage never loses the heading that says it is later.
+ * Paragraphs and top-level list items, numbered. `#` headings and standalone bold titles are not
+ * numbered: every block carries the ones above it, so a passage never loses the heading that
+ * says it is later. A bold title with nothing under it is kept as a block, so no text is lost.
  */
 export function numberBlocks(text: string): Block[] {
   const blocks: Block[] = [];
-  const headings: Array<{ level: number; line: string }> = [];
+  const headings: Array<{ level: number; line: string; used: boolean }> = [];
   let pending: string[] = [];
   let fenced = false;
+  const push = (body: string) => {
+    for (const part of splitBlock(body, BLOCK_TOKENS)) {
+      blocks.push({ id: blocks.length + 1, text: part, headings: headings.map((h) => h.line) });
+    }
+    for (const heading of headings) heading.used = true;
+  };
   const flush = () => {
     const body = pending.join('\n').trimEnd();
     pending = [];
     if (!body.trim() || /^\s*(?:[-*_]\s*){3,}$/.test(body)) return;
-    for (const part of splitBlock(body, BLOCK_TOKENS)) {
-      blocks.push({ id: blocks.length + 1, text: part, headings: headings.map((h) => h.line) });
+    push(body);
+  };
+  const close = (level: number) => {
+    while (headings.length > 0 && headings.at(-1)!.level >= level) {
+      const gone = headings.pop()!;
+      if (gone.level === BOLD_LEVEL && !gone.used) push(gone.line);
     }
   };
   for (const line of text.split('\n')) {
     if (/^\s*```/.test(line)) fenced = !fenced;
-    const level = fenced ? undefined : line.match(HEADING)?.[1]?.length;
+    const level = fenced ? undefined : line.match(HEADING)?.[1]?.length ?? (isBoldHeading(line) ? BOLD_LEVEL : undefined);
     if (level) {
       flush();
-      while (headings.length > 0 && headings.at(-1)!.level >= level) headings.pop();
-      headings.push({ level, line: line.trim() });
+      close(level);
+      headings.push({ level, line: line.trim(), used: false });
     } else if (!fenced && !line.trim()) flush();
     else {
       if (!fenced && TOP_ITEM.test(line)) flush();
@@ -102,7 +128,22 @@ export function numberBlocks(text: string): Block[] {
     }
   }
   flush();
+  close(BOLD_LEVEL);
   return blocks;
+}
+
+/** Every distinct heading trail of the archive, in order, up to a token cap. */
+export function outlineOf(sections: RouteSection[], maxTokens: number): string[] {
+  const out: string[] = [];
+  for (const section of sections) {
+    for (const block of section.blocks) {
+      const trail = block.headings.map(headingText).filter(Boolean).join(' > ');
+      if (!trail || out.includes(`- ${trail}`)) continue;
+      if (countTokens([...out, `- ${trail}`].join('\n')) > maxTokens) return out;
+      out.push(`- ${trail}`);
+    }
+  }
+  return out;
 }
 
 const blockId = (id: number) => `B${String(id).padStart(2, '0')}`;
@@ -152,25 +193,6 @@ export function readRouteSection(repoDir: string, section: ArchiveSection): Rout
   return { ...section, blocks: numberBlocks(text), hash: hashText(text), tokens: countTokens(text) };
 }
 
-/** Consecutive tiny sections share one call; every other section has its own. */
-export function groupSections(sections: RouteSection[]): RouteSection[][] {
-  const groups: RouteSection[][] = [];
-  let size = 0;
-  let open = false;
-  for (const section of sections) {
-    const tiny = section.tokens < ROUTE_TINY_TOKENS;
-    if (tiny && open && size + section.tokens <= ROUTE_GROUP_TOKENS) {
-      groups.at(-1)!.push(section);
-      size += section.tokens;
-    } else {
-      groups.push([section]);
-      size = section.tokens;
-      open = tiny;
-    }
-  }
-  return groups;
-}
-
 /** New buckets are refused only when the brief saw the whole work and named its entities. */
 export const isClosedRoute = (brief: ArchiveBrief) => brief.full_bible_seen && brief.seed_entities.length > 0;
 
@@ -191,6 +213,9 @@ export const routeCacheKey = (section: RouteSection, brief: ArchiveBrief, prompt
 
 export const routeMaxTokens = (blocks: number) => Math.min(1024, 180 + blocks * 12);
 
+/** `[none]`, `craft: none` or `meta:` — a bucket with nothing in it. */
+const EMPTY_LINE = /^(?:[-*]\s+)?(?:[\p{L}\p{N}_' -]+(?:\[\w+\]\s*)?:\s*)?(?:\[\s*(?:none|n\/a)?\s*\]|\(?(?:none|n\/a)\)?|-)?$/iu;
+
 /**
  * A reply that was cut off or is looping. A block about several entities earns a line in each,
  * so the line ceiling never drops below one per bucket.
@@ -198,15 +223,12 @@ export const routeMaxTokens = (blocks: number) => Math.min(1024, 180 + blocks * 
 export function isRunawayRoute(reply: string, finishReason: string | null, blocks: number, buckets: number): boolean {
   if (finishReason === 'length') return true;
   let total = 0;
-  // Block ids restart in each section, so repeats are counted within one.
-  for (const part of reply.split(/^\s*=+\s*SECTION\s+\d+\b.*$/im)) {
-    const seen = new Map<string, number>();
-    for (const line of part.split('\n').map((l) => l.trim())) {
-      if (!line || line.startsWith('```')) continue;
-      total += 1;
-      seen.set(line, (seen.get(line) ?? 0) + 1);
-      if (seen.get(line)! > 3) return true;
-    }
+  const seen = new Map<string, number>();
+  for (const line of reply.split('\n').map((l) => l.trim())) {
+    if (line.startsWith('```') || EMPTY_LINE.test(line)) continue;
+    total += 1;
+    seen.set(line, (seen.get(line) ?? 0) + 1);
+    if (seen.get(line)! > 3) return true;
   }
   return total > Math.max(2.5 * blocks, buckets);
 }
@@ -271,92 +293,95 @@ function parseRoute(reply: string, max: number, into: ParsedRoute): void {
   }
 }
 
-function splitBySection(reply: string, count: number): string[] {
-  if (count === 1) return [reply];
-  const parts = reply.split(/^\s*=+\s*SECTION\s+(\d+)\b.*$/gim);
-  const out = Array.from({ length: count }, () => '');
-  for (let i = 1; i < parts.length; i += 2) {
-    const index = Number(parts[i]) - 1;
-    if (index >= 0 && index < count) out[index] = out[index]! + parts[i + 1]!;
-  }
-  return out;
-}
-
 const uncovered = (blocks: Block[], route: ParsedRoute) =>
   blocks.filter((b) => ![...route.buckets.values()].some((ids) => ids.has(b.id)));
 
-/** One group of sections. Missed blocks are asked for once more, then filed under world. */
-export async function routeGroup(
+/** Buckets that may swallow a whole narrative section. Entities and items never count. */
+const CATCH_ALL = ['world', 'craft', 'meta'];
+const GREEDY_MIN_BLOCKS = 10;
+const GREEDY_MIN_OTHERS = 3;
+
+const otherEntities = (route: ParsedRoute, name: string) =>
+  [...route.buckets.keys()].filter((other) => other !== name && other !== 'craft' && other !== 'meta').length;
+const claimsAll = (route: ParsedRoute, name: string, blocks: Block[]) => route.buckets.get(name)?.size === blocks.length;
+
+/**
+ * One section per call. Missed blocks are asked for once more, then filed under world. A catch-all
+ * bucket claiming all of a large section beside several entities gets one stricter retry, then is
+ * dropped.
+ */
+export async function routeSection(
   ctx: GenesisCallContext,
   brief: ArchiveBrief,
-  group: RouteSection[]
-): Promise<Array<[RouteSection, SectionRoute]>> {
+  section: RouteSection
+): Promise<SectionRoute> {
   const system = loadPrompt('genesis_route', ctx.promptsDir);
   const closed = isClosedRoute(brief);
   const seedOf = slugResolver(brief);
   const allowed = (name: string) => !closed || name === 'world' || name === 'craft' || name === 'meta' || seedOf(name) !== undefined;
   const head = `Entities:\n${entityList(brief)}\n\nnew: buckets: ${closed ? 'not allowed; use only the entities above, craft and meta' : 'allowed'}`;
   const bucketCount = brief.seed_entities.length + 3;
-  const parsed: ParsedRoute[] = group.map(emptyRoute);
 
-  const ask = async (targets: Array<{ index: number; blocks: Block[] }>) => {
-    const body = targets.map(({ index, blocks }, i) => [
-      ...(targets.length > 1 ? [`=== SECTION ${i + 1} ===`] : []),
-      `SOURCE: ${group[index]!.path} — ${group[index]!.heading}`,
-      renderBlocks(blocks, true),
-    ].join('\n'));
-    const user = [head, ...body].join('\n\n');
-    const blockCount = targets.reduce((sum, t) => sum + t.blocks.length, 0);
+  const ask = async (parsed: ParsedRoute, blocks: Block[], correction: string) => {
+    const user = [
+      head,
+      `SOURCE: ${section.path} — ${section.heading}\n${renderBlocks(blocks, true)}`,
+      ...(correction ? [correction] : []),
+    ].join('\n\n');
     let res = await callRaw(ctx, 'genesis_route', system, user, undefined,
-      { temperature: 0.1, maxTokens: routeMaxTokens(blockCount) });
-    if (isRunawayRoute(res.content, res.finishReason, blockCount, bucketCount)) {
+      { temperature: 0.1, maxTokens: routeMaxTokens(blocks.length) });
+    if (isRunawayRoute(res.content, res.finishReason, blocks.length, bucketCount)) {
       res = await callRaw(ctx, 'genesis_route', system, user, undefined, { temperature: 0.25, maxTokens: 1024 });
     }
     // The last line of a cut-off reply may hold half an id.
     const reply = res.finishReason === 'length' ? res.content.slice(0, Math.max(0, res.content.lastIndexOf('\n'))) : res.content;
-    splitBySection(reply, targets.length).forEach((part, i) => {
-      const { index, blocks } = targets[i]!;
-      // Only ids the call actually showed count.
-      const got = emptyRoute();
-      parseRoute(part, blocks.at(-1)!.id, got);
-      const shown = new Set(blocks.map((b) => b.id));
-      parsed[index]!.recognised += got.recognised;
-      for (const key of ['buckets', 'open', 'override'] as const) {
-        for (const [name, ids] of got[key]) if (allowed(name)) addIds(parsed[index]![key], name, [...ids].filter((id) => shown.has(id)));
-      }
-    });
+    // Only ids the call actually showed count.
+    const got = emptyRoute();
+    parseRoute(reply, blocks.at(-1)!.id, got);
+    const shown = new Set(blocks.map((b) => b.id));
+    parsed.recognised += got.recognised;
+    for (const key of ['buckets', 'open', 'override'] as const) {
+      for (const [name, ids] of got[key]) if (allowed(name)) addIds(parsed[key], name, [...ids].filter((id) => shown.has(id)));
+    }
   };
 
-  const present = group.map((section, index) => ({ index, blocks: section.blocks })).filter((t) => t.blocks.length > 0);
-  if (present.length === 1 && group[present[0]!.index]!.tokens > ROUTE_CHUNK_TOKENS) {
-    for (const blocks of windows(present[0]!.blocks, ROUTE_CHUNK_TOKENS)) await ask([{ index: present[0]!.index, blocks }]);
-  } else if (present.length > 0) await ask(present);
+  const pass = async (correction = '') => {
+    const parsed = emptyRoute();
+    const all = section.tokens > ROUTE_CHUNK_TOKENS ? windows(section.blocks, ROUTE_CHUNK_TOKENS) : [section.blocks];
+    for (const blocks of all) if (blocks.length > 0) await ask(parsed, blocks, correction);
+    const missed = uncovered(section.blocks, parsed);
+    if (missed.length > 0) {
+      for (const blocks of windows(missed, ROUTE_CHUNK_TOKENS)) await ask(parsed, blocks, correction);
+    }
+    return parsed;
+  };
 
-  const missed = group
-    .map((section, index) => ({ index, blocks: uncovered(section.blocks, parsed[index]!) }))
-    .filter((t) => t.blocks.length > 0);
-  if (missed.length > 0) {
-    for (const target of missed) {
-      for (const blocks of windows(target.blocks, ROUTE_CHUNK_TOKENS)) await ask([{ index: target.index, blocks }]);
+  let route = await pass();
+  if (section.blocks.length > 0 && route.recognised === 0) {
+    throw new Error(`genesis_route returned no routing lines for ${section.path} after one retry.`);
+  }
+  const greedy = section.blocks.length < GREEDY_MIN_BLOCKS ? [] : CATCH_ALL.filter((name) =>
+    claimsAll(route, name, section.blocks) && otherEntities(route, name) >= GREEDY_MIN_OTHERS);
+  if (greedy.length > 0) {
+    const names = greedy.map((name) => `"${name}"`).join(' and ');
+    const retry = await pass(`Your last reply listed every block under ${names}. That bucket takes only the blocks that are specifically about it, never a whole narrative section. Route the section again.`);
+    // A retry that names nothing else is worse than the first reply.
+    if (retry.recognised > 0 && greedy.every((name) => !claimsAll(retry, name, section.blocks) || otherEntities(retry, name) > 0)) route = retry;
+    for (const name of greedy) {
+      if (!claimsAll(route, name, section.blocks)) continue;
+      console.warn(`[genesis_route] ${section.path}: "${name}" still claims every block; dropped.`);
+      for (const key of ['buckets', 'open', 'override'] as const) route[key].delete(name);
     }
   }
 
-  return group.map((section, index) => {
-    const route = parsed[index]!;
-    if (section.blocks.length > 0 && route.recognised === 0) {
-      throw new Error(`genesis_route returned no routing lines for ${section.path} after one retry.`);
-    }
-    const left = uncovered(section.blocks, route);
-    if (left.length > 0) {
-      console.warn(`[genesis_route] ${section.path}: ${left.map((b) => blockId(b.id)).join(', ')} unassigned after retry; filed under world.`);
-      const world = route.buckets.get('world') ?? new Set<number>();
-      left.forEach((b) => world.add(b.id));
-      route.buckets.set('world', world);
-    }
-    const plain = (map: Map<string, Set<number>>) =>
-      Object.fromEntries([...map].map(([name, ids]) => [name, [...ids].sort((a, b) => a - b)]));
-    return [section, { hash: section.hash, buckets: plain(route.buckets), open: plain(route.open), override: plain(route.override) }];
-  });
+  const left = uncovered(section.blocks, route);
+  if (left.length > 0) {
+    console.warn(`[genesis_route] ${section.path}: ${left.map((b) => blockId(b.id)).join(', ')} unassigned after retry; filed under world.`);
+    addIds(route.buckets, 'world', left.map((b) => b.id));
+  }
+  const plain = (map: Map<string, Set<number>>) =>
+    Object.fromEntries([...map].map(([name, ids]) => [name, [...ids].sort((a, b) => a - b)]));
+  return { hash: section.hash, buckets: plain(route.buckets), open: plain(route.open), override: plain(route.override) };
 }
 
 // ---------------------------------------------------------------------------
@@ -372,6 +397,8 @@ export function slugKey(slug: string): string {
 export interface Slice {
   source: string;
   blocks: Block[];
+  /** Position of the source section in document order. */
+  order?: number;
 }
 
 export interface EntityPassages {
@@ -425,7 +452,7 @@ export function mergeRoutes(
   };
 
   const merged: MergedRoutes = { entities: new Map(), craft: [], openCraft: [], sectionSlugs: new Map() };
-  for (const [section, route] of routed) {
+  for (const [order, [section, route]] of routed.entries()) {
     const targets = new Map<string, { ids: Set<number>; open: Set<number>; override: Set<number> }>();
     for (const [name, ids] of Object.entries(route.buckets)) {
       const slug = canonical(name);
@@ -438,7 +465,9 @@ export function mergeRoutes(
     }
     const pick = (ids: number[]) => ids.sort((a, b) => a - b).flatMap((id) => section.blocks[id - 1] ?? []);
     const claimed = new Set([...targets.values()].flatMap((t) => [...t.ids]));
-    const craft = (route.buckets.craft ?? []).filter((id) => !claimed.has(id));
+    // `meta` wins over `craft`: a note on how to use the document is not a story rule.
+    const meta = new Set(route.buckets.meta ?? []);
+    const craft = (route.buckets.craft ?? []).filter((id) => !claimed.has(id) && !meta.has(id));
     const openCraft = new Set(route.open.craft ?? []);
     for (const [list, ids] of [[merged.craft, craft.filter((id) => !openCraft.has(id))], [merged.openCraft, craft.filter((id) => openCraft.has(id))]] as const) {
       if (ids.length > 0) list.push({ source: section.path, blocks: pick([...ids]) });
@@ -456,7 +485,7 @@ export function mergeRoutes(
       // Overriding blocks get their own slice, so they can be pinned last.
       for (const override of [false, true]) {
         const part = blocks.filter((b) => b.override === override);
-        if (part.length > 0) entity.slices.push({ source: section.path, blocks: part });
+        if (part.length > 0) entity.slices.push({ source: section.path, blocks: part, order });
       }
     }
     merged.sectionSlugs.set(section.path, [...targets.keys()].sort());
@@ -479,7 +508,7 @@ export function newSlugs(routed: Array<[RouteSection, SectionRoute]>, brief: Arc
     for (const [name, ids] of Object.entries(route.buckets)) {
       if (['craft', 'meta', 'world', 'index'].includes(name) || resolve(name) !== undefined || found.has(name)) continue;
       const block = section.blocks[ids[0]! - 1];
-      const heading = block?.headings.at(-1)?.replace(HEADING, '');
+      const heading = block && headingText(block.headings.at(-1) ?? '');
       const opening = block?.text.replace(/\s+/g, ' ').slice(0, 100) ?? '';
       found.set(name, heading ? `${heading}: ${opening}` : opening);
     }
@@ -578,7 +607,7 @@ export function writeCraftConstraints(repoDir: string, lines: string[]): void {
 
 /** Index description without a model call: the section's headings, else its first lines. */
 export function describeSection(section: RouteSection): string {
-  const headings = [...new Set(section.blocks.flatMap((b) => b.headings))].map((h) => h.replace(HEADING, ''));
+  const headings = [...new Set(section.blocks.flatMap((b) => b.headings))].map(headingText);
   return stripLinks(headings.length > 0 ? headings.join('; ') : (section.blocks[0]?.text ?? '')).replace(/\s+/g, ' ');
 }
 
@@ -619,56 +648,86 @@ export const BulletsSchema = z.array(z.object({
 
 const stripMarkers = (text: string) => phaseMarkers(text).reduce((out, marker) => out.replaceAll(marker, ''), text).replace(/\s+/g, ' ').trim();
 
+interface Passage {
+  source: string;
+  order: number;
+  block: Block;
+}
+
 /**
- * Passages under `### Source: <file> > <nearest heading>`. Only that heading is shown, so a
- * phase marker higher up is not inherited, and none is shown over a block that has its own.
+ * Passages under `### Source: <file> > <heading trail>`, one header per trail and `---` between
+ * blocks that were not adjacent. A heading's phase marker is hidden over a block with its own.
  */
-function renderSlice(slice: Slice): string {
-  const file = slice.source.replace(/^archives\//, '');
+function renderPassages(passages: Passage[]): string {
   const parts: string[] = [];
   let shown: string | undefined;
-  for (const block of slice.blocks) {
-    let heading = block.headings.at(-1)?.replace(HEADING, '') ?? '';
-    if (phaseMarkers(block.text).length > 0) heading = stripMarkers(heading);
-    const header = `### Source: ${file}${heading ? ` > ${heading}` : ''}`;
-    if (header !== shown) parts.push(header);
-    shown = header;
+  let last = 0;
+  for (const { source, block } of passages) {
+    const own = phaseMarkers(block.text).length > 0;
+    const trail = block.headings.map((h) => (own ? stripMarkers(headingText(h)) : headingText(h))).filter(Boolean);
+    const header = `### Source: ${[source.replace(/^archives\//, ''), ...trail].join(' > ')}`;
+    const key = JSON.stringify([source, block.headings, header]);
+    if (key !== shown) parts.push(header);
+    else if (block.id !== last + 1) parts.push('---');
+    shown = key;
+    last = block.id;
     parts.push(`${block.open ? '[open] ' : ''}${block.override ? '[override] ' : ''}${block.text}`);
   }
   return parts.join('\n');
 }
 
-/** One request body per chunk of at most DISTILL_CHUNK_TOKENS of passages. */
-export function distillRequests(entity: EntityPassages, brief: ArchiveBrief): string[] {
-  const chunks: string[][] = [];
-  let size = 0;
-  const add = (text: string) => {
-    const tokens = countTokens(text);
-    if (chunks.length === 0 || size + tokens > DISTILL_CHUNK_TOKENS) {
-      chunks.push([]);
-      size = 0;
-    }
-    chunks.at(-1)!.push(text);
-    size += tokens;
-  };
-  for (const slice of entity.slices) {
-    let part: Block[] = [];
-    for (const block of slice.blocks) {
-      if (part.length > 0 && countTokens(renderSlice({ ...slice, blocks: [...part, block] })) > DISTILL_CHUNK_TOKENS) {
-        add(renderSlice({ ...slice, blocks: part }));
-        part = [];
-      }
-      part.push(block);
-    }
-    if (part.length > 0) add(renderSlice({ ...slice, blocks: part }));
+export interface DistillPlan {
+  /** Identical for every chunk of the entity, so it stays in the server's prompt cache. */
+  head: string;
+  /** Passages in document order, at most DISTILL_CHUNK_TOKENS each. */
+  chunks: string[];
+  tokens: number;
+}
+
+export function distillPlan(entity: EntityPassages, brief: ArchiveBrief): DistillPlan {
+  const ordered = entity.slices
+    .flatMap((s) => s.blocks.map((block): Passage => ({ source: s.source, order: s.order ?? 0, block })))
+    .sort((a, b) => a.order - b.order || a.block.id - b.block.id);
+  const groups: Passage[][] = [];
+  for (const passage of ordered) {
+    const current = groups.at(-1);
+    if (current && countTokens(renderPassages([...current, passage])) <= DISTILL_CHUNK_TOKENS) current.push(passage);
+    else groups.push([passage]);
   }
+  const chunks = groups.map(renderPassages);
   const notes = [brief.time_scheme && `time: ${brief.time_scheme}`, brief.epistemic_cues && `secrets and revisions: ${brief.epistemic_cues}`]
     .filter(Boolean).join('\n');
   const head = [
     `Entity: ${entity.slug}${entity.kind ? ` (${entity.kind})` : ''}${entity.aliases.length ? `; also: ${entity.aliases.join(', ')}` : ''}`,
     ...(notes ? [`Reading notes:\n${notes}`] : []),
   ].join('\n');
-  return chunks.map((chunk) => [head, ...chunk].join('\n\n'));
+  return { head, chunks, tokens: chunks.reduce((sum, chunk) => sum + countTokens(chunk), 0) };
+}
+
+/** Earlier bullets as a read-only list. Over the cap, OPEN lines go first, then the oldest. */
+function recordedBlock(recorded: Bullet[]): string {
+  const lines = recorded.map((b) => ({ tag: b.tag, text: `- ${label(b)}|${b.text}` }));
+  const sized = (list: typeof lines) => list.map((l) => ({ ...l, tokens: countTokens(`${l.text}\n`) }));
+  let kept = sized(lines);
+  let total = kept.reduce((sum, l) => sum + l.tokens, 0);
+  if (total > RECORDED_TOKENS) {
+    kept = kept.filter((l) => l.tag !== 'OPEN');
+    total = kept.reduce((sum, l) => sum + l.tokens, 0);
+    let from = 0;
+    while (total > RECORDED_TOKENS) total -= kept[from++]!.tokens;
+    kept = kept.slice(from);
+  }
+  return kept.length === 0 ? '' : ['Already recorded (read-only):', ...kept.map((l) => l.text)].join('\n');
+}
+
+/** The request for one chunk, given what earlier chunks of the same entity already wrote. */
+export const distillRequest = (plan: DistillPlan, chunk: number, recorded: Bullet[] = []): string =>
+  [plan.head, recordedBlock(recorded), plan.chunks[chunk]!].filter(Boolean).join('\n\n');
+
+/** Each chunk's request without earlier bullets. */
+export function distillRequests(entity: EntityPassages, brief: ArchiveBrief): string[] {
+  const plan = distillPlan(entity, brief);
+  return plan.chunks.map((_, i) => distillRequest(plan, i));
 }
 
 const UNKNOWN_HOLDER = 'unknown';
@@ -768,6 +827,7 @@ export function dedupeBullets(bullets: Bullet[]): Bullet[] {
 export function dedupeGroups(bullets: Bullet[]): number[][] {
   const groups = new Map<string, number[]>();
   bullets.forEach((b, i) => {
+    if (!inWorld(b)) return;
     const key = JSON.stringify([b.tag, b.holder ?? '', phaseMarkers(b.text)]);
     groups.set(key, [...(groups.get(key) ?? []), i + 1]);
   });
@@ -802,6 +862,29 @@ export function applyDuplicates(bullets: Bullet[], groups: number[][], reply: st
     keepers.add(kept);
   }
   return bullets.filter((_, i) => !deleted.has(i + 1));
+}
+
+const TIMING_OVERLAP = 0.75;
+/** Very short lines share most words by chance. */
+const TIMING_MIN_WORDS = 4;
+
+/**
+ * Near-identical canon lines of one kind and holder whose timing markers differ, one of them
+ * possibly having none. Neither can be judged right from wording, so the pair is only reported.
+ */
+export function timingConflicts(bullets: Bullet[]): Array<[Bullet, Bullet]> {
+  const lines = bullets.filter((b) => inWorld(b) && !b.override).map((bullet) => ({
+    bullet,
+    timing: JSON.stringify(phaseMarkers(bullet.text).sort()),
+    words: contentWords(stripMarkers(bullet.text)),
+  }));
+  return lines.flatMap((a, i) => lines.slice(i + 1).flatMap((b): Array<[Bullet, Bullet]> => {
+    if (a.timing === b.timing || a.bullet.tag !== b.bullet.tag || a.bullet.holder !== b.bullet.holder) return [];
+    const smaller = Math.min(a.words.size, b.words.size);
+    if (smaller < TIMING_MIN_WORDS) return [];
+    const shared = [...a.words].filter((w) => b.words.has(w)).length;
+    return shared >= smaller * TIMING_OVERLAP ? [[a.bullet, b.bullet]] : [];
+  }));
 }
 
 /** The model's reply of duplicate pairs; cached by the caller under its request. */

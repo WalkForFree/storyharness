@@ -4,26 +4,26 @@ tools:
   - bash
   - str_replace
 include_layout_examples: true
-budget_slots: 3            # 24576 / 3 = 8192 per resident story slot; slot 4 stays burst-only
+budget_slots: 3
 reasoning:
   slot0_enable_thinking: false
   slot1_tool_budget_tokens: 1024
   slot1_non_tool_enable_thinking: false
   slot2_tool_budget_tokens: 512
-  thinking_tags:
-    start: "<|channel>thought"
-    end: "<channel|>"
   budget_message: |
     
 
     I have enough to act now.
+  thinking_tags:
+    start: <|channel>thought
+    end: <channel|>
 samplers:
   dry_multiplier: 0.6
   min_p: 0.05
   repeat_penalty: 1.05
 ratios:
-  desk_showrunner_ratio: 0.15
-  desk_stage_ratio: 0.075   # room for the primary T0 cast (614 tok per 8K slot, 921 per 12K)
+  desk_showrunner_ratio: 0.3
+  desk_stage_ratio: 0.15
   rolling_prose_ratio: 0.15
   compaction_warn_ratio: 0.75
 safety:
@@ -31,4 +31,3 @@ safety:
   max_timeout_s: 300
   safety_max_steps: 25
   fallback_n_ctx: 24576
-  runtime_concurrency: 1   # optional: 1 active slot during sequential prose turns (genesis still bursts to 4)  
