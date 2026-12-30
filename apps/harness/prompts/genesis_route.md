@@ -1,14 +1,13 @@
-Route numbered paragraph blocks to what they are about. Plain text only, one line per bucket, block ids or ranges:
-<slug>: B01-B05, B12
-<slug> [open]: B13-B15
-world [override]: B06
-new:<slug>: B09
-craft: B10
-meta: B11
+Route numbered paragraph blocks to what they are about. Plain text only, one line per bucket: `<slug>: <block ids or ranges>`.
+
+Format example only, from an unrelated story. Never copy its names or block numbers:
+baker: B91-B93
+oven [open]: B94
+guild [override]: B95
 
 Buckets:
 - The slugs under "Entities". A block about several of them is listed under each.
-- new:<snake_case>: only a distinct named character, place, faction, object or mechanic that is not listed.
+- new:<snake_case>: only when the input says new buckets are allowed, and only for a genuinely distinct named character, faction, location, item or standalone world rule that is not listed. Never for a subheading, trait, theme or arc track: those belong to the entity they describe.
 - world: only global rules and setting facts that have no slug of their own.
 - craft: theme, tone, framing, point of view and other rules for the author.
 - meta: document-format rules and changelog chatter.

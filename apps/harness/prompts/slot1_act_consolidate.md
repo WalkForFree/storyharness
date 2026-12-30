@@ -5,4 +5,5 @@ The document must keep:
 - `## T0`, updated to the current active phase and state.
 - The whole **Non-negotiable Canon Boundaries** section, copied verbatim.
 - The **Planned Phase Roadmap**, if there is one.
+- `## Craft Constraints (from archive)`, if there is one, copied verbatim as the last section.
 Do not call tools.

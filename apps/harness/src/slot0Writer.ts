@@ -312,7 +312,10 @@ export class Slot0Writer {
       this.saveSet(id, { setId: randomUUID(), signature: '', messages: [], deskSnapshot: [] });
     }
     try { await this.options.client.eraseSlot(this.options.scheduler.resolveSlot('writer')); }
-    catch (error) { console.warn('[Slot0] slot erase failed', error instanceof Error ? error.message : error); }
+    catch (error) {
+      // 501 is the client's one-time warning already.
+      if ((error as { status?: number }).status !== 501) console.warn('[Slot0] slot erase failed', error instanceof Error ? error.message : error);
+    }
   }
 
   /**

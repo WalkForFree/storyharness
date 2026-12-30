@@ -19,6 +19,8 @@ export type PromptName =
   | 'genesis_route'
   | 'genesis_distill'
   | 'genesis_sort'
+  | 'genesis_slugs'
+  | 'genesis_dedupe'
   | 'genesis_project'
   | 'genesis_entities'
   | 'genesis_threads'

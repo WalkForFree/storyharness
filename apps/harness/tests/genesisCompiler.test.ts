@@ -90,12 +90,12 @@ async function ignite(premise = 'An inn.') {
   const env = setup();
   mock.genesis.brief = () => JSON.stringify({
     entity_kinds: ['character', 'item', 'setting'], time_scheme: 'phases', epistemic_cues: '',
-    seed_entities: [{ slug: 'elias', kind: 'character' }, { slug: 'the_ledger', kind: 'item' }],
+    seed_entities: [{ slug: 'elias', kind: 'character' }, { slug: 'the_ledger', kind: 'item' }, { slug: 'kethra', kind: 'character' }],
   });
   mock.genesis.route = route;
   mock.genesis.project = () => JSON.stringify({
     t0_state: 'Opening night at the inn.',
-    established_prior_and_now: ['[P1] Opening night'],
+    established_prior: [], active_now: ['[P1] Opening night'],
     deferred_after_t0: ['[P7]'],
     excluded_by_premise: [],
     projection_notes: 'Linear phases.',

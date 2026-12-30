@@ -59,6 +59,18 @@ export async function call(
   responseFormat?: Record<string, unknown>,
   options: CallOptions = {}
 ): Promise<string> {
+  return (await callRaw(ctx, phase, system, user, responseFormat, options)).content;
+}
+
+/** call() for callers that must know whether the reply was cut off. */
+export async function callRaw(
+  ctx: GenesisCallContext,
+  phase: string,
+  system: string,
+  user: string,
+  responseFormat?: Record<string, unknown>,
+  options: CallOptions = {}
+): Promise<{ content: string; finishReason: string | null }> {
   const lane = ctx.slot === undefined ? { role: 'assistant' as const }
     : ctx.slot === null ? { unpinned: true as const }
       : { slotId: ctx.slot };
@@ -80,7 +92,7 @@ export async function call(
       traceMeta: { storyId: ctx.storyId, phase },
     })
   );
-  return res.content;
+  return { content: res.content, finishReason: res.finish_reason };
 }
 
 async function callJson<T>(
@@ -504,7 +516,12 @@ export async function seedEntitiesFromFile(
 // Compiler Layer 1A: Archive Reading Brief (T0-independent)
 // ---------------------------------------------------------------------------
 
-export const IR_SCHEMA_VERSION = 4;
+export const IR_SCHEMA_VERSION = 5;
+
+/** A brief whose whole prompt stays under this share of the slot context has read the work safely. */
+export const FULL_BIBLE_HEADROOM = 0.8;
+
+export const FULL_BIBLE_NOTE = 'The whole work is below. seed_entities must be the complete list: later steps cannot add to it.';
 
 const BRIEF_JSON_SCHEMA = {
   type: 'object',
@@ -576,15 +593,17 @@ function applyTaxonomy(brief: ArchiveBrief, taxonomy?: GenesisTaxonomyConfig): A
 export async function seedWorkBrief(
   ctx: GenesisCallContext,
   user: string,
-  taxonomy?: GenesisTaxonomyConfig
+  taxonomy?: GenesisTaxonomyConfig,
+  fullBibleSeen = false
 ): Promise<ArchiveBrief> {
-  const brief = await callJson(ctx, 'genesis_brief', loadPrompt('genesis_brief', ctx.promptsDir), user, 'genesis_brief', BRIEF_JSON_SCHEMA,
+  const brief = await callJson(ctx, 'genesis_brief', loadPrompt('genesis_brief', ctx.promptsDir),
+    fullBibleSeen ? `${FULL_BIBLE_NOTE}\n\n${user}` : user, 'genesis_brief', BRIEF_JSON_SCHEMA,
     (value) => ArchiveBriefSchema.parse(value), { maxTokens: 2048 });
-  return applyTaxonomy(brief, taxonomy);
+  return applyTaxonomy({ ...brief, full_bible_seen: fullBibleSeen }, taxonomy);
 }
 
 export function emptyBrief(): ArchiveBrief {
-  return { entity_kinds: [], time_scheme: '', epistemic_cues: '', seed_entities: [] };
+  return { entity_kinds: [], time_scheme: '', epistemic_cues: '', seed_entities: [], full_bible_seen: false };
 }
 
 export function mergeBriefs(briefs: ArchiveBrief[]): ArchiveBrief {
@@ -611,7 +630,10 @@ export function mergeBriefs(briefs: ArchiveBrief[]): ArchiveBrief {
       }
     }
   }
-  return { entity_kinds: kinds, time_scheme: timeScheme, epistemic_cues: epistemicCues, seed_entities: [...seeds.values()] };
+  return {
+    entity_kinds: kinds, time_scheme: timeScheme, epistemic_cues: epistemicCues, seed_entities: [...seeds.values()],
+    full_bible_seen: briefs.every((b) => b.full_bible_seen),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -670,12 +692,13 @@ const PROJECTION_SPEC_JSON_SCHEMA = {
   type: 'object',
   properties: {
     t0_state: { type: 'string' },
-    established_prior_and_now: stringArray,
+    established_prior: stringArray,
+    active_now: stringArray,
     deferred_after_t0: stringArray,
     excluded_by_premise: stringArray,
     projection_notes: { type: 'string' },
   },
-  required: ['t0_state', 'established_prior_and_now', 'deferred_after_t0', 'excluded_by_premise', 'projection_notes'],
+  required: ['t0_state', 'established_prior', 'active_now', 'deferred_after_t0', 'excluded_by_premise', 'projection_notes'],
   additionalProperties: false,
 };
 
@@ -880,13 +903,17 @@ const DesksSchema = z.object({
   lod1_invariants: z.array(z.string()),
   lod2_index_only: z.array(z.string()),
   showrunner_archives: z.array(z.string()).default([]),
+  showrunner_only: z.array(z.string()).default([]),
 });
 const DESKS_JSON_SCHEMA = {
   type: 'object',
-  properties: { lod0_full: stringArray, lod1_invariants: stringArray, lod2_index_only: stringArray, showrunner_archives: stringArray },
+  properties: { lod0_full: stringArray, lod1_invariants: stringArray, lod2_index_only: stringArray, showrunner_archives: stringArray, showrunner_only: stringArray },
   required: ['lod0_full', 'lod1_invariants', 'lod2_index_only'],
   additionalProperties: false,
 };
+
+/** Devices for the author, not things in the scene: never on desk_stage.md. */
+const isAbstractKind = (kind: string) => ['concept', 'theme', 'motif', 'metaphor'].includes(kind.toLowerCase());
 
 export const isSettingKind = (kind: string) => ['setting', 'world', 'location', 'rule'].includes(kind.toLowerCase());
 
@@ -911,6 +938,8 @@ export interface DeskTiers {
   lod1: string[];
   /** Repo-relative archive paths for desk_showrunner.md. */
   showrunnerArchives?: string[];
+  /** On desk_showrunner.md only, never on desk_stage.md. */
+  showrunnerOnly?: string[];
 }
 
 export function renderDesks(repoDir: string, tiers: DeskTiers): { showrunner: string; stage: string } {
@@ -922,7 +951,7 @@ export function renderDesks(repoDir: string, tiers: DeskTiers): { showrunner: st
   // Index-only entities stay off both desks; entities/INDEX.md is how the planner finds them.
   const showrunner = ['# Desk: Showrunner', ''];
   for (const entity of entities) {
-    if (!tiers.lod0.includes(entity.slug) && !tiers.lod1.includes(entity.slug)) continue;
+    if (!tiers.lod0.includes(entity.slug) && !tiers.lod1.includes(entity.slug) && !tiers.showrunnerOnly?.includes(entity.slug)) continue;
     const file = `entities/${entity.slug}.md`;
     showrunner.push(link(entity.invariantsRaw.trim() ? `${file}#Invariants` : file));
     const epoch = epochWith(entity, 'Showrunner');
@@ -954,49 +983,77 @@ export interface SeededDesks {
 const MAX_SHOWRUNNER_ARCHIVES = 2;
 
 /**
- * Picks what fits each desk, in priority order, then renders both. Stage: lod0 (Invariants
- * and Stage), then lod1 Invariants; an entity that no longer fits is demoted, never cut in half
- * unseen. Showrunner: lod0, debts, lod1, then archive pointers while room remains.
+ * Picks what fits each desk, then renders both. Both desks give every lod0 entity its #Invariants
+ * before anyone's longer section, so one large file cannot crowd out the rest of the cast.
+ * Stage: lod0 Invariants, then lod0 Stage, then lod1. Showrunner: lod0 Invariants, lod0
+ * Showrunner (smallest first), debts, lod1, showrunner-only, then archives while room remains.
  */
 export function writeSeededDesks(
   repoDir: string,
-  tiers: Required<DeskTiers>,
+  tiers: Omit<Required<DeskTiers>, 'showrunnerOnly'> & Pick<DeskTiers, 'showrunnerOnly'>,
   budgets: { showrunner: number; stage: number }
 ): { lod0: string[]; lod1: string[] } {
-  const ctx = { repoDir, entities: loadEntities(repoDir).entities, debtMap: loadDebts(repoDir).debtMap };
+  const loaded = loadEntities(repoDir).entities;
+  const ctx = { repoDir, entities: loaded, debtMap: loadDebts(repoDir).debtMap };
   const cost = (target: string) => {
     const resolved = resolvePointerTarget(ctx, target);
     return resolved.ok ? countTokens(`### [[${resolved.resolvedPointer}]]\n${resolved.content}\n\n`) : 0;
   };
   const linksOf = (desk: string) => [...desk.matchAll(/\[\[([^\]]+)\]\]/g)].map((m) => m[1]!);
 
-  const lod0: string[] = [];
-  const lod1: string[] = [];
-  let used = 0;
   const stageCost = (slug: string, full: boolean) =>
     linksOf(renderDesks(repoDir, { lod0: full ? [slug] : [], lod1: full ? [] : [slug] }).stage)
       .filter((target) => target.startsWith(`entities/${slug}.md`))
       .reduce((sum, target) => sum + cost(target), 0);
-  for (const [slug, wantsFull] of [...tiers.lod0.map((s) => [s, true] as const), ...tiers.lod1.map((s) => [s, false] as const)]) {
-    const full = wantsFull && used + stageCost(slug, true) <= budgets.stage;
-    const tokens = stageCost(slug, full);
-    // The opening scene always keeps at least one entity, however large.
-    if (used + tokens > budgets.stage && lod0.length + lod1.length > 0) {
-      console.warn(`[Genesis] ${slug} does not fit desk_stage.md (${budgets.stage} tok); left off stage.`);
-      continue;
-    }
-    const keepFull = full || (wantsFull && lod0.length + lod1.length === 0);
-    (keepFull ? lod0 : lod1).push(slug);
-    used += stageCost(slug, keepFull);
-  }
+  const leftOff = (slug: string) => console.warn(`[Genesis] ${slug} does not fit desk_stage.md (${budgets.stage} tok); left off stage.`);
 
-  const desk = renderDesks(repoDir, { lod0: tiers.lod0, lod1: tiers.lod1, showrunnerArchives: tiers.showrunnerArchives });
+  let used = 0;
+  const placed: string[] = [];
+  const full = new Set<string>();
+  const place = (slug: string) => {
+    const tokens = stageCost(slug, false);
+    // The opening scene always keeps at least one entity, however large.
+    if (used + tokens > budgets.stage && placed.length > 0) return leftOff(slug);
+    placed.push(slug);
+    used += tokens;
+  };
+  const upgradeCost = (slug: string) => stageCost(slug, true) - stageCost(slug, false);
+  const upgrade = (slug: string) => {
+    used += upgradeCost(slug);
+    full.add(slug);
+  };
+  tiers.lod0.forEach(place);
+  for (const slug of placed) if (used + upgradeCost(slug) <= budgets.stage) upgrade(slug);
+  // Someone in the opening scene needs current state: make room for the first, or overrun for it.
+  const first = tiers.lod0[0];
+  if (first && full.size === 0) {
+    while (placed.length > 1 && stageCost(first, true) <= budgets.stage && used + upgradeCost(first) > budgets.stage) {
+      const out = placed.pop()!;
+      used -= stageCost(out, false);
+      leftOff(out);
+    }
+    upgrade(first);
+  }
+  tiers.lod1.forEach(place);
+  const lod0 = placed.filter((slug) => full.has(slug));
+  const lod1 = placed.filter((slug) => !full.has(slug));
+
+  const desk = renderDesks(repoDir, {
+    lod0: tiers.lod0, lod1: tiers.lod1, showrunnerArchives: tiers.showrunnerArchives, showrunnerOnly: tiers.showrunnerOnly,
+  });
   const all = linksOf(desk.showrunner);
   const ofTier = (slugs: string[]) => slugs.flatMap((slug) => all.filter((target) => target.startsWith(`entities/${slug}.md`)));
+  const isInvariants = (target: string) => !/\/Showrunner$/.test(target);
+  const ofSetting = (target: string) => isSettingKind(loaded.get(path.basename(target.split('#')[0]!, '.md'))?.frontmatter.kind ?? '');
+  /** Cast before setting, each smallest first: as many entities as possible get in. */
+  const fair = (targets: string[]) => [...targets].sort((a, b) => Number(ofSetting(a)) - Number(ofSetting(b)) || cost(a) - cost(b));
+  const opening = ofTier(tiers.lod0);
   const priority = [
-    ...ofTier(tiers.lod0),
+    ...fair(opening.filter(isInvariants)),
+    ...fair(opening.filter((target) => !isInvariants(target))),
     ...all.filter((target) => target.startsWith('debts.yaml#')),
     ...ofTier(tiers.lod1),
+    ...ofTier(tiers.showrunnerOnly ?? []),
     ...all.filter((target) => target.startsWith('archives/')),
   ];
   const kept = new Set<string>();
@@ -1032,8 +1089,10 @@ export async function seedDesks(ctx: GenesisCallContext, repoDir: string, compil
   let lod0: string[] = [];
   let lod1: string[] = [];
   let showrunnerArchives: string[] = [];
+  let showrunnerOnly: string[] = [];
+  const abstract = new Set(entities.filter((e) => isAbstractKind(e.frontmatter.kind ?? '')).map((e) => e.slug));
   if (entities.length > 0) {
-    const cast = entities.filter((e) => !isSettingKind(e.frontmatter.kind ?? '') && !hidden.has(e.slug)).map((e) => e.slug);
+    const cast = entities.filter((e) => !isSettingKind(e.frontmatter.kind ?? '') && !abstract.has(e.slug) && !hidden.has(e.slug)).map((e) => e.slug);
     const archives = listAllArchiveSections(repoDir).map((section) => section.path);
     const user = [
       readTextNormalized(path.join(repoDir, 'entities', 'INDEX.md')).trim(),
@@ -1044,16 +1103,21 @@ export async function seedDesks(ctx: GenesisCallContext, repoDir: string, compil
     const picked = await callJson(ctx, 'genesis_desks', loadPrompt('genesis_desks', ctx.promptsDir), user, 'genesis_desks', DESKS_JSON_SCHEMA, (value) => {
       const parsed = DesksSchema.parse(value);
       const known = (list: string[]) => [...new Set(list.map(toSlug))].filter((s) => slugs.includes(s) && !hidden.has(s));
+      // An abstract device picked for the scene goes to the planner alone, as does any listed so.
+      const listedFull = known(parsed.lod0_full);
+      const listedInvariants = known(parsed.lod1_invariants);
+      const offCamera = [...new Set([...known(parsed.showrunner_only), ...[...listedFull, ...listedInvariants].filter((s) => abstract.has(s))])];
       // Higher detail wins when a slug is listed in more than one tier.
-      const full = known(parsed.lod0_full);
-      const invariants = known(parsed.lod1_invariants).filter((s) => !full.includes(s));
+      const full = listedFull.filter((s) => !offCamera.includes(s));
+      const invariants = listedInvariants.filter((s) => !full.includes(s) && !offCamera.includes(s));
       const indexOnly = known(parsed.lod2_index_only).filter((s) => !full.includes(s) && !invariants.includes(s));
-      if (cast.some((s) => !indexOnly.includes(s)) && !full.some((s) => cast.includes(s))) {
+      if (cast.some((s) => !indexOnly.includes(s) && !offCamera.includes(s)) && !full.some((s) => cast.includes(s))) {
         throw new Error('lod0_full must name at least one entity from the cast.');
       }
       return {
         full,
         invariants,
+        offCamera,
         archives: [...new Set(parsed.showrunner_archives.map((p) => p.trim().replace(/^\.\//, '')))]
           .filter((p) => archives.includes(p))
           .slice(0, MAX_SHOWRUNNER_ARCHIVES),
@@ -1062,9 +1126,10 @@ export async function seedDesks(ctx: GenesisCallContext, repoDir: string, compil
     lod0 = picked.full.filter((s) => !stageless.has(s));
     lod1 = [...picked.invariants, ...picked.full.filter((s) => stageless.has(s))];
     showrunnerArchives = picked.archives;
+    showrunnerOnly = picked.offCamera;
   }
   const budgets = ctx.deskBudgets ?? { showrunner: DESK_BUDGETS['desk_showrunner.md'], stage: DESK_BUDGETS['desk_stage.md'] };
-  const fitted = writeSeededDesks(repoDir, { lod0, lod1, showrunnerArchives }, budgets);
+  const fitted = writeSeededDesks(repoDir, { lod0, lod1, showrunnerArchives, showrunnerOnly }, budgets);
   // Omitted slugs count as index-only, so Slot 0 never sees them early.
   return { ...fitted, offStage: slugs.filter((s) => !fitted.lod0.includes(s) && !fitted.lod1.includes(s)) };
 }

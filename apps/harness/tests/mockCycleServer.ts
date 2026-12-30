@@ -44,6 +44,8 @@ export interface GenesisScript {
   distill: (user: string) => string | Promise<string>;
   project: (user: string) => string;
   sort: (user: string) => string | Promise<string>;
+  slugs: (user: string) => string;
+  dedupe: (user: string) => string;
 }
 
 /** Files every block of every section under each of `slugs`. */
@@ -103,8 +105,10 @@ const DEFAULT_GENESIS: GenesisScript = {
   brief: () => JSON.stringify({ entity_kinds: ['character'], time_scheme: '', epistemic_cues: '', seed_entities: [] }),
   route: (user) => routeAll(user, 'mara'),
   distill: echoDistill,
-  project: () => JSON.stringify({ t0_state: 'The story opens now.', established_prior_and_now: [], deferred_after_t0: [], excluded_by_premise: [], projection_notes: '' }),
+  project: () => JSON.stringify({ t0_state: 'The story opens now.', established_prior: [], active_now: [], deferred_after_t0: [], excluded_by_premise: [], projection_notes: '' }),
   sort: echoSort,
+  slugs: () => '',
+  dedupe: () => 'NONE',
 };
 
 export interface MockCycleServer {
@@ -199,7 +203,9 @@ export function startMockCycleServer(): MockCycleServer {
                   : system.startsWith('Route numbered paragraph blocks') ? 'route'
                   : system.startsWith('Extract what the source passages') ? 'distill'
                     : system.startsWith('Project the User Premise') ? 'project'
-                      : system.startsWith("Sort one entity's numbered bullets") ? 'sort' : undefined;
+                      : system.startsWith("Sort one entity's numbered bullets") ? 'sort'
+                        : system.startsWith('Tidy the new bucket names') ? 'slugs'
+                          : system.startsWith('Find repeated statements') ? 'dedupe' : undefined;
         const step: ScriptedChatResponse = job ? { content: await genesis[job](user) } : queue.shift() ?? {
           content: 'Done.',
           finish_reason: 'stop',

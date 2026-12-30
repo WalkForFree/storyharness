@@ -23,7 +23,7 @@ samplers:
   repeat_penalty: 1.05
 ratios:
   desk_showrunner_ratio: 0.15
-  desk_stage_ratio: 0.05
+  desk_stage_ratio: 0.075   # room for the primary T0 cast (614 tok per 8K slot, 921 per 12K)
   rolling_prose_ratio: 0.15
   compaction_warn_ratio: 0.75
 safety:

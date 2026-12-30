@@ -8,6 +8,7 @@ import {
   type SectionRoute,
 } from '@story-harness/shared';
 import path from 'node:path';
+import { z } from 'zod';
 import {
   LlamaClient,
   LlamaError,
@@ -20,6 +21,7 @@ import {
 } from '@story-harness/llm';
 import {
   commitUnit,
+  countTokens,
   diffDeskItems,
   expandDesk,
   listMarkdownFiles,
@@ -42,6 +44,8 @@ import {
   emptyBrief,
   enrichArchiveIndexes,
   entitySlugs,
+  FULL_BIBLE_HEADROOM,
+  FULL_BIBLE_NOTE,
   hashText,
   listAllArchiveSections,
   listArchiveDirs,
@@ -58,9 +62,18 @@ import {
   type WrittenEntity,
 } from './genesisSeeding.ts';
 import {
+  applyDuplicates,
   BulletsSchema,
   cacheKey,
+  DEDUPE_BULLETS,
   dedupeBullets,
+  dedupeGroups,
+  dedupeRequest,
+  findDuplicates,
+  isClosedRoute,
+  newSlugs,
+  normalizeSlugs,
+  slugsRequest,
   describeSection,
   distill,
   distillRequests,
@@ -914,12 +927,14 @@ export class Slot2Service {
    * - ProjectionSpec, then Pass 2: per-entity sort at T0
    */
   async seedArchiveEntities(repoDir: string, input: SeedArchiveEntitiesInput = {}): Promise<SeedArchiveEntitiesResult> {
-    const envDuration = Number(process.env.SLOT2_INGEST_MAX_DURATION_MS ?? 600_000);
-    const maxDurationMs = input.ingestMaxDurationMs ?? (Number.isFinite(envDuration) && envDuration >= 0 ? envDuration : 600_000);
+    const sections = listAllArchiveSections(repoDir);
+    // A slow remote server needs longer for a longer archive; an explicit limit always wins.
+    const scaledDuration = Math.max(600_000, sections.length * 60_000);
+    const envDuration = Number(process.env.SLOT2_INGEST_MAX_DURATION_MS ?? scaledDuration);
+    const maxDurationMs = input.ingestMaxDurationMs ?? (Number.isFinite(envDuration) && envDuration >= 0 ? envDuration : scaledDuration);
     const maxSteps = input.ingestMaxSteps ?? this.options.maxSteps ?? 25;
     const premise = input.premise ?? '';
     const archiveDirs = listArchiveDirs(repoDir);
-    const sections = listAllArchiveSections(repoDir);
     const startedAt = performance.now();
     const deadline = AbortSignal.timeout(Math.min(maxDurationMs, 2 ** 31 - 1));
     const signal = input.signal ? AbortSignal.any([input.signal, deadline]) : deadline;
@@ -995,10 +1010,14 @@ export class Slot2Service {
               : '';
             const top = [taxBlock, indexBlock].filter(Boolean).join('\n\n');
             const preload = createPreload(derivePreloadBudget(slotCtx, [briefPrompt, top].filter(Boolean).join('\n')));
+            let complete = true;
             for (const sec of dirSections) {
-              preload.add(preloadFileBlock(sec.path, readTextNormalized(path.join(repoDir, sec.path))), `Omitted (does not fit): ${sec.path}`);
+              complete = preload.add(preloadFileBlock(sec.path, readTextNormalized(path.join(repoDir, sec.path))), `Omitted (does not fit): ${sec.path}`) && complete;
             }
-            dirBrief = await seedWorkBrief(single, [top, preload.text()].filter(Boolean).join('\n\n'), input.taxonomy);
+            const user = [top, preload.text()].filter(Boolean).join('\n\n');
+            const fullBibleSeen = complete
+              && countTokens([briefPrompt, FULL_BIBLE_NOTE, user].join('\n\n')) < slotCtx * FULL_BIBLE_HEADROOM;
+            dirBrief = await seedWorkBrief(single, user, input.taxonomy, fullBibleSeen);
             writeCache(cacheDir, key, dirBrief);
           }
           if (dirBrief) briefs.push(dirBrief);
@@ -1008,6 +1027,8 @@ export class Slot2Service {
         if (briefs.length > 0) input.onBriefSeeded?.(brief);
       }
       const reading = brief ?? emptyBrief();
+      // Cache keys follow the model, when /props names it.
+      const modelId = (await client.fetchProps(this.options.fallbackNCtx, signal)).modelId ?? '';
 
       // Pass 0: route every section that neither an earlier run nor the cache covers.
       const all = sections.map((section) => readRouteSection(repoDir, section));
@@ -1023,7 +1044,7 @@ export class Slot2Service {
           routes.set(section.path, saved);
           continue;
         }
-        const cached = readCache(cacheDir, routeCacheKey(section, reading, promptsDir), SectionRouteSchema);
+        const cached = readCache(cacheDir, routeCacheKey(section, reading, promptsDir, modelId), SectionRouteSchema);
         if (cached) keep(section, cached);
         // Headings alone: nothing to route, so no call and no step.
         else if (section.blocks.length === 0) keep(section, { hash: section.hash, buckets: {}, open: {}, override: {} });
@@ -1042,7 +1063,7 @@ export class Slot2Service {
       const routedCount = reportStage(input.onProgress, 'route', 'Routing sections', pending.length);
       await pool(groups, async (ctx, group) => {
         for (const [section, route] of await routeGroup(ctx, reading, group)) {
-          writeCache(cacheDir, routeCacheKey(section, reading, promptsDir), route);
+          writeCache(cacheDir, routeCacheKey(section, reading, promptsDir, modelId), route);
           keep(section, route);
         }
         routedCount(group.length);
@@ -1055,13 +1076,25 @@ export class Slot2Service {
 
       // Document order decides spellings and sources, whatever order replies arrived in.
       const routed = routedSections();
-      const merged = mergeRoutes(routed, reading, entitySlugs(repoDir));
+      // Names the router made up may be only parts of an entity. A closed route has none.
+      const candidates = isClosedRoute(reading) ? [] : newSlugs(routed, reading, entitySlugs(repoDir));
+      let renames: Record<string, string> = {};
+      if (candidates.length > 0 && candidates.length + reading.seed_entities.length > 1) {
+        const key = cacheKey('slugs', loadPrompt('genesis_slugs', promptsDir), modelId, slugsRequest(candidates, reading));
+        const cached = readCache(cacheDir, key, z.record(z.string(), z.string()));
+        if (cached) renames = cached;
+        else if (!input.routedOnly) {
+          renames = await normalizeSlugs(single, candidates, reading);
+          writeCache(cacheDir, key, renames);
+        }
+      }
+      const merged = mergeRoutes(routed, reading, entitySlugs(repoDir), renames);
 
       // Pass 1: every chunk of every entity is an independent job.
       const entities = [...merged.entities.values()].sort((a, b) => a.slug.localeCompare(b.slug));
       const distillPrompt = entities.length > 0 ? loadPrompt('genesis_distill', promptsDir) : '';
       const jobs = entities.flatMap((entity) => distillRequests(entity, reading)
-        .map((request, chunk) => ({ entity, chunk, request, key: cacheKey('distill', distillPrompt, request) })));
+        .map((request, chunk) => ({ entity, chunk, request, key: cacheKey('distill', distillPrompt, modelId, request) })));
       const chunks = new Map<string, Bullet[][]>();
       const collect = (slug: string, chunk: number, bullets: Bullet[]) => {
         const list = chunks.get(slug) ?? [];
@@ -1084,6 +1117,21 @@ export class Slot2Service {
       const distilled: Array<[EntityPassages, Bullet[]]> = entities
         .map((entity) => [entity, dedupeBullets((chunks.get(entity.slug) ?? []).flat())] as [EntityPassages, Bullet[]])
         .filter(([, bullets]) => bullets.length > 0);
+      // Large entities: the model may only point at repeats, never reword what stays.
+      const repeats = distilled.flatMap((pair) => {
+        const groups = pair[1].length > DEDUPE_BULLETS ? dedupeGroups(pair[1]) : [];
+        if (groups.length === 0) return [];
+        const request = dedupeRequest(pair[0].slug, pair[1], groups);
+        return [{ pair, groups, request, key: cacheKey('dedupe', loadPrompt('genesis_dedupe', promptsDir), modelId, request) }];
+      });
+      const dedupedCount = reportStage(input.onProgress, 'dedupe', 'Removing repeated statements', repeats.length);
+      await pool(repeats, async (ctx, job) => {
+        const reply = readCache(cacheDir, job.key, z.string()) ?? await findDuplicates(ctx, job.request);
+        writeCache(cacheDir, job.key, reply);
+        job.pair[1] = applyDuplicates(job.pair[1], job.groups, reply);
+        dedupedCount();
+      }, () => {});
+      raise();
       const ofTag = (tag: Bullet['tag']) => distilled.map(([entity, bullets]) =>
         [entity.slug, bullets.filter((b) => b.tag === tag).map((b) => b.text)] as [string, string[]]);
       writeBrainstorm(repoDir, [

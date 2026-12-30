@@ -13,6 +13,7 @@ import { CLAIM_TAGS, type ArchiveBrief, type ClaimTag, type ProjectionSpec, type
 import {
   bulletKey,
   call,
+  callRaw,
   hashText,
   phaseMarkers,
   splitBlock,
@@ -30,6 +31,8 @@ export const ROUTE_TINY_TOKENS = 400;
 const ROUTE_GROUP_TOKENS = 1500;
 export const DISTILL_CHUNK_TOKENS = 1800;
 export const SORT_BATCH_BULLETS = 40;
+/** Above this many bullets an entity gets the delete-only duplicate pass. */
+export const DEDUPE_BULLETS = 32;
 
 // ---------------------------------------------------------------------------
 // Cache: one JSON file per result, keyed by a hash of everything that produced it
@@ -168,15 +171,60 @@ export function groupSections(sections: RouteSection[]): RouteSection[][] {
   return groups;
 }
 
+/** New buckets are refused only when the brief saw the whole work and named its entities. */
+export const isClosedRoute = (brief: ArchiveBrief) => brief.full_bible_seen && brief.seed_entities.length > 0;
+
+const sortedSeeds = (brief: ArchiveBrief) => brief.seed_entities
+  .map((s) => ({ slug: toSlug(s.slug), aliases: [...(s.aliases ?? [])].sort() }))
+  .sort((a, b) => a.slug.localeCompare(b.slug));
+
 function entityList(brief: ArchiveBrief): string {
-  return brief.seed_entities
-    .map((s) => `- ${toSlug(s.slug)}${s.aliases?.length ? ` (also: ${s.aliases.join(', ')})` : ''}`)
-    .concat(brief.seed_entities.some((s) => toSlug(s.slug) === 'world') ? [] : ['- world'])
+  const seeds = sortedSeeds(brief);
+  return seeds
+    .map((s) => `- ${s.slug}${s.aliases.length ? ` (also: ${s.aliases.join(', ')})` : ''}`)
+    .concat(seeds.some((s) => s.slug === 'world') ? [] : ['- world'])
     .join('\n');
 }
 
-export const routeCacheKey = (section: RouteSection, brief: ArchiveBrief, promptsDir?: string) =>
-  cacheKey('route', loadPrompt('genesis_route', promptsDir), entityList(brief), section.path, section.hash);
+export const routeCacheKey = (section: RouteSection, brief: ArchiveBrief, promptsDir?: string, modelId = '') =>
+  cacheKey('route', loadPrompt('genesis_route', promptsDir), modelId, entityList(brief), String(isClosedRoute(brief)), section.path, section.hash);
+
+export const routeMaxTokens = (blocks: number) => Math.min(1024, 180 + blocks * 12);
+
+/**
+ * A reply that was cut off or is looping. A block about several entities earns a line in each,
+ * so the line ceiling never drops below one per bucket.
+ */
+export function isRunawayRoute(reply: string, finishReason: string | null, blocks: number, buckets: number): boolean {
+  if (finishReason === 'length') return true;
+  let total = 0;
+  // Block ids restart in each section, so repeats are counted within one.
+  for (const part of reply.split(/^\s*=+\s*SECTION\s+\d+\b.*$/im)) {
+    const seen = new Map<string, number>();
+    for (const line of part.split('\n').map((l) => l.trim())) {
+      if (!line || line.startsWith('```')) continue;
+      total += 1;
+      seen.set(line, (seen.get(line) ?? 0) + 1);
+      if (seen.get(line)! > 3) return true;
+    }
+  }
+  return total > Math.max(2.5 * blocks, buckets);
+}
+
+/** Resolves a bucket name to the seed (or existing file) it spells, or undefined when it is new. */
+function slugResolver(brief: ArchiveBrief, existingSlugs: string[] = []): (name: string) => string | undefined {
+  const exact = new Map<string, string>();
+  const byKey = new Map<string, string>();
+  const known = (name: string, slug: string) => {
+    if (!exact.has(name)) exact.set(name, slug);
+    if (!byKey.has(slugKey(name))) byKey.set(slugKey(name), slug);
+  };
+  const seeds = brief.seed_entities.filter((s) => toSlug(s.slug) && toSlug(s.slug) !== 'index');
+  for (const seed of seeds) known(toSlug(seed.slug), toSlug(seed.slug));
+  for (const seed of seeds) for (const alias of seed.aliases ?? []) if (toSlug(alias)) known(toSlug(alias), toSlug(seed.slug));
+  for (const slug of existingSlugs) known(slug, slug);
+  return (name) => exact.get(name) ?? byKey.get(slugKey(name));
+}
 
 /** `B01-B05, B12` as ids within 1..max. */
 export function parseRanges(text: string, max: number): number[] {
@@ -244,7 +292,11 @@ export async function routeGroup(
   group: RouteSection[]
 ): Promise<Array<[RouteSection, SectionRoute]>> {
   const system = loadPrompt('genesis_route', ctx.promptsDir);
-  const head = `Entities:\n${entityList(brief)}`;
+  const closed = isClosedRoute(brief);
+  const seedOf = slugResolver(brief);
+  const allowed = (name: string) => !closed || name === 'world' || name === 'craft' || name === 'meta' || seedOf(name) !== undefined;
+  const head = `Entities:\n${entityList(brief)}\n\nnew: buckets: ${closed ? 'not allowed; use only the entities above, craft and meta' : 'allowed'}`;
+  const bucketCount = brief.seed_entities.length + 3;
   const parsed: ParsedRoute[] = group.map(emptyRoute);
 
   const ask = async (targets: Array<{ index: number; blocks: Block[] }>) => {
@@ -253,8 +305,15 @@ export async function routeGroup(
       `SOURCE: ${group[index]!.path} — ${group[index]!.heading}`,
       renderBlocks(blocks, true),
     ].join('\n'));
-    const reply = await call(ctx, 'genesis_route', system, [head, ...body].join('\n\n'), undefined,
-      { temperature: 0.1, maxTokens: 1024 });
+    const user = [head, ...body].join('\n\n');
+    const blockCount = targets.reduce((sum, t) => sum + t.blocks.length, 0);
+    let res = await callRaw(ctx, 'genesis_route', system, user, undefined,
+      { temperature: 0.1, maxTokens: routeMaxTokens(blockCount) });
+    if (isRunawayRoute(res.content, res.finishReason, blockCount, bucketCount)) {
+      res = await callRaw(ctx, 'genesis_route', system, user, undefined, { temperature: 0.25, maxTokens: 1024 });
+    }
+    // The last line of a cut-off reply may hold half an id.
+    const reply = res.finishReason === 'length' ? res.content.slice(0, Math.max(0, res.content.lastIndexOf('\n'))) : res.content;
     splitBySection(reply, targets.length).forEach((part, i) => {
       const { index, blocks } = targets[i]!;
       // Only ids the call actually showed count.
@@ -263,7 +322,7 @@ export async function routeGroup(
       const shown = new Set(blocks.map((b) => b.id));
       parsed[index]!.recognised += got.recognised;
       for (const key of ['buckets', 'open', 'override'] as const) {
-        for (const [name, ids] of got[key]) addIds(parsed[index]![key], name, [...ids].filter((id) => shown.has(id)));
+        for (const [name, ids] of got[key]) if (allowed(name)) addIds(parsed[index]![key], name, [...ids].filter((id) => shown.has(id)));
       }
     });
   };
@@ -336,36 +395,34 @@ const overrides = (slice: Slice) => Number(slice.blocks.some((b) => b.override))
 export function mergeRoutes(
   routed: Array<[RouteSection, SectionRoute]>,
   brief: ArchiveBrief,
-  existingSlugs: string[] = []
+  existingSlugs: string[] = [],
+  /** New bucket name to the entity it is only a part of, from normalizeSlugs(). */
+  renames: Record<string, string> = {}
 ): MergedRoutes {
-  const exact = new Map<string, string>();
-  const byKey = new Map<string, string>();
-  const known = (name: string, slug: string) => {
-    if (!exact.has(name)) exact.set(name, slug);
-    if (!byKey.has(slugKey(name))) byKey.set(slugKey(name), slug);
-  };
+  const resolve = slugResolver(brief, existingSlugs);
   const seeds = new Map<string, ArchiveBrief['seed_entities'][number]>();
   for (const seed of brief.seed_entities) {
     const slug = toSlug(seed.slug);
     if (!slug || slug === 'index') continue;
     seeds.set(slug, seed);
-    known(slug, slug);
   }
-  for (const [slug, seed] of seeds) for (const alias of seed.aliases ?? []) if (toSlug(alias)) known(toSlug(alias), slug);
-  for (const slug of existingSlugs) known(slug, slug);
 
   const reserved = new Set(['craft', 'meta']);
   // New entities take the shortest article-less spelling seen anywhere.
   const fresh = new Map<string, string>();
   for (const [, route] of routed) {
-    for (const name of Object.keys(route.buckets)) {
-      if (reserved.has(name) || name === 'index' || exact.has(name) || byKey.has(slugKey(name))) continue;
+    for (const bucket of Object.keys(route.buckets)) {
+      const name = renames[bucket] ?? bucket;
+      if (reserved.has(name) || name === 'index' || resolve(name) !== undefined) continue;
       const bare = name.replace(/^(?:the|a|an)_(?=.)/, '');
       const best = fresh.get(slugKey(name));
       if (!best || bare.length < best.length) fresh.set(slugKey(name), bare);
     }
   }
-  const canonical = (name: string) => exact.get(name) ?? byKey.get(slugKey(name)) ?? fresh.get(slugKey(name)) ?? name;
+  const canonical = (bucket: string) => {
+    const name = renames[bucket] ?? bucket;
+    return resolve(name) ?? fresh.get(slugKey(name)) ?? name;
+  };
 
   const merged: MergedRoutes = { entities: new Map(), craft: [], openCraft: [], sectionSlugs: new Map() };
   for (const [section, route] of routed) {
@@ -408,6 +465,64 @@ export function mergeRoutes(
   return merged;
 }
 
+export interface NewSlug {
+  slug: string;
+  /** Heading or opening words of its first block, so the model can tell a subheading from a thing. */
+  evidence: string;
+}
+
+/** Bucket names the router made up: neither a seed, an alias, an existing file nor reserved. */
+export function newSlugs(routed: Array<[RouteSection, SectionRoute]>, brief: ArchiveBrief, existingSlugs: string[] = []): NewSlug[] {
+  const resolve = slugResolver(brief, existingSlugs);
+  const found = new Map<string, string>();
+  for (const [section, route] of routed) {
+    for (const [name, ids] of Object.entries(route.buckets)) {
+      if (['craft', 'meta', 'world', 'index'].includes(name) || resolve(name) !== undefined || found.has(name)) continue;
+      const block = section.blocks[ids[0]! - 1];
+      const heading = block?.headings.at(-1)?.replace(HEADING, '');
+      const opening = block?.text.replace(/\s+/g, ' ').slice(0, 100) ?? '';
+      found.set(name, heading ? `${heading}: ${opening}` : opening);
+    }
+  }
+  return [...found].map(([slug, evidence]) => ({ slug, evidence })).sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+export const slugsRequest = (candidates: NewSlug[], brief: ArchiveBrief) => [
+  `Entities:\n${entityList(brief)}`,
+  '',
+  'New names:',
+  ...candidates.map((c) => `- ${c.slug} :: ${c.evidence}`),
+].join('\n');
+
+/** Folds aspect and possessive subheadings into their parent. Anything unsaid or unreadable stays. */
+export async function normalizeSlugs(
+  ctx: GenesisCallContext,
+  candidates: NewSlug[],
+  brief: ArchiveBrief
+): Promise<Record<string, string>> {
+  const reply = await call(ctx, 'genesis_slugs', loadPrompt('genesis_slugs', ctx.promptsDir), slugsRequest(candidates, brief),
+    undefined, { temperature: 0.1, maxTokens: 512 });
+  const fresh = new Set(candidates.map((c) => c.slug));
+  const parents = new Set([...brief.seed_entities.map((s) => toSlug(s.slug)), 'world', ...fresh]);
+  const picked = new Map<string, string>();
+  for (const line of reply.split('\n')) {
+    const match = line.replace(/\*\*|`/g, '').replace(/^\s*[-*]\s+/, '').match(/^\s*([\p{L}\p{N}_]+)\s*(?:->|→)\s*([\p{L}\p{N}_]+)\s*$/u);
+    if (match && fresh.has(match[1]!) && parents.has(match[2]!) && match[1] !== match[2]) picked.set(match[1]!, match[2]!);
+  }
+  const renames: Record<string, string> = {};
+  for (const name of picked.keys()) {
+    const seen = new Set([name]);
+    let parent = picked.get(name)!;
+    while (picked.has(parent) && !seen.has(parent)) {
+      seen.add(parent);
+      parent = picked.get(parent)!;
+    }
+    // A cycle names no parent.
+    if (!seen.has(parent)) renames[name] = parent;
+  }
+  return renames;
+}
+
 /** The section holding most of an entity's blocks: its `source:`. */
 export function mainSource(entity: EntityPassages): string | undefined {
   const counts = new Map<string, number>();
@@ -435,12 +550,20 @@ export function stripCraftSection(intent: string): string {
   return (at < 0 ? intent : intent.slice(0, at)).trim();
 }
 
+/** A heading, a short bold title, or a lead-in whose list is elsewhere: no rule by itself. */
+function isStub(line: string): boolean {
+  const bare = line.replace(/\*\*|__/g, '').trim();
+  if (!bare || /^#{1,6}\s/.test(line) || bare.endsWith(':')) return true;
+  return /^(?:\*\*|__)[^*_]+(?:\*\*|__)$/.test(line) && !/[.!?]$/.test(bare) && bare.split(' ').length <= 8;
+}
+
 /** Author rules go to the end of author_intent.md; the section is replaced on each compile. */
 export function writeCraftConstraints(repoDir: string, lines: string[]): void {
   const file = path.join(repoDir, 'author_intent.md');
   if (!fs.existsSync(file)) return;
   const kept: string[] = [];
   for (const line of new Set(lines.map((l) => stripLinks(l).replace(/\s+/g, ' ').trim().replace(/^(?:[-*+]|\d+[.)])\s+/, '')))) {
+    if (isStub(line)) continue;
     if (countTokens([...kept, `- ${line}`].join('\n')) > CRAFT_TOKENS) {
       console.warn('[genesis] craft constraints exceed the cap; the rest stay in archives/ only.');
       break;
@@ -452,8 +575,6 @@ export function writeCraftConstraints(repoDir: string, lines: string[]): void {
   const next = `${base}${kept.length > 0 ? `\n\n${CRAFT_HEADING}\n${kept.join('\n')}` : ''}\n`;
   if (next !== before) writeTextNormalized(file, next);
 }
-
-export const sliceText = (slice: Slice) => renderBlocks(slice.blocks, false);
 
 /** Index description without a model call: the section's headings, else its first lines. */
 export function describeSection(section: RouteSection): string {
@@ -496,15 +617,25 @@ export const BulletsSchema = z.array(z.object({
   tag: z.enum(CLAIM_TAGS), text: z.string(), holder: z.string().optional(), override: z.boolean().optional(),
 }));
 
+const stripMarkers = (text: string) => phaseMarkers(text).reduce((out, marker) => out.replaceAll(marker, ''), text).replace(/\s+/g, ' ').trim();
+
+/**
+ * Passages under `### Source: <file> > <nearest heading>`. Only that heading is shown, so a
+ * phase marker higher up is not inherited, and none is shown over a block that has its own.
+ */
 function renderSlice(slice: Slice): string {
-  const ids = slice.blocks.map((b) => b.id);
-  const ranges: string[] = [];
-  for (let i = 0; i < ids.length; i++) {
-    const from = ids[i]!;
-    while (ids[i + 1] === ids[i]! + 1) i++;
-    ranges.push(ids[i] === from ? blockId(from) : `${blockId(from)}-${blockId(ids[i]!)}`);
+  const file = slice.source.replace(/^archives\//, '');
+  const parts: string[] = [];
+  let shown: string | undefined;
+  for (const block of slice.blocks) {
+    let heading = block.headings.at(-1)?.replace(HEADING, '') ?? '';
+    if (phaseMarkers(block.text).length > 0) heading = stripMarkers(heading);
+    const header = `### Source: ${file}${heading ? ` > ${heading}` : ''}`;
+    if (header !== shown) parts.push(header);
+    shown = header;
+    parts.push(`${block.open ? '[open] ' : ''}${block.override ? '[override] ' : ''}${block.text}`);
   }
-  return `### Source: ${slice.source.replace(/^archives\//, '')} (${ranges.join(', ')})\n${sliceText(slice)}`;
+  return parts.join('\n');
 }
 
 /** One request body per chunk of at most DISTILL_CHUNK_TOKENS of passages. */
@@ -542,6 +673,14 @@ export function distillRequests(entity: EntityPassages, brief: ArchiveBrief): st
 
 const UNKNOWN_HOLDER = 'unknown';
 
+/** Words the prompt uses where a name goes. */
+const PLACEHOLDER_HOLDER = /^(?:holder|who_knows)$/i;
+/** `Elias believes…`: the sentence's subject holds the belief. */
+const BELIEF_SUBJECT = /^(?:\[[^\]]*\]\s*)?(\p{Lu}[\p{L}'’-]+)\s+(?:still\s+|wrongly\s+)?(?:believes|thinks|assumes|suspects|fears|feels|sees|reads|is (?:sure|convinced))\b/u;
+const NOT_A_NAME = /^(?:he|she|they|it|we|i|you|one|this|that|everyone|nobody|someone)$/i;
+/** `[B09, B11]` or `(B01-B05)` copied from a passage; `[B2]` stays, as a work may label phases so. */
+const BLOCK_TAGS = /\s*[\[(]\s*B\d{2,}(?:\s*(?:[-–—,]|\.\.)\s*B?\d+)*\s*[\])]/g;
+
 export function parseBullets(reply: string): Bullet[] {
   const out: Bullet[] = [];
   for (const line of reply.split('\n')) {
@@ -553,8 +692,14 @@ export function parseBullets(reply: string): Bullet[] {
     const copied = text.match(/^(?:\[(?:open|override)\]\s*)+/i)?.[0] ?? '';
     text = text.slice(copied.length).replace(/^[-*+]\s+/, '');
     if (/\[open\]/i.test(copied)) tag = 'OPEN';
+    text = text.replace(BLOCK_TAGS, '').replace(/^[\s|]+|[\s|]+$/g, '').replace(/\s*\|+\s*/g, '; ').trim();
     if (!text || /^(?:\.{3}|none\.?|n\/a)$/i.test(text)) continue;
-    const holder = tag === 'BELIEF' || tag === 'SECRET' ? match[2]?.trim() || (tag === 'BELIEF' ? UNKNOWN_HOLDER : undefined) : undefined;
+    let named = match[2]?.trim();
+    if (named && PLACEHOLDER_HOLDER.test(named)) {
+      const subject = text.match(BELIEF_SUBJECT)?.[1];
+      named = subject && !NOT_A_NAME.test(subject) ? subject : undefined;
+    }
+    const holder = tag === 'BELIEF' || tag === 'SECRET' ? named || (tag === 'BELIEF' ? UNKNOWN_HOLDER : undefined) : undefined;
     out.push({ tag, text, ...(holder ? { holder } : {}), ...(match[3] || match[4] || /\[override\]/i.test(copied) ? { override: true } : {}) });
   }
   return out;
@@ -569,14 +714,19 @@ export async function distill(ctx: GenesisCallContext, request: string): Promise
   for (let attempt = 0; attempt < 2; attempt++) {
     const reply = await call(ctx, 'genesis_distill', system, problem ? `${request}\n\nYour last reply was rejected: ${problem}` : request,
       undefined, { maxTokens: 2048 });
-    const bullets = parseBullets(reply);
+    let bullets = parseBullets(reply);
+    // The prompt's example name, copied for a work that has no one called that.
+    if (!/\balice\b/i.test(request)) {
+      bullets = bullets.map(({ holder, ...b }) => holder?.toLowerCase() !== 'alice' ? { ...b, ...(holder ? { holder } : {}) }
+        : { ...b, ...(b.tag === 'BELIEF' ? { holder: UNKNOWN_HOLDER } : {}) });
+    }
     if (bullets.length === 0 && !/^\s*NONE\.?\s*$/i.test(reply)) {
       problem = 'every line must be KIND|text, or reply NONE.';
       continue;
     }
     if (!holderless(bullets)) return bullets;
     usable = bullets;
-    problem = 'every BELIEF needs its holder, as BELIEF(holder)|text.';
+    problem = 'every BELIEF needs its holder, as BELIEF(name)|text, naming the character or group.';
   }
   // A belief still without a holder stays a belief: it can only reach Showrunner.
   if (usable) return usable;
@@ -614,6 +764,50 @@ export function dedupeBullets(bullets: Bullet[]): Bullet[] {
   return [...all.filter((b) => !b.override), ...all.filter((b) => b.override)];
 }
 
+/** Bullets that may repeat each other: one kind, holder and phase. Numbers are 1-based. */
+export function dedupeGroups(bullets: Bullet[]): number[][] {
+  const groups = new Map<string, number[]>();
+  bullets.forEach((b, i) => {
+    const key = JSON.stringify([b.tag, b.holder ?? '', phaseMarkers(b.text)]);
+    groups.set(key, [...(groups.get(key) ?? []), i + 1]);
+  });
+  return [...groups.values()].filter((ids) => ids.length > 1);
+}
+
+export const dedupeRequest = (slug: string, bullets: Bullet[], groups: number[][]) => [
+  `Entity: ${slug}`,
+  ...groups.flatMap((ids, g) => ['', `Group ${g + 1}:`, ...ids.map((id) => `${id}. ${bullets[id - 1]!.text}`)]),
+].join('\n');
+
+const contentWords = (text: string) => new Set(text.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
+/** A claimed duplicate must share this much of its wording with the line that stays. */
+const DUPLICATE_OVERLAP = 0.5;
+
+/**
+ * Applies `14=3` lines (delete 14, a repeat of 3). Nothing is rewritten, and a claim is ignored
+ * when it crosses a group, deletes an override, drops a line others rest on, or the two differ.
+ */
+export function applyDuplicates(bullets: Bullet[], groups: number[][], reply: string): Bullet[] {
+  const deleted = new Set<number>();
+  const keepers = new Set<number>();
+  for (const match of reply.matchAll(/^\s*(?:[-*]\s+)?(\d+)\s*=\s*(\d+)\s*$/gm)) {
+    const [gone, kept] = [Number(match[1]), Number(match[2])];
+    if (gone === kept || deleted.has(kept) || keepers.has(gone)) continue;
+    if (!groups.some((ids) => ids.includes(gone) && ids.includes(kept))) continue;
+    if (bullets[gone - 1]!.override) continue;
+    const words = contentWords(bullets[gone - 1]!.text);
+    const other = contentWords(bullets[kept - 1]!.text);
+    if (words.size === 0 || [...words].filter((w) => other.has(w)).length < words.size * DUPLICATE_OVERLAP) continue;
+    deleted.add(gone);
+    keepers.add(kept);
+  }
+  return bullets.filter((_, i) => !deleted.has(i + 1));
+}
+
+/** The model's reply of duplicate pairs; cached by the caller under its request. */
+export const findDuplicates = (ctx: GenesisCallContext, request: string) =>
+  call(ctx, 'genesis_dedupe', loadPrompt('genesis_dedupe', ctx.promptsDir), request, undefined, { temperature: 0.1, maxTokens: 512 });
+
 /** Only in-world statements are sorted; CRAFT and OPEN have their own destinations. */
 export const inWorld = (bullet: Bullet) => bullet.tag === 'FACT' || bullet.tag === 'BELIEF' || bullet.tag === 'SECRET';
 
@@ -621,9 +815,11 @@ const label = (b: Bullet) => `${b.tag}${b.holder ? `(${b.holder})` : ''}${b.over
 
 /** An entity file line: who believes or knows stays attached. */
 function bulletLine(b: Bullet): string {
-  if (b.tag === 'BELIEF') return `- (Belief: ${b.holder ?? UNKNOWN_HOLDER}) ${b.text}`;
-  if (b.tag === 'SECRET') return `- (Secret${b.holder ? `, known to ${b.holder}` : ''}) ${b.text}`;
-  return `- ${b.text}`;
+  // Stays visible, so a later reader knows which of two lines is authoritative.
+  const mark = b.override ? '[OVERRIDE] ' : '';
+  if (b.tag === 'BELIEF') return `- ${mark}(Belief: ${b.holder ?? UNKNOWN_HOLDER}) ${b.text}`;
+  if (b.tag === 'SECRET') return `- ${mark}(Secret${b.holder ? `, known to ${b.holder}` : ''}) ${b.text}`;
+  return `- ${mark}${b.text}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -645,8 +841,11 @@ export interface SortedEntity {
 
 type Place = 'INV' | 'STAGE' | 'SHOW' | 'DROP';
 
-/** A number listed twice fails closed: SHOW beats the open sections, and only a lone DROP drops. */
-function parseSort(reply: string, max: number): Map<number, Place> {
+/** STAGE and SHOW sharing more numbers than this is a confused reply, not a slip. */
+const TINY_OVERLAP = 2;
+
+/** A number listed twice: a placement beats DROP, then SHOW beats STAGE beats INV. */
+function parseSort(reply: string, max: number): { places: Map<number, Place>; overlap: number[] } {
   const listed = new Map<number, Set<Place>>();
   for (const line of reply.split('\n')) {
     const match = line.replace(/\*\*|`/g, '').match(/^\s*(INV|STAGE|SHOW|DROP)\w*\s*:(.*)$/i);
@@ -657,8 +856,12 @@ function parseSort(reply: string, max: number): Map<number, Place> {
       listed.set(id, places);
     }
   }
-  return new Map([...listed].map(([id, places]) => [id,
-    places.size === 1 ? [...places][0]! : places.has('SHOW') || places.has('DROP') ? 'SHOW' : places.has('STAGE') ? 'STAGE' : 'INV']));
+  const overlap: number[] = [];
+  const places = new Map([...listed].map(([id, found]): [number, Place] => {
+    if (found.has('STAGE') && found.has('SHOW')) overlap.push(id);
+    return [id, found.has('SHOW') ? 'SHOW' : found.has('STAGE') ? 'STAGE' : found.has('INV') ? 'INV' : 'DROP'];
+  }));
+  return { places, overlap };
 }
 
 export async function sortEntity(
@@ -698,13 +901,22 @@ export async function sortEntity(
       const reply = await call(ctx, 'genesis_sort', system, problem ? `${user}\n\nYour last reply was rejected: ${problem}` : user,
         undefined, { maxTokens: 1024 });
       kind ||= toSlug(reply.match(/^\s*KIND\s*:\s*(.+)$/im)?.[1] ?? '');
-      const sorted = parseSort(reply, batch.length);
-      const merged = new Map([...best, ...sorted]);
-      best = merged;
+      const { places: sorted, overlap } = parseSort(reply, batch.length);
+      best = new Map([...best, ...sorted]);
+      const found = [...best.values()];
       const missing = batch.length - best.size;
-      const empty = hasSettled && ![...best.values()].some((p) => p === 'INV' || p === 'STAGE');
-      if (missing === 0 && !empty) break;
-      problem = empty ? 'INV and STAGE are both empty.' : `${missing} numbers are not listed.`;
+      const allDropped = found.length > 0 && found.every((p) => p === 'DROP');
+      const empty = hasSettled && !found.some((p) => p === 'INV' || p === 'STAGE');
+      const wide = overlap.length > TINY_OVERLAP || (overlap.length > 0 && !found.includes('STAGE'));
+      if (missing === 0 && !empty && !allDropped && !wide) break;
+      problem = wide ? `numbers ${overlap.join(', ')} are in both STAGE and SHOW.`
+        : allDropped ? 'every number is in DROP.'
+          : empty ? 'INV and STAGE are both empty.' : `${missing} numbers are not listed.`;
+    }
+    // Dropping every distilled bullet would empty the entity: keep them off camera instead.
+    if (best.size > 0 && [...best.values()].every((p) => p === 'DROP')) {
+      console.warn(`[genesis_sort] ${passages.slug}: every bullet was dropped; kept under Showrunner.`);
+      for (const id of best.keys()) best.set(id, 'SHOW');
     }
     if (best.size === 0) throw new Error(`genesis_sort returned no INV/STAGE/SHOW/DROP lines for ${passages.slug}.`);
     // Unlisted bullets fail closed to Showrunner. An earlier batch's verdict on a repeated override stands.
@@ -712,7 +924,7 @@ export async function sortEntity(
   }
 
   // Markers the projection puts after T0, unless it also lists them as already reached.
-  const reached = new Set((input.spec?.established_prior_and_now ?? []).flatMap(phaseMarkers));
+  const reached = new Set([...(input.spec?.established_prior ?? []), ...(input.spec?.active_now ?? [])].flatMap(phaseMarkers));
   const later = (input.spec?.deferred_after_t0 ?? []).flatMap(phaseMarkers).filter((m) => !reached.has(m));
   const open = (b: Bullet) => b.tag !== 'SECRET' && b.tag !== 'BELIEF' && !later.some((m) => b.text.includes(m));
   const invariants: string[] = [];

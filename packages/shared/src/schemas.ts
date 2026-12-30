@@ -395,6 +395,8 @@ export const ArchiveBriefSchema = z.object({
   seed_entities: z
     .array(z.object({ slug: z.string().min(1), kind: z.string().default(''), aliases: z.array(z.string()).optional() }))
     .default([]),
+  /** Set by the harness, never by the model: the brief call saw the whole work with safe headroom. */
+  full_bible_seen: z.boolean().default(false),
 });
 export type ArchiveBrief = z.infer<typeof ArchiveBriefSchema>;
 export const WorkReadingBriefSchema = ArchiveBriefSchema;
@@ -417,7 +419,10 @@ export type SectionRoute = z.infer<typeof SectionRouteSchema>;
 /** Genesis Layer 2A output: projects User Premise + Author Intent onto the work's timeline/branches. */
 export const ProjectionSpecSchema = z.object({
   t0_state: z.string(),
-  established_prior_and_now: z.array(z.string()),
+  /** Labels of phases that ended or passed before T0. */
+  established_prior: z.array(z.string()),
+  /** Labels of the phase T0 is in. */
+  active_now: z.array(z.string()),
   deferred_after_t0: z.array(z.string()),
   excluded_by_premise: z.array(z.string()),
   projection_notes: z.string(),

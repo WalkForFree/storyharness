@@ -19,6 +19,7 @@ export function isValidAuthorIntent(content: string): boolean {
 
 const BOUNDARY_TITLE = /^\s*(?:#{1,6}\s*)?(?:\d+[.)]\s*)?(?:\*\*)?\s*non-negotiable canon boundaries\b/i;
 const T0_TITLE = /^##\s+T0\b/i;
+const CRAFT_TITLE = /^##\s+Craft Constraints \(from archive\)/i;
 
 /** [start, end) of a titled section: up to the next heading of its level, or the next bold title or rule. */
 function sectionRange(lines: string[], title: RegExp): [number, number] | undefined {
@@ -35,8 +36,9 @@ function sectionRange(lines: string[], title: RegExp): [number, number] | undefi
 }
 
 /**
- * Holds a consolidation rewrite to the previous document: canon boundaries stay verbatim, and
- * a dropped `## T0` comes back (a rewritten one stands, since it states the current phase).
+ * Holds a consolidation rewrite to the previous document: canon boundaries and archive craft
+ * constraints stay verbatim, and a dropped `## T0` comes back (a rewritten one stands, since it
+ * states the current phase).
  */
 export function preserveIntentSections(previous: string, next: string): string {
   const before = previous.split('\n');
@@ -55,6 +57,14 @@ export function preserveIntentSections(previous: string, next: string): string {
     const range = sectionRange(lines, BOUNDARY_TITLE);
     if (range) lines.splice(range[0], range[1] - range[0], ...boundaries, '');
     else lines.push('', ...boundaries);
+  }
+  const craft = take(CRAFT_TITLE);
+  if (craft) {
+    const range = sectionRange(lines, CRAFT_TITLE);
+    if (range) lines.splice(range[0], range[1] - range[0]);
+    // Always last: a recompile replaces everything from this heading on.
+    while (lines.length > 0 && !lines.at(-1)!.trim()) lines.pop();
+    lines.push('', ...craft);
   }
   return lines.join('\n').trim();
 }

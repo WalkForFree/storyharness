@@ -184,6 +184,8 @@ export interface ServerPropsResult {
   nCtx: number;
   totalSlots: number;
   source: 'props' | 'fallback';
+  /** `model_alias`, else the model file name, when the server reports one. */
+  modelId?: string;
 }
 
 const DEFAULT_THINKING_PREFILL = '';
@@ -343,6 +345,7 @@ async function* parseSseJsonStream(
  */
 export class LlamaClient {
   private readonly baseUrl: string;
+  private warnedNoSlotErase = false;
   private readonly apiKey?: string;
   private readonly skipZrokInterstitial: boolean;
   private readonly slotUrls: Record<number, string | undefined>;
@@ -972,6 +975,17 @@ export class LlamaClient {
       slotId
     );
 
+    if (res.status === 501) {
+      // llama-server without --slot-save-path: expected, so one warning and no error trace.
+      // Still thrown, so callers keep knowing that nothing was erased.
+      const body = (await res.text().catch(() => '')).slice(0, 500);
+      if (!this.warnedNoSlotErase) {
+        this.warnedNoSlotErase = true;
+        console.warn('[llm] llama-server cannot erase slots (start it with --slot-save-path); continuing without erase.');
+      }
+      throw new LlamaError(`[slot ${slotId}] llama-server ${endpoint} (${url}) failed (501): ${body}`,
+        { slotId, endpoint, url, status: 501, bodySnippet: body });
+    }
     if (!res.ok) {
       await this.throwHttpError(res, endpoint, url, slotId);
     }
@@ -1017,6 +1031,8 @@ export class LlamaClient {
 const data = (await res.json()) as {
         n_ctx?: unknown;
         total_slots?: unknown;
+        model_alias?: unknown;
+        model_path?: unknown;
         default_generation_settings?: { n_ctx?: unknown };
       };
       // llama-server reports endpoint_props: false when POST /props is disabled;
@@ -1028,11 +1044,14 @@ const data = (await res.json()) as {
             ? data.n_ctx
             : undefined;
       const rawSlots = typeof data?.total_slots === 'number' ? data.total_slots : undefined;
+      const modelId = typeof data?.model_alias === 'string' && data.model_alias ? data.model_alias
+        : typeof data?.model_path === 'string' ? data.model_path.split(/[\\/]/).at(-1) : undefined;
 
       this.cachedProps = {
         nCtx: rawNCtx && rawNCtx > 0 ? Math.floor(rawNCtx) : safeFallbackNCtx,
         totalSlots: rawSlots && rawSlots > 0 ? Math.floor(rawSlots) : 1,
         source: rawNCtx && rawNCtx > 0 ? 'props' : 'fallback',
+        ...(modelId ? { modelId } : {}),
       };
       return this.cachedProps;
     } catch {

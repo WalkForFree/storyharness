@@ -57,10 +57,10 @@ it('the shipped profile caps a four-slot server at three budget slots, and lint 
   const file = path.resolve(import.meta.dir, '../../../profiles/gemma4_26b.yaml');
   const profile = ModelProfileSchema.parse(YAML.parse(fs.readFileSync(file, 'utf8')));
   const budgets = deriveBudgetsFromProps(profile, { nCtx: 24576, totalSlots: 4, source: 'props' });
-  expect([budgets.slotCtx, budgets.deskShowrunnerTokens, budgets.deskStageTokens]).toEqual([8192, 1228, 409]);
+  expect([budgets.slotCtx, budgets.deskShowrunnerTokens, budgets.deskStageTokens]).toEqual([8192, 1228, 614]);
 
   const dir = repo();
-  writeTextNormalized(path.join(dir, 'desk_stage.md'), `- ${'harbor '.repeat(500)}\n`);
+  writeTextNormalized(path.join(dir, 'desk_stage.md'), `- ${'harbor '.repeat(700)}\n`);
   const codes = (limit?: number) => lintRepo(dir, limit ? { deskBudgets: { 'desk_stage.md': limit } } : {}).warnings.map((w) => w.code);
   expect(codes()).not.toContain('DESK_BUDGET_EXCEEDED');
   expect(codes(budgets.deskStageTokens)).toContain('DESK_BUDGET_EXCEEDED');
