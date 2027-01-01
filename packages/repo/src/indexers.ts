@@ -115,6 +115,17 @@ interface EntityTermMatcher {
   regex: RegExp;
 }
 
+const GENERIC_SINGLE_PROSE_TERMS = new Set([
+  'world', 'setting', 'universe', 'magic', 'system', 'rule', 'rules',
+  'law', 'laws', 'concept', 'theme', 'motif', 'metaphor', 'story',
+  'arc', 'plot', 'timeline', 'meta', 'lore', 'background', 'overview',
+  'power', 'powers', 'time', 'history',
+]);
+
+const ABSTRACT_OR_SETTING_KINDS = new Set([
+  'setting', 'world', 'rule', 'concept', 'theme', 'motif', 'metaphor', 'meta', 'lore', 'system',
+]);
+
 function buildEntityMatchers(
   entities: Map<string, ParsedEntity>,
   extraStageSlugs: Iterable<string>
@@ -126,9 +137,13 @@ function buildEntityMatchers(
 
   const termsByCanonical = new Map<string, Set<string>>();
 
-  const addTerm = (canonical: string, term: string) => {
+  const addTerm = (canonical: string, term: string, isGenericKind = false) => {
     const trimmed = term.trim();
     if (!trimmed) return;
+    if (isGenericKind) {
+      const isSingleWord = !/[\s_-]/.test(trimmed);
+      if (isSingleWord && GENERIC_SINGLE_PROSE_TERMS.has(trimmed.toLowerCase())) return;
+    }
     let set = termsByCanonical.get(canonical);
     if (!set) {
       set = new Set();
@@ -139,12 +154,15 @@ function buildEntityMatchers(
 
   for (const [slug, entity] of entities) {
     const canonical = canonicalOf(slug);
-    addTerm(canonical, slug);
+    const canonicalKind = (entities.get(canonical)?.frontmatter.kind ?? entity.frontmatter.kind ?? '').trim().toLowerCase();
+    const isGenericKind = ABSTRACT_OR_SETTING_KINDS.has(canonicalKind);
+    if (entity.frontmatter.prose_match === 'wikilink_only') continue;
+    addTerm(canonical, slug, isGenericKind);
     if (slug.includes('_')) {
-      addTerm(canonical, slug.replace(/_/g, ' '));
+      addTerm(canonical, slug.replace(/_/g, ' '), isGenericKind);
     }
     for (const alias of entity.frontmatter.aliases ?? []) {
-      addTerm(canonical, alias);
+      addTerm(canonical, alias, isGenericKind);
     }
   }
 
@@ -152,9 +170,11 @@ function buildEntityMatchers(
     const clean = extractEntitySlugFromRef(rawSlug) ?? rawSlug.trim();
     if (!clean) continue;
     const canonical = canonicalOf(clean);
-    addTerm(canonical, clean);
+    const canonicalKind = (entities.get(canonical)?.frontmatter.kind ?? '').trim().toLowerCase();
+    const isGenericKind = ABSTRACT_OR_SETTING_KINDS.has(canonicalKind);
+    addTerm(canonical, clean, isGenericKind);
     if (clean.includes('_')) {
-      addTerm(canonical, clean.replace(/_/g, ' '));
+      addTerm(canonical, clean.replace(/_/g, ' '), isGenericKind);
     }
   }
 

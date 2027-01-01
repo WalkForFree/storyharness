@@ -254,7 +254,7 @@ it('overlaps brief with intent, projection with routing, and threads with desks'
   mock.genesis.desks = ((user: string) => meet('desks', 'threads')(desks(user))) as never;
   mock.enqueueChat(2, { content: '# Author Intent\n\nMara waits.', onReceive: () => { seen.add('intent'); } });
 
-  await sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: { sourceName: 'bible', type: 'md', bibleText: '# Bible\n## Harbor\nMara waits.\n' } });
+  await sessionZero.igniteStory(dir, { premise: 'A watch.', forceChunked: true, seedArchive: { sourceName: 'bible', type: 'md', bibleText: '# Bible\n## Harbor\nMara waits.\n' } });
 
   expect([...seen].sort()).toEqual(['brief', 'desks', 'intent', 'project', 'route', 'threads']);
   expect(requestsFor('Project the User')).toHaveLength(1);

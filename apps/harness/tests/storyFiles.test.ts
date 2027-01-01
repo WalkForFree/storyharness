@@ -56,7 +56,12 @@ describe('GET files', () => {
     expect((await get('files', { path: 'units/unit_01.md', startLine: '2', endLine: '3' })).body.content).toBe('two\nthe Lantern burns');
     expect((await get('files', { path: 'units/unit_01.md', startLine: '6', endLine: '99' })).body).toMatchObject({ content: 'six', endLine: 6 });
     expect((await get('files', { path: 'units/unit_01.md', startLine: '50' })).body.content).toBe('');
-    for (const bad of [{ startLine: '0' }, { startLine: 'x' }, { startLine: '3', endLine: '2' }]) {
+    const badRanges: Record<string, string>[] = [
+      { startLine: '0' },
+      { startLine: 'x' },
+      { startLine: '3', endLine: '2' },
+    ];
+    for (const bad of badRanges) {
       expect((await get('files', { path: 'units/unit_01.md', ...bad })).status).toBe(400);
     }
   });

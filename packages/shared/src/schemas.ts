@@ -120,12 +120,14 @@ export const EntityFrontmatterSchema = z
   .object({
     kind: z.string().min(1).optional(),
     status: z.string().min(1).default('active'),
+    prose_match: z.enum(['name_and_aliases', 'wikilink_only']).optional(),
     aliases: z.array(z.string().min(1)).optional(),
     links: z.array(z.string().min(1)).optional(),
     distinct_from: z.array(z.string().min(1)).optional(),
     merged_into: z.string().min(1).optional(),
     /** Backlink to the authoritative archive section, e.g. "[[archives/bible/sections/cast.md]]". */
-    source: z.string().optional(),
+    source: z.string().trim().min(1).optional(),
+    sources: z.array(z.string().trim().min(1)).optional(),
   })
   .passthrough()
   .superRefine((val, ctx) => {
@@ -344,6 +346,7 @@ export type StoryEvent = z.infer<typeof StoryEventSchema>;
 export const TurnOutcomeSignalsSchema = z.object({
   plot_significance: z.enum(['major', 'minor']),
   events: z.array(StoryEventSchema),
+  unlocked_entities: z.array(z.string().trim().min(1)).optional(),
 });
 export type TurnOutcomeSignals = z.infer<typeof TurnOutcomeSignalsSchema>;
 
@@ -428,3 +431,192 @@ export const ProjectionSpecSchema = z.object({
   projection_notes: z.string(),
 });
 export type ProjectionSpec = z.infer<typeof ProjectionSpecSchema>;
+
+// ---------------------------------------------------------------------------
+// Phase B: Stage 0–4 Contracts (Triage, Structured Claims, Writers' Room)
+// ---------------------------------------------------------------------------
+
+export const TriageSectionRoleSchema = z.enum([
+  'canonical',
+  'mixed',
+  'override',
+  'brainstorm',
+  'meta',
+]);
+
+export const TriageEntityRoleSchema = z.enum([
+  'cast',
+  'faction',
+  'setting',
+  'rule',
+  'item',
+  'concept',
+  'other',
+]);
+
+export const TriageSectionSchema = z.object({
+  path: z.string().trim().min(1),
+  role: TriageSectionRoleSchema,
+  bundle: z.string().trim().min(1),
+  reason: z.string().trim().optional(),
+});
+
+export const PhaseCatalogItemSchema = z.object({
+  id: z.string().trim().min(1),
+  label: z.string().trim().min(1),
+  markers: z.array(z.string().trim().min(1)).default([]),
+});
+
+export const EntityCatalogItemSchema = z.object({
+  slug: z.string().trim().min(1),
+  name: z.string().trim().min(1),
+  aliases: z.array(z.string().trim().min(1)).default([]),
+  role: TriageEntityRoleSchema,
+  kind: z.string().trim().min(1),
+  available_at_t0: z.boolean().default(true),
+});
+
+export const TriageResultSchema = z.object({
+  sections: z.array(TriageSectionSchema).default([]),
+  phase_catalog: z.array(PhaseCatalogItemSchema).default([]),
+  entity_catalog: z.array(EntityCatalogItemSchema).default([]),
+});
+
+export const PhaseT0MapSchema = z.object({
+  prior: z.array(z.string().trim().min(1)).default([]),
+  active: z.array(z.string().trim().min(1)).default([]),
+  deferred: z.array(z.string().trim().min(1)).default([]),
+  excluded_by_premise: z.array(z.string().trim().min(1)).default([]),
+});
+
+export const ClaimTierSchema = z.enum(['A', 'B']);
+export const ClaimEpistemicSchema = z.enum(['fact', 'belief', 'secret', 'craft', 'open']);
+export const ClaimPhaseStatusSchema = z.enum(['timeless', 'prior', 'active', 'deferred', 'unknown']);
+
+export const StructuredClaimSchema = z.object({
+  entity: z.string().trim().min(1),
+  text: z.string().trim().min(1),
+  tier: ClaimTierSchema.default('A'),
+  epistemic: ClaimEpistemicSchema,
+  holder: z.string().trim().min(1).nullable().default(null),
+  phase_status: ClaimPhaseStatusSchema,
+  phase_ref: z.string().trim().min(1).nullable().default(null),
+  phase_note: z.string().trim().min(1).nullable().default(null),
+  override: z.boolean().default(false),
+  supersedes: z.string().trim().min(1).nullable().default(null),
+  sources: z.array(z.string().trim().min(1)).default([]),
+});
+
+// Short-key schema for token-efficient Stage 1 LLM extraction passes.
+export const CompactClaimSchema = z.object({
+  e: z.string().trim().min(1),
+  t: z.string().trim().min(1),
+  tier: ClaimTierSchema.default('A'),
+  ep: ClaimEpistemicSchema,
+  h: z.string().trim().min(1).nullable().optional(),
+  ps: ClaimPhaseStatusSchema,
+  pr: z.string().trim().min(1).nullable().optional(),
+  pn: z.string().trim().min(1).nullable().optional(),
+  ov: z.boolean().optional(),
+  sup: z.string().trim().min(1).nullable().optional(),
+});
+
+export const CompactClaimsPayloadSchema = z.object({
+  c: z.array(CompactClaimSchema).default([]),
+});
+
+export type StructuredClaim = z.infer<typeof StructuredClaimSchema>;
+export type CompactClaim = z.infer<typeof CompactClaimSchema>;
+
+export function expandCompactClaim(claim: CompactClaim, sources: string[] = []): StructuredClaim {
+  return StructuredClaimSchema.parse({
+    entity: claim.e,
+    text: claim.t,
+    tier: claim.tier,
+    epistemic: claim.ep,
+    holder: claim.h ?? null,
+    phase_status: claim.ps,
+    phase_ref: claim.pr ?? null,
+    phase_note: claim.pn ?? null,
+    override: claim.ov ?? false,
+    supersedes: claim.sup ?? null,
+    sources,
+  });
+}
+
+export const PacingWeightSchema = z.enum(['breathe', 'tighten', 'snap', 'aftermath']);
+
+export const HorizonNoteSchema = z.object({
+  temperature: z.string().trim().min(1),
+  pacing_weight: PacingWeightSchema,
+  play_as: z.string().trim().min(1),
+  tension_underneath: z.string().trim().min(1),
+  leave_unresolved: z.string().trim().min(1),
+});
+
+export const CastFocusSchema = z.object({
+  present: z.array(z.string().trim().min(1)).default([]),
+  absent: z.array(z.string().trim().min(1)).default([]),
+});
+
+export const WriterBeatBriefSchema = z.object({
+  beat_id: z.string().trim().min(1),
+  scene_job: z.string().trim().min(1),
+  cast_focus: CastFocusSchema.default({ present: [], absent: [] }),
+  pacing_weight: PacingWeightSchema.default('tighten'),
+  horizon_tweak: z.string().trim().min(1).nullable().optional(),
+  anchors: z.array(z.string().trim().min(1)).default([]),
+});
+
+export const ChapterCardSchema = z.object({
+  chapter_title: z.string().trim().min(1).optional(),
+  // Optional Table Read scaffolding fields (ordered first in prompts)
+  t0_constraints: z.array(z.string().trim().min(1)).optional(),
+  live_pressure: z.string().trim().min(1).optional(),
+  horizon_source: z.string().trim().min(1).optional(),
+  off_limits_and_gaps: z.array(z.string().trim().min(1)).optional(),
+  lookup_needed: z.array(z.string().trim().min(1)).optional(),
+  // Chapter direction
+  chapter_goal: z.string().trim().min(1),
+  active_tension: z.string().trim().min(1),
+  exit_condition: z.string().trim().min(1),
+  chapter_unlocks: z.array(z.string().trim().min(1)).default([]),
+  horizon: HorizonNoteSchema,
+  vault_guardrails: z.array(z.string().trim().min(1)).default([]),
+  upcoming_beats: z.array(WriterBeatBriefSchema).min(1),
+});
+
+export const AuditPatchSchema = z.object({
+  find: z.string().min(1),
+  replace: z.string(),
+});
+
+export const SlimAuditResultSchema = z.object({
+  verdict: z.enum(['CLEAN', 'PATCH_REQUIRED']),
+  lock_violations: z.array(z.string().trim().min(1)).default([]),
+  vault_leaks: z.array(z.string().trim().min(1)).default([]),
+  absent_cast_violations: z.array(z.string().trim().min(1)).default([]),
+  scene_job_delivered: z.boolean().default(true),
+  continuity_diverged: z.boolean().default(false),
+  delta_summary: z.string().trim().min(1),
+  hooks_spotted: z.array(z.string().trim().min(1)).max(2).default([]),
+  patches: z.array(AuditPatchSchema).default([]),
+  act_break_ready: z.boolean().default(false),
+  delivered_beat_ids: z.array(z.string().trim().min(1)).default([]),
+});
+
+export const DailiesNoteSchema = z.object({
+  unit_id: z.string().trim().min(1),
+  delta: z.string().trim().min(1),
+  alive_on_set: z.array(z.string().trim().min(1)).max(2).default([]),
+  entities_updated: z.array(z.string().trim().min(1)).default([]),
+  pushback: z.string().trim().min(1).nullable().default(null),
+});
+
+export type TriageResult = z.infer<typeof TriageResultSchema>;
+export type PhaseT0Map = z.infer<typeof PhaseT0MapSchema>;
+export type HorizonNote = z.infer<typeof HorizonNoteSchema>;
+export type WriterBeatBrief = z.infer<typeof WriterBeatBriefSchema>;
+export type ChapterCard = z.infer<typeof ChapterCardSchema>;
+export type SlimAuditResult = z.infer<typeof SlimAuditResultSchema>;
+export type DailiesNote = z.infer<typeof DailiesNoteSchema>;

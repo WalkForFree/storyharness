@@ -87,7 +87,7 @@ it('serialises threads, renders desks deterministically and writes unit_00', asy
   });
   mock.enqueueChat(2, { content: '# Author Intent\n\n## Starting Phase\nMara boards the last ferry. The pier is closed.\n\n## Later\nSECRET.' });
 
-  await sessionZero.igniteStory(dir, { premise: 'A ferry.', seedArchive: seed });
+  await sessionZero.igniteStory(dir, { premise: 'A ferry.', seedArchive: seed, forceChunked: true });
 
   expect(loadDebts(dir).debts.map((d) => [d.debt_id, d.type, d.status, d.entities])).toEqual([
     ['ferry_bond', 'FORWARD_PREREQUISITE', 'OPEN', ['[[entities/mara.md]]']],
@@ -190,12 +190,12 @@ it('resumes paused mapping without repeating intent, the brief or finished secti
   mock.genesis.route = (user) => { routed += user.match(/^SOURCE: /gm)!.length; return routeAll(user, 'meta'); };
   mock.genesis.entities = () => { fallbacks++; return entityBlock('mara'); };
   mock.enqueueChat(2, { content: '# Author Intent\n\nMara waits.' });
-  await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: seed, ingestMaxSteps: 1 })).rejects.toThrow('maxSteps (1)');
+  await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: seed, ingestMaxSteps: 1, forceChunked: true })).rejects.toThrow('maxSteps (1)');
   const first = routed;
   const total = listAllArchiveSections(dir).length;
   expect(first).toBeLessThanOrEqual(total);
   // The server's resume can rename the source; the chunked archive must not be duplicated.
-  await sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: { ...seed, sourceName: 'story_bible' }, ingestAction: 'continue', ingestCompleted: false, ingestMaxSteps: total });
+  await sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: { ...seed, sourceName: 'story_bible' }, ingestAction: 'continue', ingestCompleted: false, ingestMaxSteps: total, forceChunked: true });
   expect(fs.readdirSync(path.join(dir, 'archives'))).toEqual(['b']);
   // Each section once, one brief, then the author_intent.md fallback since no block named anyone.
   // The title-only section has nothing to route.
@@ -213,11 +213,11 @@ it('compiles what was routed when the rest is skipped', async () => {
   mock.genesis.route = (user) => { routed++; return routeAll(user, 'mara'); };
   mock.genesis.distill = () => 'FACT|Now: stands watch.\nFACT|Routed before the pause.';
   mock.enqueueChat(2, { content: '# Author Intent\n\nMara waits.' });
-  await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: seed, ingestMaxSteps: 1 })).rejects.toThrow('maxSteps (1)');
+  await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', seedArchive: seed, ingestMaxSteps: 1, forceChunked: true })).rejects.toThrow('maxSteps (1)');
   // The pause leaves the routed passages under Showrunner; skipping distills and sorts them.
   expect(read(dir, 'entities/mara.md')).toMatch(/## Invariants\n## Epoch: main\n### Showrunner\n- /);
   expect(read(dir, 'entities/mara.md')).not.toContain('stands watch');
-  await sessionZero.igniteStory(dir, { premise: 'A watch.', ingestAction: 'skip' });
+  await sessionZero.igniteStory(dir, { premise: 'A watch.', ingestAction: 'skip', forceChunked: true });
   expect(routed).toBe(1);
   expect(read(dir, 'entities/mara.md')).toContain('stands watch');
 }, 20000);

@@ -6,4 +6,5 @@ The document must keep:
 - The whole **Non-negotiable Canon Boundaries** section, copied verbatim.
 - The **Planned Phase Roadmap**, if there is one.
 - `## Craft Constraints (from archive)`, if there is one, copied verbatim as the last section.
+- Preserve `## Non-negotiable Canon Boundaries`, `## Style Directives`, and `## Craft Constraints (from archive)` verbatim; update `## T0` / current state and note any newly unlocked entities or resolved debts.
 Do not call tools.

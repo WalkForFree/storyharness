@@ -945,6 +945,8 @@ export interface DeskTiers {
   showrunnerArchives?: string[];
   /** On desk_showrunner.md only, never on desk_stage.md. */
   showrunnerOnly?: string[];
+  /** Entities locked until unlocked at runtime; kept off desk_stage.md. */
+  lockedEntities?: Set<string> | string[];
 }
 
 export function renderDesks(repoDir: string, tiers: DeskTiers): { showrunner: string; stage: string } {
@@ -952,15 +954,17 @@ export function renderDesks(repoDir: string, tiers: DeskTiers): { showrunner: st
     .filter((e) => !e.isRedirect)
     .sort((a, b) => a.slug.localeCompare(b.slug));
   const link = (target: string) => `- [[${target}]]`;
+  const locked = new Set(tiers.lockedEntities ?? []);
 
   // Index-only entities stay off both desks; entities/INDEX.md is how the planner finds them.
   const showrunner = ['# Desk: Showrunner', ''];
   for (const entity of entities) {
     if (!tiers.lod0.includes(entity.slug) && !tiers.lod1.includes(entity.slug) && !tiers.showrunnerOnly?.includes(entity.slug)) continue;
     const file = `entities/${entity.slug}.md`;
-    showrunner.push(link(entity.invariantsRaw.trim() ? `${file}#Invariants` : file));
     const epoch = epochWith(entity, 'Showrunner');
+    if (entity.invariantsRaw.trim()) showrunner.push(link(`${file}#Invariants`));
     if (epoch) showrunner.push(link(`${file}#${epoch}/Showrunner`));
+    if (!entity.invariantsRaw.trim() && !epoch) showrunner.push(link(file));
   }
   for (const debt of loadDebts(repoDir).debts) {
     if (debt.status !== 'RESOLVED') showrunner.push(link(`debts.yaml#${debt.debt_id}`));
@@ -969,12 +973,20 @@ export function renderDesks(repoDir: string, tiers: DeskTiers): { showrunner: st
 
   const stage = ['# Desk: Stage', ''];
   for (const entity of entities) {
+    if (locked.has(entity.slug)) continue;
     const full = tiers.lod0.includes(entity.slug);
     if (!full && !tiers.lod1.includes(entity.slug)) continue;
     const file = `entities/${entity.slug}.md`;
-    if (entity.invariantsRaw.trim()) stage.push(link(`${file}#Invariants`));
-    const epoch = full ? epochWith(entity, 'Stage') : undefined;
-    if (epoch) stage.push(link(`${file}#${epoch}/Stage`));
+    if (full) {
+      if (entity.invariantsRaw.trim()) stage.push(link(`${file}#Invariants`));
+      const epoch = epochWith(entity, 'Stage');
+      if (epoch) stage.push(link(`${file}#${epoch}/Stage`));
+    } else if (entity.invariantsRaw.trim()) {
+      stage.push(link(`${file}#Invariants`));
+    } else {
+      const stageEpoch = epochWith(entity, 'Stage');
+      if (stageEpoch) stage.push(link(`${file}#${stageEpoch}/Stage`));
+    }
   }
   return { showrunner: `${showrunner.join('\n')}\n`, stage: `${stage.join('\n')}\n` };
 }
@@ -995,9 +1007,10 @@ const MAX_SHOWRUNNER_ARCHIVES = 2;
  */
 export function writeSeededDesks(
   repoDir: string,
-  tiers: Omit<Required<DeskTiers>, 'showrunnerOnly'> & Pick<DeskTiers, 'showrunnerOnly'>,
+  tiers: Omit<Required<DeskTiers>, 'showrunnerOnly' | 'lockedEntities'> & Pick<DeskTiers, 'showrunnerOnly' | 'lockedEntities'>,
   budgets: { showrunner: number; stage: number }
 ): { lod0: string[]; lod1: string[] } {
+  const locked = new Set(tiers.lockedEntities ?? []);
   const loaded = loadEntities(repoDir).entities;
   const ctx = { repoDir, entities: loaded, debtMap: loadDebts(repoDir).debtMap };
   const cost = (target: string) => {
@@ -1007,7 +1020,7 @@ export function writeSeededDesks(
   const linksOf = (desk: string) => [...desk.matchAll(/\[\[([^\]]+)\]\]/g)].map((m) => m[1]!);
 
   const stageCost = (slug: string, full: boolean) =>
-    linksOf(renderDesks(repoDir, { lod0: full ? [slug] : [], lod1: full ? [] : [slug] }).stage)
+    linksOf(renderDesks(repoDir, { lod0: full ? [slug] : [], lod1: full ? [] : [slug], lockedEntities: locked }).stage)
       .filter((target) => target.startsWith(`entities/${slug}.md`))
       .reduce((sum, target) => sum + cost(target), 0);
   const leftOff = (slug: string) => console.warn(`[Genesis] ${slug} does not fit desk_stage.md (${budgets.stage} tok); left off stage.`);
@@ -1016,6 +1029,7 @@ export function writeSeededDesks(
   const placed: string[] = [];
   const full = new Set<string>();
   const place = (slug: string) => {
+    if (locked.has(slug)) return;
     const tokens = stageCost(slug, false);
     // The opening scene always keeps at least one entity, however large.
     if (used + tokens > budgets.stage && placed.length > 0) return leftOff(slug);
@@ -1027,10 +1041,12 @@ export function writeSeededDesks(
     used += upgradeCost(slug);
     full.add(slug);
   };
-  tiers.lod0.forEach(place);
+  const stageLod0 = tiers.lod0.filter((s) => !locked.has(s));
+  const stageLod1 = tiers.lod1.filter((s) => !locked.has(s));
+  stageLod0.forEach(place);
   for (const slug of placed) if (used + upgradeCost(slug) <= budgets.stage) upgrade(slug);
   // Someone in the opening scene needs current state: make room for the first, or overrun for it.
-  const first = tiers.lod0[0];
+  const first = stageLod0[0];
   if (first && full.size === 0) {
     while (placed.length > 1 && stageCost(first, true) <= budgets.stage && used + upgradeCost(first) > budgets.stage) {
       const out = placed.pop()!;
@@ -1039,7 +1055,7 @@ export function writeSeededDesks(
     }
     upgrade(first);
   }
-  tiers.lod1.forEach(place);
+  stageLod1.forEach(place);
   const lod0 = placed.filter((slug) => full.has(slug));
   const lod1 = placed.filter((slug) => !full.has(slug));
 
@@ -1075,7 +1091,7 @@ export function writeSeededDesks(
   }).join('\n');
 
   writeTextNormalized(path.join(repoDir, 'desk_showrunner.md'), showrunner);
-  writeTextNormalized(path.join(repoDir, 'desk_stage.md'), renderDesks(repoDir, { lod0, lod1 }).stage);
+  writeTextNormalized(path.join(repoDir, 'desk_stage.md'), renderDesks(repoDir, { lod0, lod1, lockedEntities: locked }).stage);
   return { lod0, lod1 };
 }
 
@@ -1088,7 +1104,8 @@ export async function seedDesks(
   repoDir: string,
   compiled: string[] = [],
   /** Awaited before the desks are written: they link the debts a parallel call produces. */
-  ready?: Promise<unknown>
+  ready?: Promise<unknown>,
+  lockedEntities?: string[]
 ): Promise<SeededDesks> {
   const entities = [...loadEntities(repoDir).entities.values()].filter((e) => !e.isRedirect);
   const slugs = entities.map((e) => e.slug);
@@ -1141,7 +1158,7 @@ export async function seedDesks(
   }
   await ready;
   const budgets = ctx.deskBudgets ?? { showrunner: DESK_BUDGETS['desk_showrunner.md'], stage: DESK_BUDGETS['desk_stage.md'] };
-  const fitted = writeSeededDesks(repoDir, { lod0, lod1, showrunnerArchives, showrunnerOnly }, budgets);
+  const fitted = writeSeededDesks(repoDir, { lod0, lod1, showrunnerArchives, showrunnerOnly, lockedEntities }, budgets);
   // Omitted slugs count as index-only, so Slot 0 never sees them early.
   return { ...fitted, offStage: slugs.filter((s) => !fitted.lod0.includes(s) && !fitted.lod1.includes(s)) };
 }
@@ -1178,4 +1195,14 @@ export function renderGenesisUnit(authorIntent: string): string {
   const frontmatter = YAML.stringify({ strand: 'main', meaning: 'Story opens.' }, { lineWidth: 0 }).trimEnd();
   const premise = extractCorePremise(authorIntent);
   return `---\n${frontmatter}\n---\n${premise ? `${premise}\n` : ''}`;
+}
+
+export function stripTierBForVault(markdown: string): string {
+  return markdown
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => !line.includes('<!-- tier:B -->'))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }

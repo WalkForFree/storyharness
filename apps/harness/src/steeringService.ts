@@ -46,6 +46,7 @@ export class SteeringService {
     Object.assign(entry, { type: 'DEFERRED', status: 'DEFERRED', summary: input.summary, earliest_unit: input.earliestUnit, ...(input.rule ? { rule: input.rule } : {}) });
     writeTextNormalized(file, YAML.stringify(Array.isArray(raw) ? debts : { ...(raw ?? {}), debts }));
     this.options.slot1.appendSteering(`[Reader Deferral] ${input.summary}; earliest unit ${input.earliestUnit}${input.rule ? `; rule: ${input.rule}` : ''}`);
+    this.options.slot1.addVaultGuardrail(input.summary);
     if (fs.existsSync(path.join(repoDir, 'macro_compass.md'))) await this.options.slot1.evolveMacroplot(`[Reader Deferral] ${input.summary}`, undefined);
     const staged = listMarkdownFiles(path.join(repoDir, 'staged'))[0];
     if (staged) {
@@ -70,6 +71,7 @@ export class SteeringService {
     if (fs.existsSync(stagedDir)) for (const f of listMarkdownFiles(stagedDir)) fs.rmSync(path.join(stagedDir, f), { force: true });
     rollbackToUnit(repoDir, input.targetUnitTag);
     this.options.slot1.truncateToCheckpoint(input.targetUnitTag);
+    this.options.slot1.clearActiveChapterCard();
     this.options.slot1.appendSteering(`[Reader Hard Pivot: ${input.pivotInstruction}]`);
     this.options.cycleA?.resetState();
     this.options.cycleB?.resetState();

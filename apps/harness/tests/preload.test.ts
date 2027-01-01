@@ -6,7 +6,7 @@ import { LlamaClient, SlotScheduler } from '@story-harness/llm';
 import { countTokens, initStoryRepo, lintRepo, loadDebts, readTextNormalized, writeTextNormalized } from '@story-harness/repo';
 import { Slot2AgentRunner } from '@story-harness/llm';
 import { CycleAEngine, SessionZeroService, Slot0Writer, Slot1Session, Slot2Service } from '../src/index.ts';
-import { derivePreloadBudget, fetchSlotCtx } from '../src/preloadBudget.ts';
+import { createPreload, derivePreloadBudget, fetchSlotCtx } from '../src/preloadBudget.ts';
 import { routeAll, startMockCycleServer, type MockCycleServer } from './mockCycleServer.ts';
 
 const mock: MockCycleServer = startMockCycleServer();
@@ -285,4 +285,13 @@ it('Cycle A sends one beat and world constraints, then advances the queue', asyn
   expect(user).not.toContain('SECOND_BEAT');
   await engine.advanceUnit();
   expect(engine.getActiveBeatQueue()!.beats.map((b) => b.beat_id)).toEqual(['b2']);
+});
+
+it('supports explicit reserveTokens without 0.7x double-discounting and reports remaining()', () => {
+  const budget = derivePreloadBudget(12_288, 'word '.repeat(2_400), { reserveTokens: 2048, tokenizerMargin: 0.9 });
+  expect(budget).toBeGreaterThan(6_000);
+
+  const preload = createPreload(100);
+  preload.require('a'.repeat(160));
+  expect(preload.remaining()).toBe(100 - preload.usedTokens());
 });

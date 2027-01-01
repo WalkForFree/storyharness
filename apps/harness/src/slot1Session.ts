@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import { z } from 'zod';
-import type { NarrativeProfile } from '@story-harness/shared';
+import {
+  ChapterCardSchema,
+  SlimAuditResultSchema,
+  type ChapterCard,
+  type DailiesNote,
+  type NarrativeProfile,
+} from '@story-harness/shared';
 import {
   LlamaClient,
   SlotScheduler,
@@ -25,7 +31,7 @@ import {
 } from '@story-harness/repo';
 import { cleanAuthorIntent, isValidAuthorIntent, preserveIntentSections } from './authorIntent.ts';
 import { createPreload, derivePreloadBudget, fetchSlotCtx } from './preloadBudget.ts';
-import { GENESIS_UNIT_ID, trimSummaryAtBoundary } from './genesisSeeding.ts';
+import { GENESIS_UNIT_ID, stripTierBForVault, trimSummaryAtBoundary } from './genesisSeeding.ts';
 import type { BudgetSource } from './budgets.ts';
 import { loadPrompt } from './prompts.ts';
 import { formatArchiveListing, isUnsupportedSlotErase, type Slot2Service } from './slot2Service.ts';
@@ -38,8 +44,15 @@ export const BeatSchema = z.object({
   chapter_title: z.string().trim().min(1).optional(),
   summary: z.string().min(1),
   canon_locks: z.array(z.string()).optional(),
+  cast_focus: z.object({
+    present: z.array(z.string()).default([]),
+    absent: z.array(z.string()).default([]),
+  }).optional(),
+  pacing_weight: z.enum(['breathe', 'tighten', 'snap', 'aftermath']).optional(),
+  horizon_tweak: z.string().nullable().optional(),
 });
 export type Beat = z.infer<typeof BeatSchema>;
+export type ArcBeat = Beat;
 
 export function createBeatQueueSchema(maxBeats = 3) {
   const safeMax = Math.max(1, Math.min(12, Math.floor(maxBeats)));
@@ -67,6 +80,13 @@ export const AuditVerdictSchema = z.object({
   patches: z.array(AuditPatchSchema).default([]),
   completed_beats: z.array(z.string()).default([]),
   hooks_kept: z.array(z.string()).default([]),
+  delta_summary: z.string().optional(),
+  continuity_diverged: z.boolean().optional(),
+  scene_job_delivered: z.boolean().optional(),
+  vault_leaks: z.array(z.string()).optional(),
+  absent_cast_violations: z.array(z.string()).optional(),
+  lock_violations: z.array(z.string()).optional(),
+  act_break_ready: z.boolean().optional(),
 });
 export type AuditVerdict = z.infer<typeof AuditVerdictSchema>;
 const DEFAULT_BUDGET_MESSAGE = '\n\nI have enough to act now.\n';
@@ -133,6 +153,84 @@ const AUDIT_RESPONSE_FORMAT = {
     },
   },
 };
+
+const SLIM_AUDIT_RESPONSE_FORMAT = {
+  type: 'json_schema',
+  json_schema: {
+    name: 'slim_unit_audit_verdict',
+    strict: true,
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        verdict: { type: 'string', enum: ['CLEAN', 'PATCH_REQUIRED'] },
+        lock_violations: { type: 'array', items: { type: 'string' } },
+        vault_leaks: { type: 'array', items: { type: 'string' } },
+        absent_cast_violations: { type: 'array', items: { type: 'string' } },
+        scene_job_delivered: { type: 'boolean' },
+        continuity_diverged: { type: 'boolean' },
+        delta_summary: { type: 'string' },
+        hooks_spotted: { type: 'array', items: { type: 'string' } },
+        patches: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              find: { type: 'string' },
+              replace: { type: 'string' },
+            },
+            required: ['find', 'replace'],
+          },
+        },
+        act_break_ready: { type: 'boolean' },
+        delivered_beat_ids: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['verdict', 'delta_summary', 'patches', 'delivered_beat_ids', 'hooks_spotted'],
+    },
+  },
+};
+
+function checkHorizonLeaks(card: ChapterCard, lockedEntities: ReadonlySet<string>): string[] {
+  const leaks: string[] = [];
+  const surface = JSON.stringify({
+    horizon: card.horizon,
+    upcoming_beats: card.upcoming_beats.map((b) => ({
+      scene_job: b.scene_job,
+      horizon_tweak: b.horizon_tweak,
+      anchors: b.anchors,
+    })),
+  });
+  for (const slug of lockedEntities) {
+    if (new RegExp(`\\b${slug.replace(/_/g, '[\\s_]')}\\b`, 'i').test(surface)) {
+      leaks.push(`Locked entity "${slug}" mentioned in Slot 0 direction`);
+    }
+  }
+  const surfaceLower = surface.toLowerCase();
+  for (const guardrail of card.vault_guardrails) {
+    const g = guardrail.trim();
+    if (g.length >= 12 && surfaceLower.includes(g.toLowerCase())) {
+      leaks.push(`Vault guardrail leaked verbatim: "${g}"`);
+    }
+  }
+  return leaks;
+}
+
+function chapterCardToBeatQueue(card: ChapterCard, maxBeats: number): BeatQueue {
+  return {
+    ordering: 'linear',
+    canon_locks: [],
+    beats: card.upcoming_beats.slice(0, maxBeats).map((b, idx) => ({
+      beat_id: b.beat_id,
+      summary: b.scene_job,
+      canon_locks: b.anchors,
+      ...(idx === 0 && card.chapter_title ? { chapter_title: card.chapter_title } : {}),
+      cast_focus: b.cast_focus,
+      pacing_weight: b.pacing_weight,
+      horizon_tweak: b.horizon_tweak,
+    })),
+  };
+}
 
 function sortUnitFilesByNumber(files: string[]): string[] {
   return [...files].sort((a, b) => {
@@ -260,6 +358,9 @@ interface Slot1Checkpoint {
   messageLength: number;
   authorIntent: string;
   pendingNotes?: string[];
+  activeChapterCard?: ChapterCard | null;
+  lockedEntities?: string[];
+  recentDailies?: DailiesNote[];
 }
 
 /**
@@ -295,6 +396,9 @@ export class Slot1Session {
   private readonly budgetMessage: string;
   /** Harness notes awaiting the next user turn, so messages[] keeps alternating roles. */
   private pendingNotes: string[];
+  private activeChapterCard: ChapterCard | null = null;
+  private lockedEntities = new Set<string>();
+  private recentDailies: DailiesNote[] = [];
   private readonly checkpoints = new Map<string, Slot1Checkpoint>();
   private readonly backgroundEvolutions = new Set<Promise<string>>();
 
@@ -310,11 +414,60 @@ export class Slot1Session {
     this.nonToolBudgetTokens = options.nonToolBudgetTokens ?? 0;
     this.budgetMessage = options.budgetMessage ?? DEFAULT_BUDGET_MESSAGE;
     this.pendingNotes = this.loadPendingNotes();
+    this.loadRuntimeExtras();
     this.messages = this.loadMessages() ?? this.buildInitialMessages();
     if (runGit(options.repoDir, ['rev-parse', '--verify', 'refs/tags/unit_00']).exitCode === 0 && !this.loadCheckpoint('unit_00')) {
       this.checkpoint('unit_00');
     }
     this.persistMessages();
+  }
+
+  getActiveChapterCard(): ChapterCard | null {
+    return this.activeChapterCard;
+  }
+
+  getLockedEntities(): Set<string> {
+    return new Set(this.lockedEntities);
+  }
+
+  setLockedEntities(slugs: string[]): void {
+    this.lockedEntities = new Set(slugs.map((s) => s.trim()).filter(Boolean));
+    this.persistMessages();
+  }
+
+  unlockEntities(slugs: string[]): void {
+    let changed = false;
+    for (const raw of slugs) {
+      const slug = raw.trim();
+      if (this.lockedEntities.delete(slug)) changed = true;
+    }
+    if (changed) this.persistMessages();
+  }
+
+  recordDailies(note: DailiesNote): void {
+    this.recentDailies = [...this.recentDailies.slice(-4), note];
+    this.persistMessages();
+  }
+
+  getRecentDailies(): readonly DailiesNote[] {
+    return this.recentDailies;
+  }
+
+  clearActiveChapterCard(): void {
+    this.activeChapterCard = null;
+    this.persistMessages();
+  }
+
+  addVaultGuardrail(note: string): void {
+    const trimmed = note.trim();
+    if (!trimmed || !this.activeChapterCard) return;
+    if (!this.activeChapterCard.vault_guardrails.includes(trimmed)) {
+      this.activeChapterCard = {
+        ...this.activeChapterCard,
+        vault_guardrails: [...this.activeChapterCard.vault_guardrails, trimmed],
+      };
+      this.persistMessages();
+    }
   }
 
   /**
@@ -339,9 +492,10 @@ export class Slot1Session {
       });
       const desk = showrunner.items
         .map((item) => {
-          if (item.resolvedPointer === '(note)') return item.content;
+          const content = stripTierBForVault(item.content);
+          if (item.resolvedPointer === '(note)') return content;
           const header = `### ${item.resolvedPointer}${item.sticky ? ` | sticky: ${item.sticky}` : ''}`;
-          return item.content ? `${header}\n${item.content}` : header;
+          return content ? `${header}\n${content}` : header;
         });
       if (showrunner.omitted.length > 0) {
         desk.push([OMITTED_HEADING, ...showrunner.omitted.map((item) => `- ${item.resolvedPointer}`)].join('\n'));
@@ -431,6 +585,9 @@ export class Slot1Session {
       messageLength: this.messages.length,
       authorIntent: authorIntentSnapshot,
       pendingNotes: [...this.pendingNotes],
+      activeChapterCard: this.activeChapterCard ? structuredClone(this.activeChapterCard) : null,
+      lockedEntities: [...this.lockedEntities],
+      recentDailies: structuredClone(this.recentDailies),
     });
     this.persistCheckpoints();
   }
@@ -440,6 +597,9 @@ export class Slot1Session {
     if (!checkpoint) throw new Error(`No Slot 1 checkpoint exists for ${unitTag}.`);
     this.messages = structuredClone(checkpoint.messages);
     this.pendingNotes = [...(checkpoint.pendingNotes ?? [])];
+    this.activeChapterCard = checkpoint.activeChapterCard ? structuredClone(checkpoint.activeChapterCard) : null;
+    if (checkpoint.lockedEntities) this.lockedEntities = new Set(checkpoint.lockedEntities);
+    if (checkpoint.recentDailies) this.recentDailies = structuredClone(checkpoint.recentDailies);
     const targetNumber = Number(unitTag.match(/\d+/)?.[0] ?? Number.MAX_SAFE_INTEGER);
     for (const key of this.checkpoints.keys()) {
       const keyNumber = Number(key.match(/\d+/)?.[0] ?? Number.MAX_SAFE_INTEGER);
@@ -483,12 +643,46 @@ export class Slot1Session {
     return undefined;
   }
 
+  private loadRuntimeExtras(): void {
+    const file = this.checkpointFile();
+    if (!file || !fs.existsSync(file)) return;
+    try {
+      const data = JSON.parse(readTextNormalized(file)) as {
+        activeChapterCard?: ChapterCard | null;
+        lockedEntities?: string[];
+        recentDailies?: DailiesNote[];
+        ignition?: { locked_entities?: string[] };
+      };
+      if (data.activeChapterCard) {
+        const parsed = ChapterCardSchema.safeParse(data.activeChapterCard);
+        if (parsed.success) this.activeChapterCard = parsed.data;
+      }
+      const locked = Array.isArray(data.lockedEntities)
+        ? data.lockedEntities
+        : Array.isArray(data.ignition?.locked_entities)
+          ? data.ignition.locked_entities
+          : [];
+      this.lockedEntities = new Set(locked.filter((s): s is string => typeof s === 'string'));
+      if (Array.isArray(data.recentDailies)) {
+        this.recentDailies = data.recentDailies;
+      }
+    } catch { /* ignore corrupt runtime extras */ }
+  }
+
   private persistMessages(): void {
     const file = this.checkpointFile(); if (!file || !this.ownsRepo()) return;
     fs.mkdirSync(path.dirname(file), { recursive: true });
     let state: Record<string, unknown> = {};
     try { if (fs.existsSync(file)) state = JSON.parse(readTextNormalized(file)) as Record<string, unknown>; } catch { /* replace corrupt runtime state */ }
-    writeTextNormalized(file, JSON.stringify({ ...state, repoId: this.repoId, slot1Messages: this.messages, slot1PendingNotes: this.pendingNotes }, null, 2) + '\n');
+    writeTextNormalized(file, JSON.stringify({
+      ...state,
+      repoId: this.repoId,
+      slot1Messages: this.messages,
+      slot1PendingNotes: this.pendingNotes,
+      activeChapterCard: this.activeChapterCard,
+      lockedEntities: [...this.lockedEntities],
+      recentDailies: this.recentDailies,
+    }, null, 2) + '\n');
   }
 
   private loadPendingNotes(): string[] {
@@ -741,6 +935,16 @@ async draftArcBeats(
     if (deskDelta && deskDelta.trim().length > 0) {
       promptParts.push('', '### Latest Archive Desk Delta', deskDelta.trim());
     }
+    if (this.recentDailies.length > 0) {
+      promptParts.push(
+        '',
+        '### Recent Dailies',
+        this.recentDailies
+          .slice(-3)
+          .map((d) => `- [${d.unit_id}] ${d.delta}${d.pushback ? ` (pushback: ${d.pushback})` : ''}`)
+          .join('\n')
+      );
+    }
     if (direction && direction.trim().length > 0) {
       promptParts.push('', '### Author/Reader Direction', direction.trim());
     }
@@ -856,15 +1060,14 @@ async draftArcBeats(
       }
 
       try {
-        const parsed = parseBeatQueue(responseContent, maxBeats);
-        this.pushMessage({ role: 'assistant', content: responseContent });
+        const parsed = await this.parseOrPromoteDraft(responseContent, maxBeats, signal);
         return { queue: parsed, timings: lastTimings, consultCount };
       } catch {
         // Some model responses need a tool-free constrained formatting pass.
       }
 
       this.pushMessage({ role: 'assistant', content: responseContent });
-      this.appendMeteredUser('Now return the final Beat Queue as JSON matching the requested schema. Do not call tools.');
+      this.appendMeteredUser('Now return the final Chapter Card or Beat Queue as JSON matching the requested schema. Do not call tools.');
       const finalRes = await this.options.scheduler.run(
         { role: 'showrunner', priority: 'HIGH', signal },
         (slotSignal, physicalSlotId) =>
@@ -890,12 +1093,81 @@ async draftArcBeats(
       const hasActBreak = finalRes.content.includes('[[ACT_BREAK_READY]]');
       const cleanContent = finalRes.content.replace(/\s*\[\[ACT_BREAK_READY\]\]\s*/g, '\n').trim();
       if (hasActBreak && this.contextPercent() >= 65) this.pendingActBreak = true;
-      const parsed = parseBeatQueue(cleanContent, maxBeats);
-      this.pushMessage({ role: 'assistant', content: cleanContent });
+      const parsed = await this.parseOrPromoteDraft(cleanContent, maxBeats, signal);
       return { queue: parsed, timings: lastTimings, consultCount };
     }
 
     throw new Error('Slot1Session.draftArcBeats exceeded maximum consult_assistant rounds.');
+  }
+
+  private async parseOrPromoteDraft(rawContent: string, maxBeats: number, signal?: AbortSignal): Promise<BeatQueue> {
+    const rawJson = extractJsonPayload(rawContent);
+    const cardParsed = ChapterCardSchema.safeParse(rawJson);
+    if (!cardParsed.success) {
+      const queue = parseBeatQueue(rawContent, maxBeats);
+      this.pushMessage({ role: 'assistant', content: rawContent });
+      return queue;
+    }
+
+    let card = cardParsed.data;
+    this.pushMessage({ role: 'assistant', content: rawContent });
+
+    if (card.chapter_unlocks.length > 0) {
+      this.unlockEntities(card.chapter_unlocks);
+    }
+
+    if (card.lookup_needed && card.lookup_needed.length > 0) {
+      try {
+        const lookup = await this.options.slot2Service.consultAssistant(this.options.repoDir, {
+          request: card.lookup_needed.join(', '),
+          need: 'Chapter Card lookup_needed',
+          priority: 'HIGH',
+          signal,
+        });
+        this.bufferNote(`[Chapter Lookup: ${lookup.brief}]`);
+      } catch {
+        // Non-fatal: continue with available context.
+      }
+    }
+
+    const leaks = checkHorizonLeaks(card, this.lockedEntities);
+    if (leaks.length > 0) {
+      this.appendMeteredUser(
+        [
+          'Pre-flight leak check failed. Rewrite the Chapter Card JSON translating locked entities or vault guardrails into playable present-tense direction without naming them:',
+          ...leaks.map((l) => `- ${l}`),
+        ].join('\n')
+      );
+      const rewriteRes = await this.options.scheduler.run(
+        { role: 'showrunner', priority: 'HIGH', signal },
+        (slotSignal, physicalSlotId) =>
+          this.options.client.chatCompletions({
+            id_slot: physicalSlotId,
+            cache_prompt: true,
+            temperature: this.options.temperature ?? 0.4,
+            reasoning_budget_tokens: this.toolBudgetTokens,
+            ...(this.toolBudgetTokens > 0 ? { reasoning_budget_message: this.budgetMessage } : {}),
+            tools: [CONSULT_ASSISTANT_TOOL],
+            messages: this.messages,
+            signal: slotSignal,
+            traceMeta: {
+              storyId: path.basename(this.options.repoDir),
+              phase: 'slot1_draft_beats_rewrite',
+            },
+          })
+      );
+      this.recordTimings(rewriteRes.timings);
+      const cleanRewrite = rewriteRes.content.replace(/\s*\[\[ACT_BREAK_READY\]\]\s*/g, '\n').trim();
+      const reparsed = ChapterCardSchema.safeParse(extractJsonPayload(cleanRewrite));
+      if (reparsed.success) {
+        card = reparsed.data;
+        this.pushMessage({ role: 'assistant', content: cleanRewrite });
+      }
+    }
+
+    this.activeChapterCard = card;
+    this.persistMessages();
+    return chapterCardToBeatQueue(card, maxBeats);
   }
 
   /**
@@ -909,9 +1181,13 @@ async draftArcBeats(
     rules?: AuditRules
   ): Promise<string> {
     const { repoDir } = this.options;
+    const card = this.activeChapterCard;
     const task = [
       '### Active Beats',
       JSON.stringify(activeBeats, null, 2),
+      ...(card && card.vault_guardrails.length > 0
+        ? ['', '### Vault Guardrails (must not leak)', ...card.vault_guardrails.map((g) => `- ${g}`)]
+        : []),
       ...(rules?.world_constraints !== undefined
         ? ['', '### World Constraints', JSON.stringify(rules.world_constraints, null, 2)]
         : []),
@@ -934,15 +1210,17 @@ async draftArcBeats(
     if (stage.expandedText.trim()) {
       canon.add(`### Stage Desk\n${stage.expandedText.trim()}`, 'Omitted: Stage Desk (exceeds token budget).');
     }
-    const intentPath = path.join(repoDir, 'author_intent.md');
-    if (fs.existsSync(intentPath)) {
-      canon.add(`### Author Intent\n${readTextNormalized(intentPath).trim()}`, 'Omitted: author_intent.md (exceeds token budget).');
-    }
-    const staged = new Set(stage.items.map((item) => item.resolvedPointer));
-    for (const item of expandDesk(repoDir, 'desk_showrunner.md', this.deskShowrunnerBudget).items) {
-      if (item.pointer !== '(note)' && staged.has(item.resolvedPointer)) continue;
-      const label = item.pointer === '(note)' ? 'note' : item.resolvedPointer;
-      canon.add(`### Showrunner Canon ${label}\n${item.content}`, `Omitted: ${label} (exceeds token budget).`);
+    if (!card) {
+      const intentPath = path.join(repoDir, 'author_intent.md');
+      if (fs.existsSync(intentPath)) {
+        canon.add(`### Author Intent\n${readTextNormalized(intentPath).trim()}`, 'Omitted: author_intent.md (exceeds token budget).');
+      }
+      const staged = new Set(stage.items.map((item) => item.resolvedPointer));
+      for (const item of expandDesk(repoDir, 'desk_showrunner.md', this.deskShowrunnerBudget).items) {
+        if (item.pointer !== '(note)' && staged.has(item.resolvedPointer)) continue;
+        const label = item.pointer === '(note)' ? 'note' : item.resolvedPointer;
+        canon.add(`### Showrunner Canon ${label}\n${item.content}`, `Omitted: ${label} (exceeds token budget).`);
+      }
     }
 
     return [canon.text(), task].filter(Boolean).join('\n\n');
@@ -972,7 +1250,7 @@ async draftArcBeats(
           cache_prompt: true,
           temperature: 0.1,
           ...this.nonToolReasoning(process.env.SLOT1_AUDIT_REASONING_BUDGET_TOKENS ?? process.env.SLOT1_AUDIT_REASONING_BUDGET),
-          response_format: AUDIT_RESPONSE_FORMAT,
+          response_format: this.activeChapterCard ? SLIM_AUDIT_RESPONSE_FORMAT : AUDIT_RESPONSE_FORMAT,
           messages: auditMessages,
           signal: slotSignal,
           traceMeta: {
@@ -983,7 +1261,34 @@ async draftArcBeats(
         })
     );
 
-    const verdict = AuditVerdictSchema.parse(extractJsonPayload(res.content));
+    const rawJson = extractJsonPayload(res.content);
+    const slimParsed = SlimAuditResultSchema.safeParse(rawJson);
+    let verdict: AuditVerdict;
+    if (slimParsed.success) {
+      const slim = slimParsed.data;
+      if (slim.act_break_ready && this.contextPercent() >= 65) {
+        this.pendingActBreak = true;
+      }
+      verdict = {
+        verdict: slim.verdict,
+        patches: slim.patches.map((p) => ({
+          old_text: p.find,
+          new_text: p.replace,
+          reason: slim.lock_violations[0] ?? slim.vault_leaks[0] ?? slim.absent_cast_violations[0] ?? 'Audit patch',
+        })),
+        completed_beats: slim.delivered_beat_ids,
+        hooks_kept: slim.hooks_spotted,
+        delta_summary: slim.delta_summary,
+        continuity_diverged: slim.continuity_diverged,
+        scene_job_delivered: slim.scene_job_delivered,
+        vault_leaks: slim.vault_leaks,
+        absent_cast_violations: slim.absent_cast_violations,
+        lock_violations: slim.lock_violations,
+        act_break_ready: slim.act_break_ready,
+      };
+    } else {
+      verdict = AuditVerdictSchema.parse(rawJson);
+    }
 
     // Buffer only the concise approval summary; the raw audit prompt and diffs stay ephemeral.
     const delivered =

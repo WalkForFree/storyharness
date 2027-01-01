@@ -18,6 +18,7 @@ export function isValidAuthorIntent(content: string): boolean {
 }
 
 const BOUNDARY_TITLE = /^\s*(?:#{1,6}\s*)?(?:\d+[.)]\s*)?(?:\*\*)?\s*non-negotiable canon boundaries\b/i;
+const STYLE_TITLE = /^##\s+Style Directives\b/i;
 const T0_TITLE = /^##\s+T0\b/i;
 const CRAFT_TITLE = /^##\s+Craft Constraints \(from archive\)/i;
 
@@ -57,6 +58,12 @@ export function preserveIntentSections(previous: string, next: string): string {
     const range = sectionRange(lines, BOUNDARY_TITLE);
     if (range) lines.splice(range[0], range[1] - range[0], ...boundaries, '');
     else lines.push('', ...boundaries);
+  }
+  const style = take(STYLE_TITLE);
+  if (style) {
+    const range = sectionRange(lines, STYLE_TITLE);
+    if (range) lines.splice(range[0], range[1] - range[0], ...style, '');
+    else lines.push('', ...style);
   }
   const craft = take(CRAFT_TITLE);
   if (craft) {

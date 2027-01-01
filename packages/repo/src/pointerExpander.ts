@@ -259,6 +259,36 @@ export function diffDeskItems<T extends DeskItemSnapshot>(before: readonly DeskI
   return { added, removed, updated };
 }
 
+const CITE_TAG_RE = /<!--\s*([^>\s]+:L\d+-L\d+)\s*-->/;
+
+function dedupeCitedBullets(content: string, seenCitations: Set<string>): string {
+  const lines = content.split('\n');
+  const out: string[] = [];
+  let skipping = false;
+
+  for (const line of lines) {
+    if (/^[-*]\s+/.test(line)) {
+      const match = line.match(CITE_TAG_RE);
+      if (match) {
+        const cite = match[1]!;
+        if (seenCitations.has(cite)) {
+          skipping = true;
+          continue;
+        }
+        seenCitations.add(cite);
+      }
+      skipping = false;
+      out.push(line);
+      continue;
+    }
+    if (skipping && /^\s+/.test(line)) continue;
+    skipping = false;
+    out.push(line);
+  }
+
+  return out.join('\n').trim();
+}
+
 export function expandDesk(
   repoDir: string,
   deskFile: DeskName | string,
@@ -296,6 +326,33 @@ export function expandDesk(
 
   let items: ExpandedDeskItem[] = [];
   let expandedBlocks: string[] = [];
+  const seen = new Set<string>();
+  const seenCitations = new Set<string>();
+  const coveredWholeFiles = new Set<string>();
+  const coveredFragments = new Map<string, Set<string>>();
+  const itemKeys: Array<{ fileKey: string; fragKey: string } | null> = [];
+
+  const isCovered = (fileKey: string, fragKey: string): boolean => {
+    if (coveredWholeFiles.has(fileKey)) return true;
+    const frags = coveredFragments.get(fileKey);
+    if (!frags || !fragKey) return false;
+    if (frags.has(fragKey)) return true;
+    const slash = fragKey.indexOf('/');
+    return slash > 0 && frags.has(fragKey.slice(0, slash));
+  };
+
+  const markCovered = (fileKey: string, fragKey: string): void => {
+    if (!fragKey) {
+      coveredWholeFiles.add(fileKey);
+      return;
+    }
+    let frags = coveredFragments.get(fileKey);
+    if (!frags) {
+      frags = new Set<string>();
+      coveredFragments.set(fileKey, frags);
+    }
+    frags.add(fragKey);
+  };
 
   for (let i = 0; i < lines.length; i++) {
     const lineNum = i + 1;
@@ -316,6 +373,7 @@ export function expandDesk(
           content: trimmed,
           tokens: countTokens(trimmed),
         });
+        itemKeys.push(null);
       }
       continue;
     }
@@ -332,10 +390,33 @@ export function expandDesk(
 
     if (options.exclude?.(`[[${resolved.resolvedPointer}]]`)) continue;
 
+    const key = resolved.resolvedPointer.toLowerCase();
+    const hashIdx = resolved.resolvedPointer.indexOf('#');
+    const fileKey = (hashIdx >= 0 ? resolved.resolvedPointer.slice(0, hashIdx) : resolved.resolvedPointer).toLowerCase();
+    const fragKey = (hashIdx >= 0 ? resolved.resolvedPointer.slice(hashIdx + 1) : '').toLowerCase();
+    if (seen.has(key) || isCovered(fileKey, fragKey)) continue;
+    seen.add(key);
+
+    // If a broader pointer arrives after narrower fragments of the same file, replace the fragments cleanly.
+    const supersedes = (existing: { fileKey: string; fragKey: string } | null): boolean => {
+      if (!existing || existing.fileKey !== fileKey) return false;
+      if (!fragKey) return existing.fragKey !== '';
+      return !fragKey.includes('/') && existing.fragKey.startsWith(`${fragKey}/`);
+    };
+    for (let j = itemKeys.length - 1; j >= 0; j--) {
+      if (supersedes(itemKeys[j]!)) {
+        items.splice(j, 1);
+        expandedBlocks.splice(j, 1);
+        itemKeys.splice(j, 1);
+      }
+    }
+
     const header = sticky
       ? `### [[${resolved.resolvedPointer}]] | sticky: ${sticky}`
       : `### [[${resolved.resolvedPointer}]]`;
-    const block = resolved.content.length > 0 ? `${header}\n${resolved.content}` : header;
+    const dedupedContent = dedupeCitedBullets(resolved.content, seenCitations);
+    if (fragKey && !dedupedContent.trim()) continue;
+    const block = dedupedContent.length > 0 ? `${header}\n${dedupedContent}` : header;
     const itemTokens = countTokens(block);
 
     expandedBlocks.push(block);
@@ -344,9 +425,11 @@ export function expandDesk(
       pointer: `[[${pointerTarget}]]`,
       resolvedPointer: `[[${resolved.resolvedPointer}]]`,
       sticky,
-      content: resolved.content,
+      content: dedupedContent,
       tokens: itemTokens,
     });
+    itemKeys.push({ fileKey, fragKey });
+    markCovered(fileKey, fragKey);
   }
 
   let expandedText = expandedBlocks.join('\n\n');

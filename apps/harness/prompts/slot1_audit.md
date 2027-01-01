@@ -7,8 +7,14 @@ Perform a single-pass mechanical and continuity audit on the generated narrative
 
 ## Required JSON Output
 Return strictly valid JSON matching:
-- `verdict`: `"CLEAN"` or `"PATCH_REQUIRED"`
-- `patches`: array of `{ "old_text": string, "new_text": string, "reason": string }` (empty if `"CLEAN"`; keep patches minimal and surgical)
-- `completed_beats`: array of beat IDs from Active Beats that were delivered in this unit
-- If the prose implicitly covers a beat—or if a `PATCH_REQUIRED` edit supplies the missing connection—include that beat in `completed_beats` so it is not repeated in the next unit.
-- `hooks_kept`: array of concise Story Hook notes (new macro divergences, unresolved questions, or character lies worth tracking)
+- `verdict`: `"CLEAN"` or `"PATCH_REQUIRED"` (use `PATCH_REQUIRED` strictly for lock/canon/vault-leak/absent-cast violations—never for style rewrites)
+- `lock_violations`: array of violated canon locks (empty if none)
+- `vault_leaks`: array of leaked secrets, deferred reveals, or `vault_guardrails` breaches (empty if none)
+- `absent_cast_violations`: array of off-scene/absent characters appearing on set (empty if none)
+- `scene_job_delivered`: boolean (`true` if the active beat's `scene_job` was delivered)
+- `continuity_diverged`: boolean (`true` if the scene diverged materially from the planned Chapter Card)
+- `delta_summary`: 1-sentence factual summary of what changed in the scene
+- `hooks_spotted`: array of `0–2` concise persistent/leverage-bearing Story Hooks (empty if none)
+- `patches`: array of `{ "find": string, "replace": string }` (empty if `"CLEAN"`; keep patches minimal and surgical)
+- `act_break_ready`: boolean (`true` only at a natural act break when context is high)
+- `delivered_beat_ids`: array of beat IDs from Active Beats that were delivered in this unit (including implicitly or via a `PATCH_REQUIRED` fix)

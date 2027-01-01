@@ -177,7 +177,7 @@ async function intentRun(nCtx: number, picks: string[]) {
   });
   // No section yields a claim, so entities fall back to author_intent.md.
   mock.genesis.entities = () => entityBlock('mara');
-  await sessionZero.igniteStory(repoDir, { premise: 'A lighthouse mystery.', seedArchive: { sourceName: 'bible', type: 'md' } });
+  await sessionZero.igniteStory(repoDir, { premise: 'A lighthouse mystery.', forceChunked: true, seedArchive: { sourceName: 'bible', type: 'md' } });
   return { intentPrompt, selectorCalls };
 }
 

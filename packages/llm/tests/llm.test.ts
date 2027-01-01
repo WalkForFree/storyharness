@@ -145,7 +145,8 @@ describe('packages/llm', () => {
     expect(chatReq.body?.id_slot).toBe(2);
     expect(chatReq.body?.cache_prompt).toBe(true);
     expect(chatReq.body?.stream).toBe(true);
-    expect(chatReq.body?.reasoning_budget_tokens).toBe(128);
+    expect(chatReq.body?.reasoning_budget).toBe(128);
+    expect(chatReq.body).not.toHaveProperty('reasoning_budget_tokens');
     expect(chatReq.body?.reasoning_budget_message).toBe('\n\nI have enough to act now.\n');
 
     // Test eraseSlot

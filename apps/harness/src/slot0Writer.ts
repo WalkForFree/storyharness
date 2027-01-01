@@ -22,7 +22,7 @@ import {
   type DeskItemSnapshot,
   type ExpandedDeskItem,
 } from '@story-harness/repo';
-import type { NarrativeProfile } from '@story-harness/shared';
+import type { HorizonNote, NarrativeProfile } from '@story-harness/shared';
 import { formatInboundContext } from './inboundFormatter.ts';
 import { loadPrompt } from './prompts.ts';
 import type { Beat } from './slot1Session.ts';
@@ -101,6 +101,9 @@ export interface GenerateUnitInput {
   onToken?: (token: string) => void;
   trailingContext?: string;
   priority?: 'HIGH' | 'NORMAL' | 'LOW';
+  horizon?: HorizonNote | null;
+  castFocus?: { present: string[]; absent: string[] } | null;
+  lockedEntities?: ReadonlySet<string>;
 }
 
 export interface GenerateUnitResult {
@@ -374,7 +377,12 @@ export class Slot0Writer {
     const signature = createHash('sha256')
       .update(JSON.stringify([inbound.profile, readerTaste, this.directorPrompt]))
       .digest('hex');
-    const desk = snapshotItems(expandDesk(input.repoDir, 'desk_stage.md').items);
+    const rawDeskItems = expandDesk(input.repoDir, 'desk_stage.md').items.filter((item) => {
+      if (!input.lockedEntities || input.lockedEntities.size === 0) return true;
+      const m = item.resolvedPointer.match(/\[\[entities\/([^#\]]+)\.md/);
+      return !(m && input.lockedEntities.has(m[1]!));
+    });
+    const desk = snapshotItems(rawDeskItems);
     const deskSnapshot = desk.map(({ pointer, content, tokens, sticky }) => ({ pointer, content, tokens, sticky }));
     const latest = this.latestCommittedUnit(input.repoDir);
 
@@ -394,6 +402,27 @@ export class Slot0Writer {
     if (input.canonLocks && input.canonLocks.length > 0) {
       turnParts.push(
         '### Non-Negotiable Canon Locks\n' + input.canonLocks.map((l) => `- ${l}`).join('\n')
+      );
+    }
+    if (input.horizon) {
+      turnParts.push(
+        [
+          "## Director's Horizon",
+          `- Temperature: ${input.horizon.temperature}`,
+          `- Pacing: ${input.horizon.pacing_weight}`,
+          `- Play As: ${input.horizon.play_as}`,
+          `- Tension Underneath: ${input.horizon.tension_underneath}`,
+          `- Leave Unresolved: ${input.horizon.leave_unresolved}`,
+        ].join('\n')
+      );
+    }
+    if (input.castFocus && (input.castFocus.present.length > 0 || input.castFocus.absent.length > 0)) {
+      turnParts.push(
+        [
+          '## Cast Focus',
+          ...(input.castFocus.present.length > 0 ? [`- On set: ${input.castFocus.present.join(', ')}`] : []),
+          ...(input.castFocus.absent.length > 0 ? [`- Off-scene this beat: ${input.castFocus.absent.join(', ')}`] : []),
+        ].join('\n')
       );
     }
     if (input.trailingContext?.trim()) turnParts.push(input.trailingContext.trim());

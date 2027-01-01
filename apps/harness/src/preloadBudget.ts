@@ -23,11 +23,33 @@ export async function fetchSlotCtx(
  * warn line is below the full slot (at least half the warn line), leaving that room for
  * tool output and reasoning.
  */
-export function derivePreloadBudget(slotCtx: number, fixedText: string, toolLoopWarnRatio?: number): number {
-  const ceiling = toolLoopWarnRatio === undefined
+export interface PreloadBudgetOptions {
+  reserveTokens: number;
+  tokenizerMargin?: number;
+}
+
+/**
+ * Tokens left for preloaded files after the fixed prompt text.
+ * Single-shot callers only reserve output headroom. Tool-loop callers pass the profile's
+ * compaction_warn_ratio: the initial prompt then stops as far below the warn line as the
+ * warn line is below the full slot (at least half the warn line), leaving that room for
+ * tool output and reasoning. Callers passing `{ reserveTokens, tokenizerMargin }` reserve
+ * an explicit token count without double-discounting.
+ */
+export function derivePreloadBudget(
+  slotCtx: number,
+  fixedText: string,
+  toolLoopWarnRatioOrOptions?: number | PreloadBudgetOptions
+): number {
+  const fixedTokens = countTokens(fixedText);
+  if (typeof toolLoopWarnRatioOrOptions === 'object') {
+    const margin = toolLoopWarnRatioOrOptions.tokenizerMargin ?? 0.9;
+    return Math.max(0, Math.floor((slotCtx - toolLoopWarnRatioOrOptions.reserveTokens - fixedTokens) * margin));
+  }
+  const ceiling = toolLoopWarnRatioOrOptions === undefined
     ? slotCtx - Math.min(2048, Math.max(512, Math.floor(slotCtx * 0.15)))
-    : Math.floor(slotCtx * Math.max(toolLoopWarnRatio / 2, 2 * toolLoopWarnRatio - 1));
-  return ceiling - countTokens(fixedText);
+    : Math.floor(slotCtx * Math.max(toolLoopWarnRatioOrOptions / 2, 2 * toolLoopWarnRatioOrOptions - 1));
+  return ceiling - fixedTokens;
 }
 
 /** Matches the compaction_warn_ratio schema default, for callers without a profile. */
@@ -39,6 +61,8 @@ export const DEFAULT_COMPACTION_WARN_RATIO = 0.75;
  */
 export function createPreload(budgetTokens: number) {
   const blocks: string[] = [];
+  const omissions: string[] = [];
+  const usedTokens = (): number => (blocks.length === 0 ? 0 : countTokens(blocks.join('\n\n')));
   return {
     /** For input the task cannot do without; counts against the budget of later blocks. */
     require(block: string): void {
@@ -46,10 +70,14 @@ export function createPreload(budgetTokens: number) {
     },
     add(block: string, omissionNote: string): boolean {
       const fits = countTokens([...blocks, block].join('\n\n')) <= budgetTokens;
+      if (!fits) omissions.push(omissionNote);
       blocks.push(fits ? block : omissionNote);
       return fits;
     },
     text: (): string => blocks.join('\n\n'),
+    omissions: (): string[] => [...omissions],
+    usedTokens,
+    remaining: (): number => Math.max(0, budgetTokens - usedTokens()),
   };
 }
 

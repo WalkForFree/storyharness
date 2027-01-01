@@ -153,6 +153,7 @@ export interface ReconcileAndCurateInput {
   unitId: string;
   unitPath: string;
   unitText: string;
+  presentCast?: string[];
   hookNotes?: string[];
   isMaterialHint?: boolean;
   externalSignals?: Record<string, unknown>;
@@ -636,8 +637,10 @@ export class Slot2Service {
     fixedText: string
   ): Promise<{ text: string; debtsPreloaded: boolean }> {
     const slotCtx = await this.slotCtx(input.signal);
-    const preload = createPreload(derivePreloadBudget(slotCtx, fixedText, this.options.compactionWarnRatio ?? DEFAULT_COMPACTION_WARN_RATIO));
-    const addFile = (rel: string) => {
+    const preload = createPreload(
+      derivePreloadBudget(slotCtx, fixedText, { reserveTokens: 2048, tokenizerMargin: 0.9 })
+    );
+    const addFile = (rel: string): boolean => {
       const full = path.join(repoDir, rel);
       return fs.existsSync(full) && preload.add(preloadFileBlock(rel, readTextNormalized(full)), preloadOmission(rel));
     };
@@ -648,9 +651,8 @@ export class Slot2Service {
     preload.require(fs.existsSync(unitFile)
       ? preloadFileBlock(unitRel, readTextNormalized(unitFile))
       : `Unit Prose Reference:\n${input.unitText}`);
-    const debtsPreloaded = addFile('debts.yaml');
 
-    const linkedEntities = new Set(
+    const deskEntities = new Set(
       (['desk_stage.md', 'desk_showrunner.md'] as const).flatMap((desk) =>
         this.expandDeskFile(repoDir, desk).items.flatMap((item) => {
           const match = item.resolvedPointer.match(/\[\[(entities\/[^#\]|]+)/);
@@ -659,7 +661,36 @@ export class Slot2Service {
         })
       )
     );
-    for (const rel of linkedEntities) addFile(rel);
+
+    const proseLower = input.unitText.toLowerCase();
+    const presentSet = new Set((input.presentCast ?? []).map((s) => s.toLowerCase()));
+    const skipBare = new Set(['world', 'setting', 'magic_system', 'rule', 'meta']);
+
+    const tier1: string[] = [];
+    const tier3: string[] = [];
+    for (const rel of deskEntities) {
+      const slug = path.basename(rel, '.md').toLowerCase();
+      const mentioned =
+        presentSet.has(slug) ||
+        (!skipBare.has(slug) && new RegExp(`\\b${slug.replace(/_/g, '[\\s_]')}\\b`, 'i').test(proseLower));
+      if (mentioned) tier1.push(rel);
+      else tier3.push(rel);
+    }
+
+    for (const rel of tier1) {
+      if (addFile(rel)) continue;
+      const full = path.join(repoDir, rel);
+      if (fs.existsSync(full) && preload.remaining() > 256) {
+        const trimmed = readTextNormalized(full).split('\n').slice(0, 45).join('\n');
+        preload.add(
+          preloadFileBlock(rel, `${trimmed}\n\n[truncated — read full file before editing outside shown sections]`),
+          preloadOmission(rel)
+        );
+      }
+    }
+
+    const debtsPreloaded = addFile('debts.yaml');
+    for (const rel of tier3) addFile(rel);
 
     return { text: ['### Preloaded Files (current on-disk contents)', preload.text()].join('\n\n'), debtsPreloaded };
   }

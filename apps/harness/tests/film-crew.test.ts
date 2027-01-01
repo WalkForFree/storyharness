@@ -38,8 +38,8 @@ const alternates = (slot1: Slot1Session) =>
 const prompt = (name: string) => readTextNormalized(path.join(import.meta.dir, '../prompts', `${name}.md`));
 
 it.each([
-  ['slot1_author', ['cannot see `author_intent.md`', '1 beat = 1 unit', 'in place after each committed unit', 'Do not emit `[meter: ...]` lines or `[Unit ... Approved]` markers']],
-  ['slot1_audit', ["active beat's `canon_locks`", 'fabricating macro-lore', 'grounded micro-texture and canon-safe emotional divergence are `hooks_kept`']],
+  ['slot1_author', ['consult_assistant', 'Slot 0', 'upcoming_beats', 'vault_guardrails', 'horizon', '[[ACT_BREAK_READY]]']],
+  ['slot1_audit', ['PATCH_REQUIRED', 'vault_leaks', 'continuity_diverged', 'hooks_spotted', 'act_break_ready', 'delivered_beat_ids']],
   ['slot0_director', ['micro-texture extrapolated', 'Never invent macro canon', 'characters do not recite']],
   ['slot1_macro_evolve', ['Slot 0 reads `## Macro Compass`']],
   ['slot2_assistant', ['never turn figurative prose', 'literal `## Invariants`']],
@@ -125,7 +125,7 @@ it.each(['# Author Intent\n', '# Author Intent\n\n[PENDING: fill]', '# Author In
 it.each([[undefined, 384], [900, 900]])('tool budget %p sends %p', async (toolBudgetTokens, expected) => {
   const slot1 = session(repo(), { toolBudgetTokens });
   let budget: unknown;
-  mock.enqueueChat(1, { content: QUEUE, onReceive: (body) => { budget = body.reasoning_budget_tokens; } });
+  mock.enqueueChat(1, { content: QUEUE, onReceive: (body) => { budget = body.reasoning_budget; } });
   await slot1.draftArcBeats();
   expect(budget).toBe(expected);
 });

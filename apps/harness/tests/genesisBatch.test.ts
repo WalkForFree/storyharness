@@ -147,12 +147,12 @@ it('after a step pause, leaves a hand-written entity as written', async () => {
   const { client, scheduler, slot2Service } = services(undefined);
   const sessionZero = new SessionZeroService({ client, scheduler, slot2Service, stateDir });
   mock.enqueueChat(2, { content: '# Author Intent\n\nMara waits.' });
-  await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', ingestMaxSteps: 1 })).rejects.toThrow('maxSteps (1)');
+  await expect(sessionZero.igniteStory(dir, { premise: 'A watch.', ingestMaxSteps: 1, forceChunked: true })).rejects.toThrow('maxSteps (1)');
 
   const mara = path.join(dir, 'entities', 'mara.md');
   const hand = '---\nkind: character\n---\n## Invariants\n- Hand-written.\n## Epoch: main\n### Stage\n- Waiting.\n';
   writeTextNormalized(mara, hand);
-  await sessionZero.igniteStory(dir, { premise: 'A watch.', ingestAction: 'continue' });
+  await sessionZero.igniteStory(dir, { premise: 'A watch.', ingestAction: 'continue', forceChunked: true });
   expect(readTextNormalized(mara)).toBe(hand);
 });
 

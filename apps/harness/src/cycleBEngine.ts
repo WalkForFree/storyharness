@@ -69,15 +69,17 @@ export class CycleBEngine {
     const writerContext = `### Macro Compass\n${macro}`;
     const verifyBeforeDisplay = inbound.profile.strict_engine_authority || (inbound.profile.agency_lock && inbound.profile.preDisplayVerify === true);
     turnRequest.onStatus?.(verifyBeforeDisplay ? 'Checking the scene against constraints…' : 'Slot 0 writing from your direction…');
+    const lockedEntities = typeof slot1.getLockedEntities === 'function' ? slot1.getLockedEntities() : undefined;
     let gen = await slot0.generateUnit({
       repoDir, unitId, activeBeats: [], strand: 'main', externalInput: turnRequest.external_input,
       worldConstraints: turnRequest.world_constraints, profileOverride: turnRequest.narrative_profile,
       trailingContext: writerContext, onToken: verifyBeforeDisplay ? undefined : turnRequest.onToken, signal: turnRequest.signal,
+      lockedEntities,
     });
     if (verifyBeforeDisplay) {
       let gate = await slot1.verifyLiveTurn(gen.text, `${formatted}\n\n${inbound.worldConstraints}`, turnRequest.signal);
       if (!gate.valid) {
-        gen = await slot0.generateUnit({ repoDir, unitId, activeBeats: [], strand: 'main', externalInput: `${turnRequest.external_input}\n\nCorrect this authority violation: ${gate.reason}`, worldConstraints: turnRequest.world_constraints, profileOverride: turnRequest.narrative_profile, trailingContext: writerContext, signal: turnRequest.signal });
+        gen = await slot0.generateUnit({ repoDir, unitId, activeBeats: [], strand: 'main', externalInput: `${turnRequest.external_input}\n\nCorrect this authority violation: ${gate.reason}`, worldConstraints: turnRequest.world_constraints, profileOverride: turnRequest.narrative_profile, trailingContext: writerContext, signal: turnRequest.signal, lockedEntities });
         gate = await slot1.verifyLiveTurn(gen.text, `${formatted}\n\n${inbound.worldConstraints}`, turnRequest.signal);
       }
       if (!gate.valid) throw new Error(`Slot 1 turn gate rejected the turn after one retry: ${gate.reason}`);
@@ -96,7 +98,17 @@ export class CycleBEngine {
         strictEngineAuthority: strict, authorizedEvents: turnRequest.metadata?.authorized_events as unknown[] | undefined, signal: turnRequest.signal,
       });
       const signals = this.readSignals(repoDir, turnRequest.metadata);
-      const result: CycleBSignals = { ...signals, deskDelta: commit.deskDelta, commit };
+      if (signals.unlocked_entities?.length) {
+        slot1.unlockEntities?.(signals.unlocked_entities);
+      }
+      slot1.recordDailies?.({
+        unit_id: unitId,
+        delta: `${turnRequest.external_input.slice(0, 120)} -> ${gen.text.trim().slice(0, 140)}`,
+        alive_on_set: [],
+        entities_updated: [],
+        pushback: null,
+      });
+      const result: CycleBSignals = { plot_significance: signals.plot_significance, story_events: signals.story_events, deskDelta: commit.deskDelta, commit };
       turnRequest.onSignals?.(result);
       slot1.checkpoint(unitId);
       const significant = result.plot_significance === 'major';
@@ -136,12 +148,16 @@ export class CycleBEngine {
   }
   private nextUnitId(repoDir: string): string { const ids = listMarkdownFiles(path.join(repoDir, 'units'), new Set(['TIMELINE.md'])).map((f) => Number(f.match(/\d+/)?.[0] ?? 0)); return `unit_${String(Math.max(0, ...ids) + 1).padStart(2, '0')}`; }
   private latestUnit(repoDir: string): string | undefined { const files = listMarkdownFiles(path.join(repoDir, 'units'), new Set(['TIMELINE.md'])); return files.at(-1)?.replace(/\.md$/i, ''); }
-  private readSignals(repoDir: string, metadata?: Record<string, unknown>): Pick<CycleBSignals, 'plot_significance' | 'story_events'> {
+  private readSignals(repoDir: string, metadata?: Record<string, unknown>): Pick<CycleBSignals, 'plot_significance' | 'story_events'> & { unlocked_entities?: string[] } {
     const file = path.join(repoDir, 'turn_events.json');
     try {
-      const parsed = JSON.parse(readTextNormalized(file)) as { plot_significance?: string; story_events?: StoryEvent[]; events?: StoryEvent[] };
+      const parsed = JSON.parse(readTextNormalized(file)) as { plot_significance?: string; story_events?: StoryEvent[]; events?: StoryEvent[]; unlocked_entities?: string[] };
       const events = parsed.story_events ?? parsed.events ?? [];
-      return { plot_significance: parsed.plot_significance === 'major' || metadata?.plot_significance === 'major' ? 'major' : 'minor', story_events: events };
+      return {
+        plot_significance: parsed.plot_significance === 'major' || metadata?.plot_significance === 'major' ? 'major' : 'minor',
+        story_events: events,
+        ...(Array.isArray(parsed.unlocked_entities) ? { unlocked_entities: parsed.unlocked_entities } : {}),
+      };
     } catch { return { plot_significance: metadata?.plot_significance === 'major' ? 'major' : 'minor', story_events: [] }; }
   }
 }

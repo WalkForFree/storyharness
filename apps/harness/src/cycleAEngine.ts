@@ -9,7 +9,7 @@ import {
   readTextNormalized,
   writeTextNormalized,
 } from '@story-harness/repo';
-import type { NarrativeProfile } from '@story-harness/shared';
+import type { DailiesNote, HorizonNote, NarrativeProfile } from '@story-harness/shared';
 import type { Slot0Samplers, Slot0Writer } from './slot0Writer.ts';
 import type { AuditVerdict, BeatQueue, Slot1Session } from './slot1Session.ts';
 import type { ReconcileAndCurateResult, Slot2Service } from './slot2Service.ts';
@@ -146,6 +146,25 @@ function nextLockedBeat(queue: BeatQueue): { beats: BeatQueue['beats']; canonLoc
   if (!beat) return { beats: [], canonLocks: queue.canon_locks };
   const canonLocks = [...new Set([...queue.canon_locks, ...(beat.canon_locks ?? [])])];
   return { beats: [{ ...beat, canon_locks: canonLocks }], canonLocks };
+}
+
+function buildHorizon(slot1: Slot1Session, beat?: BeatQueue['beats'][number]): HorizonNote | null {
+  const card = typeof slot1.getActiveChapterCard === 'function' ? slot1.getActiveChapterCard() : null;
+  if (!card) return null;
+  const horizon: HorizonNote = { ...card.horizon };
+  if (beat?.pacing_weight) horizon.pacing_weight = beat.pacing_weight;
+  if (beat?.horizon_tweak) horizon.play_as = `${horizon.play_as} (${beat.horizon_tweak})`;
+  return horizon;
+}
+
+function readTurnEventsFile(repoDir: string): { plot_significance?: 'major' | 'minor'; unlocked_entities?: string[] } {
+  const file = path.join(repoDir, 'turn_events.json');
+  if (!fs.existsSync(file)) return {};
+  try {
+    return JSON.parse(readTextNormalized(file)) as { plot_significance?: 'major' | 'minor'; unlocked_entities?: string[] };
+  } catch {
+    return {};
+  }
 }
 
 /**
@@ -331,6 +350,9 @@ export class CycleAEngine {
       samplersOverride: opts.samplersOverride,
       signal: opts.signal,
       onToken: opts.onToken,
+      horizon: buildHorizon(slot1, activeBeatPack.beats[0]),
+      castFocus: activeBeatPack.beats[0]?.cast_focus ?? null,
+      lockedEntities: typeof slot1.getLockedEntities === 'function' ? slot1.getLockedEntities() : undefined,
     });
 
     opts.onStatus?.('Auditing staged unit…');
@@ -367,11 +389,27 @@ export class CycleAEngine {
         unitId,
         unitPath: unitRelPath,
         unitText: finalProse,
+        presentCast: activeBeatPack.beats[0]?.cast_focus?.present,
         hookNotes: auditRes.verdict.hooks_kept,
         isMaterialHint: opts.isMaterialHint,
         externalSignals: opts.externalSignals,
         signal: opts.signal,
       });
+      const turnEvents = readTurnEventsFile(repoDir);
+      if (turnEvents.unlocked_entities?.length) {
+        slot1.unlockEntities?.(turnEvents.unlocked_entities);
+      }
+      const dailies: DailiesNote = {
+        unit_id: unitId,
+        delta: auditRes.verdict.delta_summary ?? (finalProse.trim().slice(0, 140) || unitId),
+        alive_on_set: auditRes.verdict.hooks_kept.slice(0, 2),
+        entities_updated: [],
+        pushback: auditRes.verdict.scene_job_delivered === false ? 'Requested scene_job was not delivered.' : null,
+      };
+      slot1.recordDailies?.(dailies);
+      if (auditRes.verdict.continuity_diverged || auditRes.verdict.scene_job_delivered === false || turnEvents.plot_significance === 'major') {
+        if (this.activeBeatQueue) this.activeBeatQueue.beats = [];
+      }
       this.pendingReconcileUnit = undefined;
       this.pendingDeskDelta = res.deskDelta;
       this.persistRuntime();
@@ -531,6 +569,9 @@ export class CycleAEngine {
       samplersOverride: opts.samplersOverride,
       signal: opts.signal,
       onToken: opts.onToken,
+      horizon: buildHorizon(slot1, activeBeatPack.beats[0]),
+      castFocus: activeBeatPack.beats[0]?.cast_focus ?? null,
+      lockedEntities: typeof slot1.getLockedEntities === 'function' ? slot1.getLockedEntities() : undefined,
     });
 
     const initialStagedMd = formatUnitMarkdown(
@@ -613,6 +654,7 @@ export class CycleAEngine {
 
     const promo = promoteStaged(repoDir, filename, { skipIndexRebuild: true });
     const chapterTitle = parsedStaged.frontmatter.chapter_title ?? this.stagedUnit?.chapterTitle;
+    const activeBeat = this.activeBeatQueue?.beats[0];
     this.stagedUnit = null;
     this.options.slot0.commitUnitToTape(path.basename(repoDir), unitId, prose);
     this.consumeCompletedBeats(audit.completed_beats);
@@ -625,11 +667,27 @@ export class CycleAEngine {
         unitId,
         unitPath: promo.to,
         unitText: prose,
+        presentCast: activeBeat?.cast_focus?.present,
         hookNotes: audit.hooks_kept,
         isMaterialHint: opts.isMaterialHint,
         externalSignals: opts.externalSignals,
         signal: opts.signal,
       });
+      const turnEvents = readTurnEventsFile(repoDir);
+      if (turnEvents.unlocked_entities?.length) {
+        slot1.unlockEntities?.(turnEvents.unlocked_entities);
+      }
+      const dailies: DailiesNote = {
+        unit_id: unitId,
+        delta: audit.delta_summary ?? (prose.trim().slice(0, 140) || unitId),
+        alive_on_set: audit.hooks_kept.slice(0, 2),
+        entities_updated: [],
+        pushback: audit.scene_job_delivered === false ? 'Requested scene_job was not delivered.' : null,
+      };
+      slot1.recordDailies?.(dailies);
+      if (audit.continuity_diverged || audit.scene_job_delivered === false || turnEvents.plot_significance === 'major') {
+        if (this.activeBeatQueue) this.activeBeatQueue.beats = [];
+      }
       this.pendingReconcileUnit = undefined;
       this.pendingDeskDelta = res.deskDelta;
       this.persistRuntime();

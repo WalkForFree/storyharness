@@ -62,6 +62,15 @@ import { Slot1Session, type Slot1SessionOptions } from './slot1Session.ts';
 import { cleanAuthorIntent, isValidAuthorIntent } from './authorIntent.ts';
 import { loadPrompt } from './prompts.ts';
 export { cleanAuthorIntent, isValidAuthorIntent };
+import {
+  compileStructuredCanon,
+  planStage1Batches,
+  runStage01PhaseT0,
+  runStage01Triage,
+  type Stage01Runner,
+  type Stage01Section,
+} from './genesisStage01.ts';
+import { writeCraftConstraints } from './genesisPasses.ts';
 import type { IngestArchiveInput, Slot2Service } from './slot2Service.ts';
 import { reconcileStoryState } from './storyManager.ts';
 
@@ -99,6 +108,8 @@ export interface IgniteStoryInput {
   ingestAction?: 'continue' | 'skip';
   ingestMaxSteps?: number;
   ingestCompleted?: boolean;
+  /** Forces legacy Mode 3 chunked route/distill/sort instead of Stage 0+1 structured compilation. */
+  forceChunked?: boolean;
   gitAuthor?: { name: string; email: string };
   signal?: AbortSignal;
   keepOnAbort?: boolean;
@@ -200,7 +211,7 @@ export class SessionZeroService {
    * `core` is what was preloaded, so the reading brief can reuse the selection.
    */
   private async buildIntentRequest(
-    genesis: GenesisCallContext, repoDir: string, premise: string, intentPrompt: string, extra = ''
+    genesis: GenesisCallContext, repoDir: string, premise: string, intentPrompt: string, extra = '', excludePaths?: Set<string>
   ): Promise<{ request: string; core: ArchiveSection[] }> {
     const indexText = listArchiveDirs(repoDir)
       .map((dir) => `${dir}/INDEX.md`)
@@ -208,7 +219,7 @@ export class SessionZeroService {
       .map((file) => preloadFileBlock(file, readTextNormalized(path.join(repoDir, file))))
       .join('\n\n');
     const head = [`Premise:\n${premise}`, ...(extra ? ['', extra] : []), ...(indexText ? ['', indexText] : [])].join('\n');
-    let sections = listAllArchiveSections(repoDir);
+    let sections = listAllArchiveSections(repoDir).filter((s) => !excludePaths?.has(s.path));
     if (sections.length === 0) return { request: head, core: [] };
 
     const slotCtx = await this.slotCtx(genesis.signal);
@@ -395,8 +406,64 @@ export class SessionZeroService {
       } else if (!fs.existsSync(path.join(repoDir, 'author_intent.md'))) {
         writeTextNormalized(path.join(repoDir, 'author_intent.md'), authorIntent + '\n');
       }
+      const archiveSections = listAllArchiveSections(repoDir);
       const willCompile = ignition.entities_done !== true && ignition.bootstrap_done !== true
-        && ignition.seeding_skipped !== true && listAllArchiveSections(repoDir).length > 0;
+        && ignition.seeding_skipped !== true && archiveSections.length > 0;
+      const useStructuredStage01 = willCompile && !input.forceChunked;
+      let stage01Runner: Stage01Runner | undefined;
+      let stage01Sections: Stage01Section[] = [];
+      let triageResult: Awaited<ReturnType<typeof runStage01Triage>>['triage'] | undefined;
+      let quarantinedPaths: Set<string> | undefined;
+
+      if (useStructuredStage01) {
+        const promptsDir = this.options.promptsDir ?? path.resolve(import.meta.dir, '../prompts');
+        const stage01StateDir = this.options.stateDir ?? path.resolve(import.meta.dir, '../.state');
+        stage01Runner = {
+          stateDir: stage01StateDir,
+          promptsDir,
+          onProgress: (ev) => input.onProgress?.(ev as Slot2ProgressEvent),
+          slotCtx: () => this.slotCtx(input.signal),
+          concurrency: async () => Math.min(2, Math.max(1, this.options.scheduler.maxConcurrentActive)),
+          complete: async (prompt, opts) => {
+            const res = await this.options.scheduler.run(
+              { role: opts.role, priority: 'NORMAL', signal: input.signal },
+              (slotSignal, physicalSlotId) =>
+                this.options.client.chatCompletions({
+                  ...(physicalSlotId >= 0 ? { id_slot: physicalSlotId } : {}),
+                  cache_prompt: true,
+                  temperature: opts.temperature ?? 0.1,
+                  ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
+                  chat_template_kwargs: { enable_thinking: opts.enableThinking ?? false },
+                  ...(opts.enableThinking && opts.reasoningBudgetTokens !== undefined
+                    ? { reasoning_budget_tokens: opts.reasoningBudgetTokens }
+                    : {}),
+                  ...(opts.jsonSchema
+                    ? { response_format: { type: 'json_schema', json_schema: { name: opts.phase, strict: true, schema: opts.jsonSchema } } }
+                    : {}),
+                  messages: [
+                    { role: 'system', content: prompt.system },
+                    { role: 'user', content: prompt.user },
+                  ],
+                  signal: slotSignal,
+                  traceMeta: { storyId, phase: opts.phase },
+                })
+            );
+            return res.content;
+          },
+        };
+        stage01Sections = archiveSections.map((s) => ({
+          ...s,
+          text: readTextNormalized(path.join(repoDir, s.path)),
+        }));
+        const triaged = await runStage01Triage(stage01Runner, stage01Sections, repoId);
+        triageResult = triaged.triage;
+        quarantinedPaths = new Set(
+          triageResult.sections
+            .filter((s) => s.role === 'brainstorm' || s.role === 'meta')
+            .map((s) => s.path)
+        );
+      }
+
       // The projection needs only the intent and the archive's headings: it starts as soon as the
       // intent exists and runs beside routing and distilling.
       let projection: Promise<ProjectionSpec> | undefined;
@@ -405,7 +472,7 @@ export class SessionZeroService {
         if (!needsIntent) return;
         const intentPrompt = loadPrompt('slot1_author_intent', this.options.promptsDir);
         const override = taxonomy?.t0_override ? `T0 override (binding): ${taxonomy.t0_override}` : '';
-        const intentRequest = await this.buildIntentRequest(genesis, repoDir, input.premise, intentPrompt, override);
+        const intentRequest = await this.buildIntentRequest(genesis, repoDir, input.premise, intentPrompt, override, quarantinedPaths);
         const baseIntentRequest = intentRequest.request;
         core = intentRequest.core;
         const requestIntent = async (content: string, phase: 'genesis_intent' | 'genesis_intent_retry') => this.options.scheduler.run(
@@ -451,7 +518,7 @@ export class SessionZeroService {
         ignition = { ...ignition, intent_done: true, authorIntent };
         saveIgnition();
         input.onCheckpoint?.('intent', 'done');
-        if (willCompile) {
+        if (willCompile && !useStructuredStage01) {
           const projected = reportStage(input.onProgress, 'project', 'Projecting the opening (T0)');
           projection = this.options.slot2Service.projectOpening(repoDir, {
             premise: input.premise,
@@ -465,7 +532,7 @@ export class SessionZeroService {
       };
       // The reading brief is T0-free, so it need not wait for the intent.
       const readBrief = async () => {
-        if (!willCompile || ArchiveBriefSchema.safeParse(ignition.brief).success) return;
+        if (!willCompile || useStructuredStage01 || ArchiveBriefSchema.safeParse(ignition.brief).success) return;
         const found = await this.options.slot2Service.readArchiveBrief(repoDir, { taxonomy, signal: input.signal, onProgress: input.onProgress });
         if (!found) return;
         ignition = { ...ignition, brief: found };
@@ -482,9 +549,10 @@ export class SessionZeroService {
         }
       });
 
-      // 3. Entities. With archives: brief, route, distill (all T0-free), then the T0 sort.
+      // 3. Entities. With archives: Stage 0+1 structured compiler when single/clustered, else Mode 3 fallback.
       const t0Anchor = extractT0Anchor(authorIntent);
       let seedNotes = readSeedNotes(ignition.thread_notes);
+      let lockedEntities: string[] = Array.isArray(ignition.locked_entities) ? ignition.locked_entities.map(String) : [];
       if (ignition.bootstrap_done !== true) input.onCheckpoint?.('entities', 'running');
       if (ignition.entities_done !== true && ignition.bootstrap_done !== true) {
         const fromIntent = async () => {
@@ -498,47 +566,73 @@ export class SessionZeroService {
         const compile = listAllArchiveSections(repoDir).length > 0 && (!skipped || Object.keys(routes).length > 0);
         if (compile) {
           setPhase('ingesting_canon');
-          const brief: ArchiveBrief | undefined = ArchiveBriefSchema.safeParse(ignition.brief).data;
-          // Kept across re-uploads and new intent: it only records which files the compiler wrote.
-          const written = { ...(ignition.written as Record<string, WrittenEntity> | undefined) };
-          const result = await this.options.slot2Service.seedArchiveEntities(repoDir, {
-            projection,
-            written,
-            onEntityWritten: (slug, entry) => {
-              written[slug] = entry;
-              ignition = { ...ignition, written };
-              saveIgnition();
-            },
-            brief,
-            onBriefSeeded: (seededBrief) => {
-              ignition = { ...ignition, brief: seededBrief };
-              saveIgnition();
-            },
-            onProjection: (spec) => {
-              ignition = { ...ignition, projection: spec };
-              saveIgnition();
-            },
-            premise: input.premise,
-            authorIntent,
-            taxonomy,
-            routes,
-            routedOnly: skipped,
-            onSectionRouted: (section, route) => {
-              routes[section] = route;
-              ignition = { ...ignition, seeded_sections: Object.keys(routes), routes };
-              saveIgnition();
-            },
-            ingestMaxSteps: input.ingestMaxSteps,
-            signal: input.signal,
-            onProgress: input.onProgress,
-          }).finally(async () => {
-            // Nothing sorted, or the pass stopped early: the projection is no longer wanted.
-            projectionAbort.abort();
-            await projection?.catch(() => {});
-          });
-          // A resume that sorts nothing again keeps the earlier notes.
-          if (result.notes?.future.length || !seedNotes) seedNotes = result.notes;
-          ignition = { ...ignition, compiled: result.compiled, thread_notes: seedNotes };
+          let ranStructured = false;
+          if (useStructuredStage01 && stage01Runner && triageResult) {
+            const phaseT0 = await runStage01PhaseT0(stage01Runner, triageResult, input.premise, authorIntent);
+            const overrideTokens = triageResult.sections
+              .filter((s) => s.role === 'override')
+              .reduce((sum, s) => sum + countTokens(stage01Sections.find((x) => x.path === s.path)?.text ?? ''), 0);
+            const plan = planStage1Batches(stage01Sections, triageResult, overrideTokens, await this.slotCtx(input.signal));
+            if (plan.mode === 'single' || plan.mode === 'clustered') {
+              const structured = await compileStructuredCanon(
+                stage01Runner,
+                repoDir,
+                stage01Sections,
+                triageResult,
+                phaseT0,
+                plan
+              );
+              if (structured.craftBullets.length > 0) {
+                writeCraftConstraints(repoDir, structured.craftBullets);
+              }
+              lockedEntities = structured.lockedEntities;
+              ignition = { ...ignition, locked_entities: lockedEntities };
+              ranStructured = true;
+            }
+          }
+          if (!ranStructured) {
+            const brief: ArchiveBrief | undefined = ArchiveBriefSchema.safeParse(ignition.brief).data;
+            // Kept across re-uploads and new intent: it only records which files the compiler wrote.
+            const written = { ...(ignition.written as Record<string, WrittenEntity> | undefined) };
+            const result = await this.options.slot2Service.seedArchiveEntities(repoDir, {
+              projection,
+              written,
+              onEntityWritten: (slug, entry) => {
+                written[slug] = entry;
+                ignition = { ...ignition, written };
+                saveIgnition();
+              },
+              brief,
+              onBriefSeeded: (seededBrief) => {
+                ignition = { ...ignition, brief: seededBrief };
+                saveIgnition();
+              },
+              onProjection: (spec) => {
+                ignition = { ...ignition, projection: spec };
+                saveIgnition();
+              },
+              premise: input.premise,
+              authorIntent,
+              taxonomy,
+              routes,
+              routedOnly: skipped,
+              onSectionRouted: (section, route) => {
+                routes[section] = route;
+                ignition = { ...ignition, seeded_sections: Object.keys(routes), routes };
+                saveIgnition();
+              },
+              ingestMaxSteps: input.ingestMaxSteps,
+              signal: input.signal,
+              onProgress: input.onProgress,
+            }).finally(async () => {
+              // Nothing sorted, or the pass stopped early: the projection is no longer wanted.
+              projectionAbort.abort();
+              await projection?.catch(() => {});
+            });
+            // A resume that sorts nothing again keeps the earlier notes.
+            if (result.notes?.future.length || !seedNotes) seedNotes = result.notes;
+            ignition = { ...ignition, compiled: result.compiled, thread_notes: seedNotes };
+          }
         }
         if (!hasEntities(repoDir)) await fromIntent();
         else if (!compile && !skipped) await fromIntent();
@@ -574,7 +668,7 @@ export class SessionZeroService {
           const threads = findThreads();
           const arranged = reportStage(input.onProgress, 'desks', 'Arranging the desks');
           const arranging = seedDesks({ ...genesis, role: 'showrunner' }, repoDir,
-            Array.isArray(ignition.compiled) ? ignition.compiled.map(String) : [], threads);
+            Array.isArray(ignition.compiled) ? ignition.compiled.map(String) : [], threads, lockedEntities);
           const [found, placed] = await Promise.allSettled([threads, arranging]);
           if (found.status === 'rejected') throw found.reason;
           if (placed.status === 'rejected') throw placed.reason;

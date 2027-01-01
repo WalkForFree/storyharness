@@ -1,0 +1,1 @@
+Review numbered claims for ONE entity (across permanent, timed, belief, and secret entries) and list exact `drop_ids` that merely restate another kept claim with no added factual detail. Keep the clearer, more complete claim. Return ONLY valid JSON `{ "drop_ids": [...] }`.

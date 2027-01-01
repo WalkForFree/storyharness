@@ -97,7 +97,7 @@ async function ignite(premise = 'An inn.') {
     projection_notes: 'Linear phases.',
   });
   mock.enqueueChat(2, { content: INTENT });
-  await env.sessionZero.igniteStory(env.dir, { premise, seedArchive: { sourceName: 'bible', type: 'md', bibleText: BIBLE } });
+  await env.sessionZero.igniteStory(env.dir, { premise, forceChunked: true, seedArchive: { sourceName: 'bible', type: 'md', bibleText: BIBLE } });
   return env;
 }
 
@@ -219,7 +219,7 @@ it('leaves a changeable state in Stage even when nothing is immutable', async ()
   writeTextNormalized(path.join(dir, 'archives', 'b', 'a.md'), 'Now: in debt bondage.\n');
   const sessionZero = new SessionZeroService({ client: new LlamaClient({ baseUrl: mock.baseUrl }), scheduler: new SlotScheduler({ maxConcurrentActive: 2 }), slot2Service });
   mock.enqueueChat(2, { content: INTENT });
-  await sessionZero.igniteStory(dir, { premise: 'A debt.' });
+  await sessionZero.igniteStory(dir, { premise: 'A debt.', forceChunked: true });
   expect(read(dir, 'entities/mara.md')).toContain('## Invariants\n## Epoch: main\n### Showrunner\n### Stage\n- Now: in debt bondage.');
   expect(read(dir, 'desk_stage.md')).toContain('[[entities/mara.md#main/Stage]]');
 });
@@ -244,7 +244,7 @@ it('reports every model stage of a genesis, not only routing', async () => {
   const seen: Array<{ stage: string; done: number; total: number }> = [];
   mock.enqueueChat(2, { content: INTENT });
   await sessionZero.igniteStory(dir, {
-    premise: 'A watch.', seedArchive: { sourceName: 'bible', type: 'md', bibleText: BIBLE },
+    premise: 'A watch.', forceChunked: true, seedArchive: { sourceName: 'bible', type: 'md', bibleText: BIBLE },
     onProgress: (ev) => { if (ev.type === 'stage') seen.push(ev); },
   });
   expect([...new Set(seen.map((e) => e.stage))]).toEqual(['brief', 'project', 'route', 'distill', 'sort', 'threads', 'desks', 'sessions']);
@@ -325,7 +325,7 @@ it('consolidation keeps ## T0 and the canon boundaries, on Slot 1 with the plann
   expect(intent).not.toContain('Softened');
   expect(intent).toContain('Act two begins.');
   expect(body.id_slot).toBe(1);
-  expect(body.reasoning_budget_tokens).toBe(512);
+  expect(body.reasoning_budget).toBe(512);
   expect(body.chat_template_kwargs).toEqual({ enable_thinking: true });
   expect(body.tools).toBeDefined();
 });
@@ -359,7 +359,7 @@ it('re-runs only the projection and sort for a new premise', async () => {
       await slot2Service.ingestArchive(dir, { sourceName: 'lore', type: 'md', bibleText: '# Lore\n## Rules\nIron rusts.\n' });
     }
     mock.enqueueChat(2, { content: INTENT });
-    await sessionZero.igniteStory(dir, { premise });
+    await sessionZero.igniteStory(dir, { premise, forceChunked: true });
   };
 
   await runWithPremise('Premise A: opening night.');

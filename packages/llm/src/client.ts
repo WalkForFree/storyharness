@@ -35,6 +35,7 @@ export interface LlamaTimings {
   cache_n?: number;
   prompt_n?: number;
   predicted_n?: number;
+  predicted_per_second?: number;
   prompt_ms?: number;
   predicted_ms?: number;
   [key: string]: unknown;
@@ -625,7 +626,7 @@ export class LlamaClient {
       payload.chat_template_kwargs = reasoning.chat_template_kwargs;
     }
     if (opts.stop !== undefined) payload.stop = opts.stop;
-    if (reasoning.reasoning_budget_tokens !== undefined) payload.reasoning_budget_tokens = reasoning.reasoning_budget_tokens;
+    if (reasoning.reasoning_budget_tokens !== undefined) payload.reasoning_budget = reasoning.reasoning_budget_tokens;
     if (reasoning.reasoning_budget_message !== undefined) payload.reasoning_budget_message = reasoning.reasoning_budget_message;
 
     const response = await this.fetchWithContext(
@@ -876,7 +877,7 @@ export class LlamaClient {
 
     if (thinkingBudget !== undefined && thinkingBudget > 0) {
       const tags = opts.thinkingTags ?? this.thinkingTags ?? RAW_THINKING_TAGS;
-      completionPayload.reasoning_budget_tokens = thinkingBudget;
+      completionPayload.reasoning_budget = thinkingBudget;
       completionPayload.reasoning_budget_start_tag = tags.start;
       completionPayload.reasoning_budget_end_tags = [tags.end];
       if (opts.reasoning_budget_message !== undefined) {

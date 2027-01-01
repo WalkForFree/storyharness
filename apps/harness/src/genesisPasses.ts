@@ -391,7 +391,7 @@ export async function routeSection(
 /** Articles and plurals do not make a different entity. */
 export function slugKey(slug: string): string {
   const bare = slug.replace(/^(?:the|a|an)_(?=.)/, '');
-  return bare.length > 3 && /[^s]s$/.test(bare) ? bare.slice(0, -1) : bare;
+  return bare.length > 3 && /[^aious]s$/.test(bare) ? bare.slice(0, -1) : bare;
 }
 
 export interface Slice {
@@ -590,9 +590,13 @@ function isStub(line: string): boolean {
 export function writeCraftConstraints(repoDir: string, lines: string[]): void {
   const file = path.join(repoDir, 'author_intent.md');
   if (!fs.existsSync(file)) return;
+  const seen = new Set<string>();
   const kept: string[] = [];
-  for (const line of new Set(lines.map((l) => stripLinks(l).replace(/\s+/g, ' ').trim().replace(/^(?:[-*+]|\d+[.)])\s+/, '')))) {
-    if (isStub(line)) continue;
+  for (const raw of lines) {
+    const line = stripLinks(raw).replace(/\s+/g, ' ').trim().replace(/^(?:[-*+]|\d+[.)])\s+/, '');
+    const key = bulletKey(line);
+    if (!key || seen.has(key) || isStub(line)) continue;
+    seen.add(key);
     if (countTokens([...kept, `- ${line}`].join('\n')) > CRAFT_TOKENS) {
       console.warn('[genesis] craft constraints exceed the cap; the rest stay in archives/ only.');
       break;
@@ -740,10 +744,12 @@ const NOT_A_NAME = /^(?:he|she|they|it|we|i|you|one|this|that|everyone|nobody|so
 /** `[B09, B11]` or `(B01-B05)` copied from a passage; `[B2]` stays, as a work may label phases so. */
 const BLOCK_TAGS = /\s*[\[(]\s*B\d{2,}(?:\s*(?:[-–—,]|\.\.)\s*B?\d+)*\s*[\])]/g;
 
+const BULLET_LINE_RE = /^\s*(?:[-*+]\s+|\d+[.)]\s+)?\**(FACT|BELIEF|SECRET|CRAFT|OPEN)\**\s*(?:\(([^)|]*)\))?\s*(\[override\])?\s*\**\s*\|\s*(\[override\]\s*)?(.+?)\s*$/i;
+
 export function parseBullets(reply: string): Bullet[] {
   const out: Bullet[] = [];
   for (const line of reply.split('\n')) {
-    const match = line.match(/^\s*(?:[-*+]\s+|\d+[.)]\s+)?\**(FACT|BELIEF|SECRET|CRAFT|OPEN)\**\s*(?:\(([^)|]*)\))?\s*(\[override\])?\s*\**\s*\|\s*(\[override\]\s*)?(.+?)\s*$/i);
+    const match = line.match(BULLET_LINE_RE);
     if (!match) continue;
     let tag = match[1]!.toUpperCase() as ClaimTag;
     let text = stripLinks(match[5]!).replace(/\s+/g, ' ').replace(/^[-*+]\s+/, '').trim();
@@ -764,18 +770,54 @@ export function parseBullets(reply: string): Bullet[] {
   return out;
 }
 
+export function parseBulletsDetailed(raw: string): {
+  bullets: Bullet[];
+  droppedImportant: string[];
+} {
+  const bullets = parseBullets(raw);
+  const parsedLines = new Set(bullets.map((b) => b.text));
+  const droppedImportant: string[] = [];
+  for (const rawLine of raw.replace(/\r\n/g, '\n').split('\n')) {
+    const line = rawLine.trim().replace(/^[-*•]\s+|^\d+[.)]\s+/, '');
+    if (!line || BULLET_LINE_RE.test(rawLine)) continue;
+    if (/\[override\]/i.test(line) || phaseMarkers(line).length > 0) {
+      if (!parsedLines.has(line)) droppedImportant.push(line);
+    }
+  }
+  return { bullets, droppedImportant };
+}
+
 const holderless = (bullets: Bullet[]) => bullets.some((b) => b.tag === 'BELIEF' && b.holder === UNKNOWN_HOLDER);
 
-export async function distill(ctx: GenesisCallContext, request: string): Promise<Bullet[]> {
+export async function distill(
+  ctx: GenesisCallContext,
+  request: string,
+  options?: { omitRecorded?: boolean }
+): Promise<Bullet[]> {
   const system = loadPrompt('genesis_distill', ctx.promptsDir);
+  const cleanRequest = options?.omitRecorded
+    ? request.replace(/\n\nAlready recorded \(read-only\):[\s\S]*?(?=\n\n### Source:|$)/, '')
+    : request;
   let problem = '';
   let usable: Bullet[] | undefined;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const reply = await call(ctx, 'genesis_distill', system, problem ? `${request}\n\nYour last reply was rejected: ${problem}` : request,
+    const reply = await call(ctx, 'genesis_distill', system, problem ? `${cleanRequest}\n\nYour last reply was rejected: ${problem}` : cleanRequest,
       undefined, { maxTokens: 2048 });
-    let bullets = parseBullets(reply);
+    const detailed = parseBulletsDetailed(reply);
+    let bullets = detailed.bullets;
+    if (detailed.droppedImportant.length > 0) {
+      const recovery = await call(
+        ctx,
+        'genesis_distill',
+        system,
+        `${cleanRequest}\n\nEvery line must start with TAG| (e.g. FACT| or [P2] FACT|). Re-emit only these unformatted lines:\n${detailed.droppedImportant.join('\n')}`,
+        undefined,
+        { maxTokens: 1024 }
+      );
+      bullets = dedupeBullets([...bullets, ...parseBullets(recovery)]);
+    }
     // The prompt's example name, copied for a work that has no one called that.
-    if (!/\balice\b/i.test(request)) {
+    if (!/\balice\b/i.test(cleanRequest)) {
       bullets = bullets.map(({ holder, ...b }) => holder?.toLowerCase() !== 'alice' ? { ...b, ...(holder ? { holder } : {}) }
         : { ...b, ...(b.tag === 'BELIEF' ? { holder: UNKNOWN_HOLDER } : {}) });
     }
@@ -927,8 +969,21 @@ type Place = 'INV' | 'STAGE' | 'SHOW' | 'DROP';
 /** STAGE and SHOW sharing more numbers than this is a confused reply, not a slip. */
 const TINY_OVERLAP = 2;
 
+function extractInnerPhaseTokens(marker: string): string[] {
+  const inner = marker.replace(/^\[|\]$/g, '').toLowerCase();
+  return inner.match(/\b[a-z]{0,4}\d+[a-z0-9]*\b/g) ?? [];
+}
+
+export function matchesDeferredMarker(text: string, laterRaw: string[], laterTokens: Set<string>): boolean {
+  if (laterRaw.some((m) => text.includes(m))) return true;
+  if (laterTokens.size === 0) return false;
+  return phaseMarkers(text).some((marker) =>
+    extractInnerPhaseTokens(marker).some((tok) => laterTokens.has(tok))
+  );
+}
+
 /** A number listed twice: a placement beats DROP, then SHOW beats STAGE beats INV. */
-function parseSort(reply: string, max: number): { places: Map<number, Place>; overlap: number[] } {
+function parseSort(reply: string, max: number): { places: Map<number, Place>; overlap: number[]; badOverlap: number[] } {
   const listed = new Map<number, Set<Place>>();
   for (const line of reply.split('\n')) {
     const match = line.replace(/\*\*|`/g, '').match(/^\s*(INV|STAGE|SHOW|DROP)\w*\s*:(.*)$/i);
@@ -940,11 +995,13 @@ function parseSort(reply: string, max: number): { places: Map<number, Place>; ov
     }
   }
   const overlap: number[] = [];
+  const badOverlap: number[] = [];
   const places = new Map([...listed].map(([id, found]): [number, Place] => {
     if (found.has('STAGE') && found.has('SHOW')) overlap.push(id);
+    if (found.has('INV') && (found.has('STAGE') || found.has('SHOW'))) badOverlap.push(id);
     return [id, found.has('SHOW') ? 'SHOW' : found.has('STAGE') ? 'STAGE' : found.has('INV') ? 'INV' : 'DROP'];
   }));
-  return { places, overlap };
+  return { places, overlap, badOverlap };
 }
 
 export async function sortEntity(
@@ -984,17 +1041,19 @@ export async function sortEntity(
       const reply = await call(ctx, 'genesis_sort', system, problem ? `${user}\n\nYour last reply was rejected: ${problem}` : user,
         undefined, { maxTokens: 1024 });
       kind ||= toSlug(reply.match(/^\s*KIND\s*:\s*(.+)$/im)?.[1] ?? '');
-      const { places: sorted, overlap } = parseSort(reply, batch.length);
+      const { places: sorted, overlap, badOverlap } = parseSort(reply, batch.length);
       best = new Map([...best, ...sorted]);
       const found = [...best.values()];
-      const missing = batch.length - best.size;
+      const missingIds = Array.from({ length: batch.length }, (_, i) => i + 1).filter((id) => !best.has(id));
       const allDropped = found.length > 0 && found.every((p) => p === 'DROP');
       const empty = hasSettled && !found.some((p) => p === 'INV' || p === 'STAGE');
       const wide = overlap.length > TINY_OVERLAP || (overlap.length > 0 && !found.includes('STAGE'));
-      if (missing === 0 && !empty && !allDropped && !wide) break;
-      problem = wide ? `numbers ${overlap.join(', ')} are in both STAGE and SHOW.`
-        : allDropped ? 'every number is in DROP.'
-          : empty ? 'INV and STAGE are both empty.' : `${missing} numbers are not listed.`;
+      if (missingIds.length === 0 && badOverlap.length === 0 && !empty && !allDropped && !wide) break;
+      problem = badOverlap.length > 0 ? `Conflicting IDs: ${[...new Set(badOverlap)].join(', ')}.`
+        : wide ? `numbers ${overlap.join(', ')} are in both STAGE and SHOW.`
+          : allDropped ? 'every number is in DROP.'
+            : empty ? 'INV and STAGE are both empty.'
+              : `Missing IDs: ${missingIds.join(', ')}.`;
     }
     // Dropping every distilled bullet would empty the entity: keep them off camera instead.
     if (best.size > 0 && [...best.values()].every((p) => p === 'DROP')) {
@@ -1007,9 +1066,15 @@ export async function sortEntity(
   }
 
   // Markers the projection puts after T0, unless it also lists them as already reached.
-  const reached = new Set([...(input.spec?.established_prior ?? []), ...(input.spec?.active_now ?? [])].flatMap(phaseMarkers));
+  const reachedRaw = [...(input.spec?.established_prior ?? []), ...(input.spec?.active_now ?? [])].flatMap(phaseMarkers);
+  const reached = new Set(reachedRaw);
+  const reachedTokens = new Set(reachedRaw.flatMap(extractInnerPhaseTokens));
   const later = (input.spec?.deferred_after_t0 ?? []).flatMap(phaseMarkers).filter((m) => !reached.has(m));
-  const open = (b: Bullet) => b.tag !== 'SECRET' && b.tag !== 'BELIEF' && !later.some((m) => b.text.includes(m));
+  const laterTokens = new Set(
+    later.flatMap(extractInnerPhaseTokens).filter((tok) => !reachedTokens.has(tok))
+  );
+  const open = (b: Bullet) =>
+    b.tag !== 'SECRET' && b.tag !== 'BELIEF' && !matchesDeferredMarker(b.text, later, laterTokens);
   const invariants: string[] = [];
   const stage: string[] = [];
   const showrunner: string[] = [];

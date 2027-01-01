@@ -277,6 +277,25 @@ it('never empties an entity, and marks surviving overrides', async () => {
   expect(entity.showrunner).toEqual(['- (Belief: kethra) Cursed.', '- [OVERRIDE] The door is iron.']);
 });
 
+it('forces [after P7] bullets to Showrunner in sortEntity when deferred_after_t0 has [P7]', async () => {
+  const { ctx } = setup();
+  mock.genesis.sort = () => 'STAGE: 1, 2';
+  const spec = {
+    t0_state: '',
+    established_prior: ['[P1]'],
+    active_now: ['[P2]'],
+    deferred_after_t0: ['[P7] The failed return'],
+    excluded_by_premise: [],
+    projection_notes: '',
+  };
+  const { entity } = await sortEntity(ctx, passages(), [
+    { tag: 'FACT', text: '[P2] She waits at the gate.' },
+    { tag: 'FACT', text: '[after P7] She claims the relic.' },
+  ], { ...noContext, spec });
+  expect(entity.stage).toEqual(['- [P2] She waits at the gate.']);
+  expect(entity.showrunner).toEqual(['- [after P7] She claims the relic.']);
+});
+
 // 7. Desks and budgets
 
 const entity = (dir: string, slug: string, kind: string, stage: string, showrunner: string) => writeTextNormalized(

@@ -721,4 +721,51 @@ The rope was frayed.
     const tl = rebuildTimeline(dir);
     expect(tl.content).toContain('## Strand: main\n### One — Salt and Fog\n- [unit_01] [] — Elena arrives at the pier.\n- [unit_02] [] — She checks the mooring rope.');
   });
+
+  test('subsumes fragment pointers when whole entity file is expanded (in either order)', () => {
+    const dir = createTempStoryRepo();
+    writeTextNormalized(
+      path.join(dir, 'entities', 'kethra.md'),
+      `---\nkind: character\nstatus: active\naliases: []\nlinks: []\n---\n\n## Epoch: main\n### Showrunner\n- Secret motive.\n\n### Stage\n- Calm mediator.\n`
+    );
+
+    writeTextNormalized(
+      path.join(dir, 'desk_showrunner.md'),
+      '# Showrunner Desk\n\n- [[entities/kethra.md]]\n- [[entities/kethra.md#main/Showrunner]]\n'
+    );
+    expect(expandDesk(dir, 'desk_showrunner.md', { audience: 'showrunner' }).items).toHaveLength(1);
+
+    writeTextNormalized(
+      path.join(dir, 'desk_showrunner.md'),
+      '# Showrunner Desk\n\n- [[entities/kethra.md#main/Showrunner]]\n- [[entities/kethra.md]]\n'
+    );
+    const reverse = expandDesk(dir, 'desk_showrunner.md', { audience: 'showrunner' });
+    expect(reverse.items).toHaveLength(1);
+    expect(reverse.items[0]!.resolvedPointer).toBe('[[entities/kethra.md]]');
+  });
+
+  test('avoids false-positive bare-word tagging on generic setting slugs like world while still matching proper names and explicit wikilinks', () => {
+    const dir = createTempStoryRepo();
+    writeTextNormalized(
+      path.join(dir, 'entities', 'world.md'),
+      `---\nkind: setting\nstatus: active\naliases: []\nlinks: []\n---\n\n## Invariants\n- Harsh world.\n`
+    );
+    writeTextNormalized(
+      path.join(dir, 'entities', 'ironhaven.md'),
+      `---\nkind: setting\nstatus: active\naliases: []\nlinks: []\n---\n\n## Invariants\n- Port city.\n`
+    );
+    writeTextNormalized(
+      path.join(dir, 'units', 'unit_01.md'),
+      `---\nstrand: main\nrelation: unanchored\nmeaning: Ordinary prose\n---\n\nIn this world, Ironhaven smelled of brine.\n`
+    );
+    writeTextNormalized(
+      path.join(dir, 'units', 'unit_02.md'),
+      `---\nstrand: main\nrelation: after unit_01\nmeaning: Explicit link\n---\n\nSee [[entities/world.md]] rules.\n`
+    );
+
+    const timeline = rebuildTimeline(dir);
+    expect(timeline.content).toContain('[unit_01] [ironhaven] — Ordinary prose');
+    expect(timeline.content).not.toContain('[unit_01] [ironhaven, world] — Ordinary prose');
+    expect(timeline.content).toContain('[unit_02] [world] — Explicit link');
+  });
 });

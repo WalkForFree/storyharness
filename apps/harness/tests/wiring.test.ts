@@ -79,7 +79,7 @@ describe('profile wiring', () => {
       server.stop(true);
     }
     const planning = mock.requests.find((r) => r.slotId === 1 && r.pathname === '/v1/chat/completions');
-    expect(planning?.body?.reasoning_budget_tokens).toBe(896);
+    expect(planning?.body?.reasoning_budget).toBe(896);
     const prose = mock.requests.find((r) => r.slotId === 0 && r.pathname === '/completion');
     expect(prose?.body?.dry_multiplier).toBe(fixtureProfile.samplers.dry_multiplier);
   });
